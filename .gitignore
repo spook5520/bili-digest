@@ -33,6 +33,9 @@ __pycache__/
 # ── 归档（保留在本地，不进版本库）──
 _archive/
 
+# ── 发布产物（剥离注释的干净版，由 _publish.py 生成）──
+_release/
+
 # ── 系统 ──
 .DS_Store
 Thumbs.db
