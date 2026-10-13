@@ -314,7 +314,7 @@ def score_item(con: sqlite3.Connection, item_uid: str,
     #   数据来源与 score_from_prefetch 的预取逻辑【同一个查询】，只是逐条执行：
     #   source_weight 里按 UP 名匹配的 weight（上一轮快照 —— 不实时重算，
     #   因为 keep_ratio 依赖 tier，实时算会成环；见 _source_factor 的说明）。
-    src = 0.5
+    src = None
     try:
         from paths import source_key_prefix
         _r = con.execute(
@@ -325,7 +325,20 @@ def score_item(con: sqlite3.Connection, item_uid: str,
         if _r is not None:
             src = max(0.0, min(1.0, float(_r[0])))
     except (sqlite3.OperationalError, TypeError, ValueError):
-        pass          # 表不存在或值异常 → 用默认 0.5（与 _source_factor 一致）
+        pass          # 表不存在或值异常
+    if src is None:
+        # 缺数据 → 用【有数据者的中位数】（与 _source_factor 一致）。
+        # 不用 0.5：那会让缺数据的条目比多数有数据的得分还高。
+        try:
+            from paths import source_key_prefix as _skp
+            ws = [r[0] for r in con.execute(
+                "SELECT sw.weight FROM source_weight sw JOIN item i "
+                "ON sw.source_key = ? || i.author_uid WHERE sw.kind='up'",
+                (_skp("up"),))]
+            ws = sorted(float(x) for x in ws if x is not None)
+            src = ws[len(ws) // 2] if ws else 0.0
+        except Exception:
+            src = 0.0
 
     # 6) 扣分：命中屏蔽库
     penalty = 0.0
@@ -547,6 +560,7 @@ class Prefetch:
     sub: dict = field(default_factory=dict)      # uid -> 字幕总字数
     sub_n: dict = field(default_factory=dict)    # uid -> 字幕块数
     blk_n: dict = field(default_factory=dict)    # uid -> 内容块总数（任意类型）
+    src_median: float = 0.0                      # 有 src 数据者的中位数（缺数据时用）
     dm: dict = field(default_factory=dict)       # uid -> 弹幕数
     cm: dict = field(default_factory=dict)       # uid -> 评论数
     hi: dict = field(default_factory=dict)       # uid -> 高赞评论数（weight>=20）
@@ -610,24 +624,42 @@ def _prefetch(con: sqlite3.Connection) -> Prefetch:
                 "WHERE sw.kind='up'", (source_key_prefix("up"),)):
             pf["src"][r[1]] = r[0]
     except sqlite3.OperationalError:
-        pass          # source_weight 表还不存在，用默认 0.5
+        pass          # source_weight 表还不存在 → 中位数保持 0
+    # 中位数：给「缺 src 数据」的条目用一个与总体一致的值。
+    # 不用固定 0.5 —— 那会让缺数据的比多数有数据的还高（实测中位只有 0.34）。
+    _vs = sorted(pf["src"].values())
+    if _vs:
+        pf.src_median = _vs[len(_vs) // 2]
     return pf
 
 
 def _source_factor(pf: dict, uid: str) -> float:
-    """源权重因子 → 0~1（缺省 0.5 = 无信息，不偏不倚）
+    """源权重因子 → 0~1
 
-    数据来自 source_weight 表的上一次快照。刻意不在这里实时重算：
+    缺数据时用【有数据者的中位数】，而不是固定的 0.5。
+
+    ★ 为什么不能用 0.5（这是实测发现的）：
+      注释原本写「缺省 0.5 = 无信息，不偏不倚」—— 那对【0~1 归一化】成立，
+      但在【求和式评分】里，0.5 不是中性的：它贡献 0.5 × 0.14 = 0.07。
+      而实测有数据的 310 条，值中位数只有 0.34（贡献 0.0476）——
+      也就是说【缺数据的条目反而比多数有数据的得分更高】。
+      更直接的后果：它把每条条目的底分抬高，而 DISCARD 阈值只比它高 0.04，
+      于是「丢弃」这一档在结构上几乎不可能触发（实测 353 条最低 0.229 > 0.18）。
+
+      改成中位数后，缺数据的条目与「同类里的典型」持平 —— 既不奖也不罚，
+      这才是真正的「不偏不倚」。
+
+    数据本身来自 source_weight 表的上一次快照，不实时重算：
     source_weight 的 keep_ratio 依赖 lifecycle 的 tier，实时算会成环。
     滞后一期的代价是权重变化晚一轮生效，换来无循环依赖。
     """
     v = (pf.get("src") or {}).get(uid)
     if v is None:
-        return 0.5
+        return float(pf.get("src_median") or 0.0)
     try:
         return max(0.0, min(1.0, float(v)))
     except (TypeError, ValueError):
-        return 0.5
+        return float(pf.get("src_median") or 0.0)
 
 
 def score_from_prefetch(item: dict, pf: dict, rules: dict) -> dict:
