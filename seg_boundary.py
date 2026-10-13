@@ -146,6 +146,13 @@ def segment_item(subs: list[dict], vecs=None, pause: float = DEFAULT_PAUSE,
             "start": s[0].get("offset_sec") or 0,
             "end": s[-1].get("offset_sec") or 0,
             "text": text,
+            # content_len：段内各行的长度之和 —— 这才是 max_chars 约束的那个量。
+            # 为什么不直接用 len(text)：text 是各行用空格连接的结果，
+            # 它比 content_len 多出「行数-1」个连接空格。实测一段 29 行的内容量
+            # 是 391 字（在 400 的限内），而 len(text)=419（超限）——
+            # 拿后者当判据会误判成 bug，也会让「段太长」的检查指向错误的方向。
+            # 把它显式输出，是为了让这条不变式【可观察】而不是靠心算。
+            "content_len": sum(len(x.get("text") or "") for x in s),
             "n": len(s),
         })
     return out
