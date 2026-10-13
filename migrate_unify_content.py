@@ -63,6 +63,11 @@ IMPORT_DERIVED = {
     # 于是「视频有热度后多了哪些观点」这件事在检索面上完全不可见。
     # 实测：跑通增量提炼后查 content_block，只有 summary/key_points/insights，
     # 没有 growth。（这条链路此前没跑过，所以缺口一直没暴露。）
+    # seg_summary（段级导航摘要）—— 试点阶段加入。
+    # 依据：Visual Agentic Memory (2605.16481) 的「时间通路 = 事件摘要」
+    # 与 JAM (2609.34385) 的「完整原始历史 + 紧凑导航摘要」两篇独立指向同一缺口：
+    # 只有原始观测那一层不足以做长时轴检索，需要一个段级的导航层。
+    "seg_summary": "seg_summary",
     "growth": "growth",
     # audience（观众视角）同理 —— 它是提炼产物之一、也是「观众怎么看」的检索入口。
     # topics 刻意不加：它是主题词（短、偏元数据），索引进内容块只会变噪声
@@ -98,6 +103,24 @@ def _render(value) -> str:
     # （键名、括号、引号都会被当成词）。
     # 而且这个形态的语义是「相对首次提炼的增量」，渲染时要带上这层含义，
     # 否则检索到它的人不知道「这些观点是后来才有的」。
+    # seg_summary 形态：{"segments": ["1|说明", "2|说明", ...]}
+    #
+    # 渲染成「第N段：说明」而不是 JSON 字面量 —— 理由与 growth 一样：
+    # 直接 dumps 会让键名、括号、引号进向量与 FTS，全是噪声。
+    # 而分段编号要保留（它是时间顺序的锚），否则检索到的摘要不知道
+    # 对应视频里哪一段 —— 而「定位到哪一段」正是这个层存在的目的。
+    if isinstance(v, dict) and "segments" in v:
+        parts = []
+        for ln in (v.get("segments") or []):
+            ln = str(ln).strip()
+            if not ln:
+                continue
+            if "|" in ln:
+                idx, desc = ln.split("|", 1)
+                parts.append(f"第{idx.strip()}段：{desc.strip()}")
+            else:
+                parts.append(ln)
+        return "  ".join(parts)
     if isinstance(v, dict) and ("new_points" in v or "growth_note" in v
                                 or "new_insights" in v):
         parts = []
