@@ -115,7 +115,21 @@ from score import Factor, Scorer as _Scorer, factor_bool as _fb  # noqa: E402
 _ITEM_SCORER = _Scorer(
     "item",
     factors=[
-        Factor("saved", W["saved"], _fb("saved")),
+        # ★ saved 用 lambda 取原值，【不能】用 factor_bool。
+        #
+        #   saved 原本是布尔（在收藏 = 1 / 不在 = 0），而后来改成了三值：
+        #   1.0（在收藏）/ 0.5（手动入库，不在收藏夹）/ 0 —— 因为「不在收藏夹」
+        #   不等于「零意图」，0.5 让「手动入库 + 内容扎实」不被误丢。
+        #
+        #   而 factor_bool 把非零一律当 1 —— 于是 ctx["saved"]=0.5 被读成 1.0，
+        #   这一项从 0.14 变成 0.28，两个实现（score_item 的 lambda 版与
+        #   这里的 _fb 版）对同一条数据差 0.14。
+        #   实测：353 条里 43 条有差异，全部差 0.14，且各维度返回值完全相同 ——
+        #   因为差异【不在输入，而在这个取值的语义】。这是「改了语义却没同步
+        #   消费者」的典型：改的人知道 0.5 是「半个意图」，
+        #   而消费者只知道「有/没有」。
+        Factor("saved", W["saved"], lambda c: c["saved"]),
+        # marked / blocked 仍是真布尔（有标记 / 被屏蔽）→ factor_bool 合适
         Factor("marked", W["marked"], _fb("marked")),
         Factor("density", W["density"], lambda c: c["density"]),
         Factor("quality", W["quality"], lambda c: c["quality"]),
@@ -285,6 +299,34 @@ def score_item(con: sqlite3.Connection, item_uid: str,
     fkind, ttl, freshness = classify_freshness(
         d.get("title"), d.get("published_at"), tags)
 
+    # 5.5) 源权重（该 UP 的历史表现）
+    #
+    # ★ 这一项此前【缺失】，而 W["source"]=0.14 一直存在 ——
+    #   也就是说分数【少了 0.14 × src】这一块，而 decide 的 reason 模板里
+    #   还写着 `src=...`（条件永远不成立，因为 s 里从来没有 source）。
+    #
+    #   它是怎么被发现的：排查「同一天两次算分不一致」时逐维度对比
+    #   score_item 与 score_from_prefetch，发现两者对 40/40 条都差 0.07 ——
+    #   而 score_from_prefetch 用的是 score.py 的统一抽象（含 source 因子、
+    #   实测 314 条 0 差异），score_item 是手写公式（漏了 source）。
+    #   差额 0.07 与 0.14 × 默认 src(0.5) 吻合。
+    #
+    #   数据来源与 score_from_prefetch 的预取逻辑【同一个查询】，只是逐条执行：
+    #   source_weight 里按 UP 名匹配的 weight（上一轮快照 —— 不实时重算，
+    #   因为 keep_ratio 依赖 tier，实时算会成环；见 _source_factor 的说明）。
+    src = 0.5
+    try:
+        from paths import source_key_prefix
+        _r = con.execute(
+            "SELECT sw.weight FROM source_weight sw JOIN item i "
+            "ON sw.source_key = ? || i.author_uid "
+            "WHERE sw.kind='up' AND i.uid=?",
+            (source_key_prefix("up"), item_uid)).fetchone()
+        if _r is not None:
+            src = max(0.0, min(1.0, float(_r[0])))
+    except (sqlite3.OperationalError, TypeError, ValueError):
+        pass          # 表不存在或值异常 → 用默认 0.5（与 _source_factor 一致）
+
     # 6) 扣分：命中屏蔽库
     penalty = 0.0
     bl_reason = ""
@@ -297,7 +339,8 @@ def score_item(con: sqlite3.Connection, item_uid: str,
 
     score = (W["saved"] * saved + W["marked"] * marked
              + W["density"] * density + W["quality"] * quality
-             + W["freshness"] * freshness + W["penalty"] * penalty
+             + W["freshness"] * freshness + W["source"] * src
+             + W["penalty"] * penalty
              + W["saved"] * saved_bonus)
 
     return {
@@ -305,6 +348,11 @@ def score_item(con: sqlite3.Connection, item_uid: str,
         "score": round(max(0.0, min(score, 1.0)), 4),
         "saved": saved, "marked": marked, "density": round(density, 3),
         "quality": round(quality, 3), "freshness": freshness,
+        # source 必须一起返回 —— 它的值【进了 score】，若只算不返回，
+        # 下游（decide 的 reason 模板、dims 快照）就看不到它，
+        # 而「算了但没暴露」会让「哪一维拖了分」这类问题无法回答。
+        # 这正是 _dims_snapshot 当初要解决的那类问题。
+        "source": round(src, 3),
         "freshness_kind": fkind, "ttl": ttl,
         "sub_chars": sub_chars, "sub_n": sub_n, "dur": dur,
         "cps": round(cps, 2), "n_dm": n_dm, "n_cm": n_cm, "hi_cm": hi,
@@ -339,8 +387,69 @@ def _check_block(rules: dict, item: dict, tags: list[str]) -> tuple[bool, str]:
     return False, ""
 
 
+def _dims_snapshot(s: dict) -> dict:
+    """各维度原值 + 权重快照 —— 让分数的漂移可回放
+
+    存这个的原因见 core_schema._ensure_dims_col：
+      lifecycle 表原本只存 score 与一段 reason 文本，各维度原值与当时权重
+      都没留下 —— 于是「表里的分与现在算的分差 0.047」只能靠反推，而
+      反推两次都没定论（第一次以为是时间流逝，查 decided_at 发现是今天；
+      第二次追到 freshness 依赖 tags，但仍不能排除权重变化）。
+      有了快照，这两种原因就能一眼分开。
+
+    ★ 以 W 的键为准（而不是「s 里有什么」）—— 这一点有实测价值：
+      按 W 生成快照后立刻看出 W["source"]=0.14 【定义了却没进分数公式】
+      （score 只用了 saved/marked/density/quality/freshness/penalty 六项），
+      而 decide 的 reason 里还写着 `src=...`（条件永远不成立，因为 s 里
+      从来没有 source）。也就是说 source 这条路是【半实现】：
+      权重给了、理由模板留了、计算缺失。
+
+      如果按「s 里有什么」生成快照，这个洞会被静默跳过 ——
+      因为缺的东西本来就不在 s 里。这是「以规范为准而不是以现状为准」的一个实例。
+    """
+    snap = {}
+    for k in W:
+        snap[k] = s.get(k)
+    snap["saved_bonus"] = s.get("saved_bonus")
+    snap["freshness_kind"] = s.get("freshness_kind")
+    snap["score"] = s.get("score")
+    snap["_W"] = dict(W)
+    return snap
+
+
+def _decide_tier(s: dict, prev_tier: str | None, has_raw: bool,
+                 detail: str = "") -> tuple[str, str]:
+    """档位判定（含滞回）—— decide 与 sweep 共用
+
+    为什么必须抽出来：这两个路径此前【各写了一遍判定】，而且不一致 ——
+      · decide 有滞回（进入与留在 knowledge 用不同阈值），reason 带维度明细
+      · sweep 【没有滞回】，reason 只是 `low=0.174` 这种
+    后果：同一份数据，decide 算出 cache 233/knowledge 40/raw 80，
+    而 sweep 算出 cache 310/knowledge 42/raw 1（实测）。
+    用户看到的分档取决于【谁最后写的】—— 而 retier 走 sweep、入库走 decide。
+
+    抽成一个函数后，两者只在「怎么拿数据」上不同（这正是它们该有的区别：
+    一个逐条查、一个用预取），而【判定规则唯一】。
+    """
+    if s["blocked"]:
+        return TIER_DISCARDED, f"blocked:{s['block_reason']}"
+    # 滞回：已在 knowledge 的要掉到「门槛 - 带宽」以下才离开；
+    # 不在的要涨到「门槛 + 带宽」以上才进入
+    if prev_tier == TIER_KNOWLEDGE:
+        if s["score"] >= KEEP_THRESHOLD - HYSTERESIS:
+            return TIER_KNOWLEDGE, f"kept({s['score']:.3f}) [{detail}]"
+    else:
+        if s["score"] >= KEEP_THRESHOLD + HYSTERESIS:
+            return TIER_KNOWLEDGE, f"score={s['score']:.3f} [{detail}]"
+    if s["score"] < DISCARD_THRESHOLD:
+        if s["saved"]:
+            return TIER_CACHE, f"low({s['score']:.3f}) but saved [{detail}]"
+        return TIER_DISCARDED, f"low({s['score']:.3f}) [{detail}]"
+    return (TIER_RAW if has_raw else TIER_CACHE), f"mid({s['score']:.3f}) [{detail}]"
+
+
 def decide(con: sqlite3.Connection, item_uid: str, rules: dict | None = None,
-           apply: bool = False, has_raw: bool = False) -> dict:
+           apply: bool = False, has_raw: bool | None = None) -> dict:
     """按评分决定 tier；apply=True 才写库
 
     规则：
@@ -350,7 +459,26 @@ def decide(con: sqlite3.Connection, item_uid: str, rules: dict | None = None,
         且有收藏      → cache（用户要的，只是还没整理）
         且无收藏      → discarded
       其余            → cache；若留了原始材料则标 raw 备回溯
+
+    has_raw：None = 【自动判定】（推荐，也是默认）。此前它默认 False 且由
+      调用方传 —— 而 sweep 是【自己算】的（pf["sub_n"] > 0）。
+      于是一个算、一个靠传；而调用方一旦忘了传，raw 档就静默消失：
+      实测回填 353 条时分档变成 cache 313 / knowledge 40 ——
+      raw 与 discarded【全为 0】，正是因为没传。
+      这类「默认值恰好静默地错」的坑，本项目已经踩过多次（HNSW 默认参数、
+      _done_sources 缺失、factor_bool 的符号），所以改成自己算。
+
+      判据用「有没有内容块」而不是「raw.sqlite 是否存在」：
+      内容块本来就是从 raw 解析来的，而没有内容块等于没抓到 ——
+      它是等价且不必访问文件系统的代理。
     """
+    if has_raw is None:
+        try:
+            n = con.execute("SELECT COUNT(*) FROM content_block WHERE item_uid=?",
+                            (item_uid,)).fetchone()[0]
+            has_raw = n > 0
+        except sqlite3.OperationalError:
+            has_raw = False
     s = score_item(con, item_uid, rules)
     if s.get("missing"):
         return s
@@ -365,48 +493,42 @@ def decide(con: sqlite3.Connection, item_uid: str, rules: dict | None = None,
               + (f" src={s.get('source', 0):.2f}" if s.get("source") else ""))
 
     # 滞回：进入与留在某档用不同阈值（见 HYSTERESIS 的说明）
+    #
+    # ★ 这里原本写的是 `if lc:` 然后 `prev_tier = lc["tier"]` —— 而 `lc`
+    #   在此函数里【从未定义】（第 256 行那个 lc 是 score_item 的局部变量）。
+    #   后果：decide() 一走到这里就 NameError ——
+    #   而 adapters.import_item 的两处调用都传 apply=True，也就是说
+    #   【入库时的分级会崩】（异常被上层吞掉的话，分级就静默失效）。
+    #   实测：想给 353 条回填 dims 时全部报 NameError，才发现。
+    #
+    #   修法：从表里读上一档（这才是「滞回」需要的输入 ——
+    #   它要判断「现在在哪档」，而那个状态只存在表里）。
     prev_tier = None
-    if lc:
-        try:
-            prev_tier = lc["tier"]
-        except (IndexError, KeyError, TypeError):
-            prev_tier = None
+    try:
+        row = con.execute("SELECT tier FROM lifecycle WHERE item_uid=?",
+                          (item_uid,)).fetchone()
+        if row is not None:
+            prev_tier = row["tier"] if hasattr(row, "keys") else row[0]
+    except Exception:
+        prev_tier = None
 
     if s["blocked"]:
-        tier, reason = TIER_DISCARDED, f"blocked:{s['block_reason']}"
+        tier, reason = _decide_tier(s, prev_tier, has_raw, detail)
         s["tier"] = tier
         s["reason"] = reason
         if apply:
-            set_tier(con, item_uid, tier, s["score"], reason, s["ttl"])
+            set_tier(con, item_uid, tier, s["score"], reason, s["ttl"],
+                     dims=_dims_snapshot(s))
         return s
 
-    # 先定「够不够 knowledge」（带滞回），再定「会不会被丢」
-    if prev_tier == TIER_KNOWLEDGE:
-        # 已在 knowledge 档：要掉到「门槛 - 带宽」以下才离开（更难被踢出去）
-        is_knowledge = s["score"] >= KEEP_THRESHOLD - HYSTERESIS
-        if is_knowledge:
-            reason = f"kept({s['score']:.3f}) [{detail}]"
-    else:
-        # 不在 knowledge 档：要涨到「门槛 + 带宽」以上才进入（更难挤进来）
-        is_knowledge = s["score"] >= KEEP_THRESHOLD + HYSTERESIS
-        if is_knowledge:
-            reason = f"score={s['score']:.3f} [{detail}]"
-
-    if is_knowledge:
-        tier = TIER_KNOWLEDGE
-    elif s["score"] < DISCARD_THRESHOLD:
-        if s["saved"]:
-            tier, reason = TIER_CACHE, f"low({s['score']:.3f}) but saved [{detail}]"
-        else:
-            tier, reason = TIER_DISCARDED, f"low({s['score']:.3f}) [{detail}]"
-    else:
-        tier = TIER_RAW if has_raw else TIER_CACHE
-        reason = f"mid({s['score']:.3f}) [{detail}]"
+    # 判定规则见 _decide_tier（与 sweep 共用同一份，避免两处各写一遍）
+    tier, reason = _decide_tier(s, prev_tier, has_raw, detail)
 
     s["tier"] = tier
     s["reason"] = reason
     if apply:
-        set_tier(con, item_uid, tier, s["score"], reason, s["ttl"])
+        set_tier(con, item_uid, tier, s["score"], reason, s["ttl"],
+                 dims=_dims_snapshot(s))
     return s
 
 
@@ -424,6 +546,7 @@ class Prefetch:
     """
     sub: dict = field(default_factory=dict)      # uid -> 字幕总字数
     sub_n: dict = field(default_factory=dict)    # uid -> 字幕块数
+    blk_n: dict = field(default_factory=dict)    # uid -> 内容块总数（任意类型）
     dm: dict = field(default_factory=dict)       # uid -> 弹幕数
     cm: dict = field(default_factory=dict)       # uid -> 评论数
     hi: dict = field(default_factory=dict)       # uid -> 高赞评论数（weight>=20）
@@ -456,6 +579,10 @@ def _prefetch(con: sqlite3.Connection) -> Prefetch:
             "FROM content_block WHERE kind='subtitle' GROUP BY item_uid"):
         pf["sub"][r[0]] = r[1]
         pf["sub_n"][r[0]] = r[2]
+    # 内容块总数 —— 供 has_raw 判定（与 decide 用同一判据）
+    for r in con.execute("SELECT item_uid, COUNT(*) FROM content_block "
+                         "GROUP BY item_uid"):
+        pf["blk_n"][r[0]] = r[1]
     for r in con.execute("SELECT item_uid, COUNT(*) FROM content_block "
                          "WHERE kind='danmaku' GROUP BY item_uid"):
         pf["dm"][r[0]] = r[1]
@@ -508,7 +635,11 @@ def score_from_prefetch(item: dict, pf: dict, rules: dict) -> dict:
     uid = item["uid"]
     tags = pf["tags"].get(uid, [])
     ncoll = pf["coll"].get(uid, 0)
-    saved = 1.0 if ncoll >= 1 else 0.0
+    # ★ 与 score_item 对齐：不在收藏里给 0.5 而不是 0.0。
+    #   原为 0.0，而 score_item 早前改成了 0.5（理由：不在收藏 ≠ 零意图，
+    #   它只是没进收藏夹）—— 改的时候漏了这一处，于是两个实现又分岔。
+    #   这正是「同一逻辑两处实现」的典型代价：改一处必须想起另一处。
+    saved = 1.0 if ncoll >= 1 else 0.5
     saved_bonus = min(ncoll - 1, 2) * 0.3 if ncoll > 1 else 0.0
 
     lc = pf["lc"].get(uid)
@@ -571,25 +702,30 @@ def sweep(con: sqlite3.Connection, apply: bool = False,
     for r in rows:
         item = {k: r[k] for k in r.keys()}
         s = score_from_prefetch(item, pf, rules)
-        has_raw = pf["sub_n"].get(item["uid"], 0) > 0
+        # has_raw 与 decide 保持一致（「有没有内容块」）——
+        # 原用 pf["sub_n"]（字幕行数），那会把「有弹幕无字幕」的判成没材料：
+        # 全库只有 20 条有 subtitle，于是 sweep 给 raw=1~2，
+        # 而 decide（判「有内容块」）给 raw=80。同一个语义两个判据。
+        has_raw = pf.get("blk_n", {}).get(item["uid"], 0) > 0
 
-        if s["blocked"]:
-            tier, reason = TIER_DISCARDED, f"blocked:{s['block_reason']}"
-        elif s["score"] >= KEEP_THRESHOLD:
-            tier, reason = TIER_KNOWLEDGE, f"score={s['score']}"
-        elif s["score"] < DISCARD_THRESHOLD:
-            if s["saved"]:
-                tier, reason = TIER_CACHE, f"low({s['score']}) but saved"
-            else:
-                tier, reason = TIER_DISCARDED, f"low={s['score']}"
-        else:
-            tier = TIER_RAW if has_raw else TIER_CACHE
-            reason = f"mid={s['score']}"
+        # 上一档（滞回需要它，与 decide 同源）
+        _prev = pf["lc"].get(item["uid"])
+        prev_tier = _prev[0] if _prev else None
+        # 维度明细：与 decide 的 reason 格式一致，便于对照
+        _d = (f"saved={s.get('saved', 0):.2f} density={s.get('density', 0):.2f} "
+              f"quality={s.get('quality', 0):.2f} fresh={s.get('freshness', 0):.2f}"
+              + (" marked" if s.get("marked") else "")
+              + (f" src={s.get('source', 0):.2f}" if s.get("source") else ""))
+        # ★ 判定走共用函数（此前这里内联了一份，而且【没有滞回】，
+        #   于是同一份数据 retier 与 decide 算出不同分档：
+        #   decide 给 cache 233/knowledge 40/raw 80，sweep 给 cache 310/knowledge 42/raw 1）
+        tier, reason = _decide_tier(s, prev_tier, has_raw, _d)
 
         out["total"] += 1
         out["by_tier"][tier] = out["by_tier"].get(tier, 0) + 1
         if apply:
-            set_tier(con, item["uid"], tier, s["score"], reason, s["ttl"])
+            set_tier(con, item["uid"], tier, s["score"], reason, s["ttl"],
+                     dims=_dims_snapshot(s))
     if apply:
         con.commit()
     return out

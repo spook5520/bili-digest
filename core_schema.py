@@ -560,9 +560,34 @@ def add_tag(con: sqlite3.Connection, item_uid: str, name: str,
                 (item_uid, name.strip(), kind, source))
 
 
+def _ensure_dims_col(con: sqlite3.Connection) -> None:
+    """保证 lifecycle 有 dims 列（幂等）
+
+    为什么要这一列（这是排查「同一天两次算分不一致」时定下的）：
+      那次发现「lifecycle 表里存的分」与「现在算的分」统一差约 0.047，
+      排除了时间流逝（decided_at 是今天），定位到 freshness 依赖 tags。
+      但【无法回放】：表里只存了 score 与一段 reason 文本，
+      各维度的原值和当时的权重都没留下 —— 于是每一次都要靠反推。
+
+      这一列存两样东西：
+        · 各维度的原值（saved/marked/density/quality/freshness/penalty/
+          以及 saved_bonus 与 freshness_kind）
+        · 当时的【权重快照】
+      有了它才能区分「输入变了」与「权重变了」—— 而这两种原因的处置完全不同
+      （前者要重算数据，后者要先想清权重该不该动）。
+    """
+    try:
+        cols = [r[1] for r in con.execute("PRAGMA table_info(lifecycle)")]
+        if "dims" not in cols:
+            con.execute("ALTER TABLE lifecycle ADD COLUMN dims TEXT")
+            con.commit()
+    except sqlite3.OperationalError:
+        pass
+
+
 def set_tier(con: sqlite3.Connection, item_uid: str, tier: str,
              score: float = None, reason: str = None,
-             ttl_sec: int = None) -> None:
+             ttl_sec: int = None, dims: dict = None) -> None:
     """写分级结果 —— lifecycle 的唯一写入口
 
     会**保留** reason 里的 `manual` 标记。理由：
@@ -570,6 +595,10 @@ def set_tier(con: sqlite3.Connection, item_uid: str, tier: str,
       读它来加 0.20 权重），不是分级理由。分级会反复重算，但意图不该被抹掉。
       此前该标记有读无写、且写了也会被这里的 reason=excluded.reason 覆盖 ——
       等于这个评分维度从来没生效过。
+
+    dims：各维度原值 + 当时的权重快照（见 _ensure_dims_col 的说明）。
+      传 None 时不清空旧值 —— 因为「没传」与「确实是空」是两件事，
+      而不清空能保住上一次的快照（比丢掉更有用）。
     """
     exp = (now_sec() + ttl_sec) if ttl_sec else None
     if "manual" not in (reason or ""):
@@ -583,13 +612,22 @@ def set_tier(con: sqlite3.Connection, item_uid: str, tier: str,
                 prev = old[0] if old else None
             if prev and "manual" in prev:
                 reason = f"{reason or ''} manual".strip()
+    _ensure_dims_col(con)
+    dims_json = None
+    if dims is not None:
+        try:
+            dims_json = json.dumps(dims, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            dims_json = None
     con.execute("""
-        INSERT INTO lifecycle(item_uid,tier,score,reason,decided_at,expires_at,last_seen)
-        VALUES(?,?,?,?,?,?,?)
+        INSERT INTO lifecycle(item_uid,tier,score,reason,decided_at,expires_at,
+                              last_seen,dims)
+        VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(item_uid) DO UPDATE SET
             tier=excluded.tier, score=excluded.score, reason=excluded.reason,
-            decided_at=excluded.decided_at, expires_at=excluded.expires_at
-    """, (item_uid, tier, score, reason, now_sec(), exp, now_sec()))
+            decided_at=excluded.decided_at, expires_at=excluded.expires_at,
+            dims=COALESCE(excluded.dims, lifecycle.dims)
+    """, (item_uid, tier, score, reason, now_sec(), exp, now_sec(), dims_json))
 
 
 def mark_manual(con: sqlite3.Connection, item_uid: str, note: str = None) -> bool:
