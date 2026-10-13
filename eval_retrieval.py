@@ -275,17 +275,47 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
 
     if compare:
         print("═══ 参数对比（同一查询集、同一套判定）═══\n")
-        base = score_with({}, "现状（kw_weight=0.0，即不启用）")
+        import stats_test as st
+        per_q = {}          # 参数标签 → 每查询的 nDCG 数组（配对的基础）
+
+        def score_per_query(kw: dict, label: str):
+            """返回该参数下每个查询的 nDCG（顺序与 rows 一致）—— 配对检验要的就是它"""
+            out = []
+            for uid, q, pool, gains in rows:
+                gmap = {bid: g for (bid, _t, _u), g in zip(pool, gains)}
+                hits = rc.hybrid(con, vi, q, top_k=k, **kw)
+                g = []
+                for h in hits:
+                    bid = h.get("id") or h.get("block_id")
+                    if bid in gmap:
+                        g.append(gmap[bid])
+                out.append(ndcg(g, k) if g else 0.0)
+            per_q[label] = out
+            m = statistics.mean(out) if out else 0.0
+            print(f"    {label:<34} nDCG@{k} {m:.4f}  (n={len(out)})")
+            return out
+
+        a = score_per_query({}, "现状（kw_weight=0.0）")
         print()
-        # 这一组是「打开关键词权重」—— 用来检验评估【能不能分辨】
-        alt = score_with({"kw_weight": 0.5}, "kw_weight=0.5（关键词加权）")
-        d = alt - base
-        print(f"\n  差值 {d:+.4f}")
-        if abs(d) < 0.005:
-            print("  → 两组几乎同分。这【不是】评估失败，而是说明")
-            print("     该参数在这套查询上确实没有影响（可判为「不必改」）")
-        else:
-            print(f"  → 有差别（{d:+.4f}）—— 评估能分辨，可以据此决策")
+        b = score_per_query({"kw_weight": 0.5}, "kw_weight=0.5")
+        print()
+
+        deltas = [y - x for x, y in zip(a, b)]
+        # 每查询 nDCG 的标准差 —— 样本量估算要用它
+        sd = statistics.pstdev(a) if len(a) > 1 else 0.0
+        print("═══ 配对显著性检验（Sakai 的三件套）═══\n")
+        st.report(deltas, sigma_q=sd, label_a="现状", label_b="kw=0.5")
+        print()
+        print("═══ 这份评估能测出多大的差异 ═══\n")
+        print(f"  每查询 nDCG 标准差 σ_q = {sd:.4f} · 查询数 n = {len(a)}")
+        print(f"  → 本 n 下可检测的最小 delta ≈ {st.detectable_delta(len(a), sd):.4f}")
+        for target in (0.02, 0.05, 0.10):
+            need = st.min_queries_needed(sd, target)
+            print(f"     要测出 delta={target:.2f} 需要 {need:>5} 条查询")
+        print()
+        print("  ★ 这是评估的【分辨率下限】，也是「该不该继续调参」的判据：")
+        print("    若想验证的改动预期小于上面的可检测下限，那这个评估集")
+        print("    根本回答不了 —— 要么扩查询集，要么承认测不出。")
     print()
     print("  缓存：_archive/tmp/judge_cache.json（换参数重跑只判新增的池成员）")
     con.close()
