@@ -150,9 +150,24 @@ def score_item(con: sqlite3.Connection, item_uid: str,
         "SELECT name FROM tag WHERE item_uid=?", (item_uid,))]
 
     # 1) 收藏信号：属任一收藏夹即为 1.0；多次收藏（多夹）加权
+    #
+    # ★ 但不是所有条目都来自收藏夹。实测 43 条不在任何收藏夹 ——
+    #   它们来自「手动给 BV 号入库」「发现链（pursue / chain）展开入库」，
+    #   或作为实验对象。
+    #   原实现只认收藏夹，于是这些条目 saved=0，只能靠 density/quality/freshness
+    #   撑着 —— 三项同时偏低时会被判 discarded。实测「AI知识图谱 GraphRAG」
+    #   0.174 落 discarded，它明明有 517 个内容块、是我反复使用的实验对象。
+    #
+    #   为什么不用 extras.source 判断：试过，不成立 —— 重抓时 adapters 传的
+    #   extras 不含 source，旧值被整条覆盖（实测这 43 条 extras 里全无 source）。
+    #   所以要用【可观测的事实】：「它不在收藏夹里，但它在库里」。
+    #
+    #   给 0.5 而不是 1.0：手动放进来也是意图，只是弱于「我收藏了」。
+    #   这样「手动入库 + 内容扎实」的不会被误丢（0.5×0.28 = 0.14 底分），
+    #   而「手动入库 + 内容空洞」的仍过不了 0.55 门槛。
     ncoll = con.execute("SELECT COUNT(*) FROM collection_member WHERE item_uid=?",
                         (item_uid,)).fetchone()[0]
-    saved = 1.0 if ncoll >= 1 else 0.0
+    saved = 1.0 if ncoll >= 1 else 0.5
     saved_bonus = min(ncoll - 1, 2) * 0.3 if ncoll > 1 else 0.0
 
     # 2) 手动标记：lifecycle 里被显式设成 knowledge 且 reason 含 manual
