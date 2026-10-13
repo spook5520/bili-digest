@@ -105,10 +105,66 @@ class FetchThrottle:
         return f"已抓 {self.n} 个，风控级别 {self.risk}，连续风控 {self.risk_streak}"
 
 
+def _raw_complete(path, sources: str) -> bool:
+    """raw.sqlite 是否算「已抓完」—— 优先看抓取端留下的完成标记
+
+    ★ 判据的演化（两轮实测各暴露一种误判）：
+      第一版：只判「文件是否存在」
+        → 抓残的档（表建好、meta 有、内容表全空）被判「已抓」，永远不补。
+          实测某条抓残档：raw.sqlite 32KB、meta 15 行、四张内容表 0 行。
+      第二版：判「要求的内容源是否有数据」
+        → 误伤「本来就没字幕」的视频。实测某条 3470 块弹幕评论的条目（
+          无字幕）在 sources=meta,sub 下被判不完整 → 会无限重抓。
+
+    两者都不成立的根因是：从结果【看不出意图】——
+    「内容表为空」既可能是「抓失败」，也可能是「本来就没有」。
+    所以让抓取端把意图写下来：save_sqlite 现在会写 meta['_done_sources']，
+    记录【本次跑完了、抓的是哪几路】。
+
+    判定顺序：
+      ① 有 _done_sources → 抓完了（内容多少是事实，不是失败）→ 完整
+      ② 没有标记（旧档）→ 退回内容判据，但只用【保守】规则：
+         要求了内容源却【所有内容表都空】且【只有 meta】→ 判为抓残
+         （单项缺失不判，避免误伤「没字幕但有弹幕」这类正常情形）
+    """
+    import sqlite3 as _s
+    if not path.exists():
+        return False
+    try:
+        con = _s.connect(str(path))
+        # ① 优先看完成标记
+        try:
+            r = con.execute("SELECT v FROM meta WHERE k='_done_sources'").fetchone()
+            if r and (r[0] or "").strip():
+                con.close()
+                return True
+        except _s.OperationalError:
+            pass
+        # ② 旧档：退回保守的内容判据
+        content_tables = ("subtitle", "danmaku", "reply", "ad")
+        wanted = any(s.strip() in ("sub", "dm", "reply", "ad")
+                     for s in (sources or "").split(","))
+        if not wanted:
+            con.close()
+            return True
+        have_any = False
+        for t in content_tables:
+            try:
+                if con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] > 0:
+                    have_any = True
+                    break
+            except _s.OperationalError:
+                pass
+        con.close()
+    except Exception:
+        return False
+    return have_any
+
+
 def step_fetch(bvid: str, timeout: int = 300,
                sources: str = "meta,sub,dm,reply,ad",
                force: bool = False) -> tuple[bool, str]:
-    """调 bili_digest 抓内容。已有 raw.sqlite 则跳过（除非 force）。
+    """调 bili_digest 抓内容。已有 raw.sqlite 且内容完整则跳过（除非 force）。
 
     sources 决定请求数，直接决定风控压力：
       全量 meta,sub,dm,reply,ad  ≈ 8~12 请求/视频 → 连续 2~4 个就 412
@@ -118,10 +174,22 @@ def step_fetch(bvid: str, timeout: int = 300,
 
     force=True 用于补抓：早期抓取用的源不含 dm/reply，raw.sqlite 里
     本来就没有那些数据，不重抓就永远补不上。
+
+    ★「已存在」的判断已改为【内容完整】（见 _raw_complete）——
+      只判文件存在会让抓残的档永久卡住（实测某条抓残档）。
     """
     raw = DIGEST_DIR / bvid / "raw.sqlite"
     if raw.exists() and not force:
-        return True, "已存在"
+        if _raw_complete(raw, sources):
+            return True, "已存在"
+        # 抓残了 → 当作要重抓，但仍留备份（残档里可能已有 meta 可用）
+        bak = raw.with_suffix(".sqlite.bak")
+        try:
+            import shutil
+            shutil.copy2(raw, bak)
+        except OSError:
+            pass
+        force = True
     if raw.exists() and force:
         # 重抓前备份：raw.sqlite 是采集结果，覆盖不可逆
         bak = raw.with_suffix(".sqlite.bak")

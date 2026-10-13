@@ -847,7 +847,7 @@ def compress_replies(reps: list[dict], top_n: int = 40, sub_top: int = 3) -> dic
 
 
 # ─────────────────────────── 输出 ───────────────────────────
-def save_sqlite(path: Path, meta, subs, dms, reps, ads):
+def save_sqlite(path: Path, meta, subs, dms, reps, ads, sources=None):
     con = sqlite3.connect(path)
     c = con.cursor()
     c.executescript("""
@@ -861,7 +861,24 @@ def save_sqlite(path: Path, meta, subs, dms, reps, ads):
         CREATE TABLE reply_sub(root_rpid TEXT, user TEXT, text TEXT, likes INTEGER);
         CREATE TABLE ad(t_start REAL, t_end REAL, category TEXT);
     """)
-    c.executemany("INSERT INTO meta VALUES(?,?)", [(k, str(v)) for k, v in meta.items()])
+    rows = [(k, str(v)) for k, v in meta.items()]
+    # 完成标记：记下【本次实际抓了哪些源】。
+    #
+    # 为什么需要它（实测踩到）：下游用「raw.sqlite 存在」判断「已抓」，
+    # 但抓取中途失败会留下残档 —— 表建好了、meta 有数据、其它表全空
+    # （实测某条抓残档：32KB、meta 15 行、四张内容表 0 行）。
+    # 于是它被判「已抓」，永远不会补 —— 一条静默的永久缺口。
+    #
+    # 而「内容表为空」又不能单独作为判据：有的视频本来就没字幕（纯画面/音乐），
+    # 那类会被误判成「抓残」而无限重抓。
+    #
+    # 所以让抓取端自己说清楚：【我跑完了，抓的是这几路】。
+    # 有了它，「本来就没有」与「没抓到」就能区分开。
+    if sources:
+        rows.append(("_done_sources", ",".join(sorted(sources))))
+    elif isinstance(meta, dict) and "_done_sources" in meta:
+        rows.append(("_done_sources", str(meta["_done_sources"])))
+    c.executemany("INSERT INTO meta VALUES(?,?)", rows)
     c.executemany("INSERT INTO subtitle VALUES(?,?,?)", [(s["from"], s["to"], s["text"]) for s in subs])
     c.executemany("INSERT INTO danmaku VALUES(?,?,?,?)", [(d["t"], d["text"], d["mode"], d["uid"]) for d in dms])
     c.executemany("INSERT INTO reply VALUES(?,?,?,?,?)",
@@ -1056,7 +1073,8 @@ def main():
     rep_c = compress_replies(reps, args.reply_top, args.sub_reply_top)
 
     # 入库用全量（一条不丢、可回溯）；digest 用过滤+去广告后的压缩视图
-    save_sqlite(outdir / "raw.sqlite", meta, subs, dms, reps, ads)
+    save_sqlite(outdir / "raw.sqlite", meta, subs, dms, reps, ads,
+                sources=sources)
 
     # ── RAG 层 ──
     if args.build_index:
