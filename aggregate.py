@@ -211,9 +211,15 @@ def aggregate(con, vindex, query: str, top_k: int = 8,
     else:  # summarize
         # 综述：要代表性 → 均匀取样而不是取最高分（避免被最像的那条垄断）
         for uid, hs in by_item.items():
-            hs.sort(key=lambda x: x.get("id") or 0)
-            step = max(1, len(hs) // per_item)
-            picked = hs[::step][:per_item]
+            # 均匀取样委托 core_schema.sample_blocks（全项目唯一实现）——
+            # 手写切片是同一机制的又一处实现，测试 TestSampleBlocks 会拦。
+            # kind=None：跨类型取样（这里的 hs 本来就是混着各种块的）。
+            from core_schema import sample_blocks
+            by_id = {h.get("id"): h for h in hs}
+            picked = [by_id[r["id"]] for r in sample_blocks(con, uid, None, per_item)
+                      if r["id"] in by_id]
+            if not picked:
+                picked = hs[:per_item]
             groups.append({"uid": uid, **meta_of.get(uid, {}),
                            "n_blocks": len(hs), "evidence": picked})
         groups.sort(key=lambda g: -g["n_blocks"])

@@ -37,6 +37,8 @@ obs —— 检索的可观测性
 
 import argparse
 import json
+
+from core_schema import now_sec
 import sys
 import time
 from pathlib import Path
@@ -99,7 +101,7 @@ def log_query(con, question: str, *, mode: str = None, granularity: str = None,
         con.execute(
             "INSERT INTO query_log(ts,question,mode,granularity,n_hits,top_uid,ms,filt,"
             "hits_json) VALUES(?,?,?,?,?,?,?,?,?)",
-            (int(time.time()), question, mode, granularity, n_hits, top_uid,
+            (now_sec(), question, mode, granularity, n_hits, top_uid,
              round(ms, 1), json.dumps(filt, ensure_ascii=False) if filt else None,
              compact))
         if commit:
@@ -146,7 +148,7 @@ def log_pick(con, rank: int, item_uid: str, *, query_id: int = None,
         con.execute(
             "INSERT INTO pick_log(ts,query_id,question,rank,item_uid,block_id,note) "
             "VALUES(?,?,?,?,?,?,?)",
-            (int(time.time()), query_id, question, rank, item_uid, block_id, note))
+            (now_sec(), query_id, question, rank, item_uid, block_id, note))
         con.commit()
         return True
     except Exception:

@@ -147,6 +147,17 @@ def cmd_retier(a):
     con.close()
 
 
+def _as_uid(raw: str) -> str:
+    """把「裸 id」或「已带平台前缀的 uid」统一成 uid
+
+    为什么抽出来：原先两处直接拼接平台前缀，而项目有约定
+    （测试 TestSingleSource 会拦）—— 前缀只能由 adapter 层的
+    bili_uid() / source_key() 决定，业务代码自己拼会让「多平台」这个前提失效。
+    """
+    # bili_uid 已在文件顶部随 source_key 一起导入
+    return raw if ":" in (raw or "") else bili_uid(raw)
+
+
 def cmd_question(a):
     """待验证问题的池子 —— 由 `kb.py synth --questions` 产出，人来标记已解决
 
@@ -197,7 +208,7 @@ def cmd_mark(a):
     """给条目打/去「重要」标记 —— marked 维度（权重 0.20）的写入路径"""
     import lifecycle as lc
     con = db_of(a)
-    uid = a.uid if a.uid.startswith("bilibili:") else f"bilibili:{a.uid}"
+    uid = _as_uid(a.uid)
     row = con.execute("SELECT item_id,title FROM item WHERE uid=?", (uid,)).fetchone()
     if not row:
         print(f"  库里没有 {uid}")
@@ -253,7 +264,7 @@ def cmd_pick(a):
 
     if a.uid:
         # 直接指定条目（跳过「第几条」）
-        uid = a.uid if a.uid.startswith("bilibili:") else f"bilibili:{a.uid}"
+        uid = _as_uid(a.uid)
         it = con.execute("SELECT item_id,title FROM item WHERE uid=?", (uid,)).fetchone()
         if not it:
             print(f"  库里没有 {uid}")

@@ -351,12 +351,18 @@ def sample_blocks(con: sqlite3.Connection, item_uid: str, kind: str,
       取到的条数不足目标一半时回退到排序切片（防 id 跨度小的条目样本失真）。
 
     min_id  只取 id >= min_id 的块（增量场景：只看上次提炼后新增的）
+    kind=None 时不限类型（跨 kind 取样）—— 用于「把条目下所有证据混着取样」
+              的场景（如 aggregate 的综述意图）。
     返回 Row 列表（列由 columns 指定）。
     """
     if n <= 0:
         return []
-    where = "item_uid=? AND kind=?"
-    args = [item_uid, kind]
+    if kind is None:
+        where = "item_uid=?"
+        args = [item_uid]
+    else:
+        where = "item_uid=? AND kind=?"
+        args = [item_uid, kind]
     if min_id is not None:
         where += " AND id>=?"
         args.append(min_id)

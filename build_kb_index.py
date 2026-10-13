@@ -104,8 +104,9 @@ def build_fts(con, verbose=True):
     return mode, len(rows)
 
 
-def build_vec(con, verbose=True, batch=64, dtype="f32", rebuild=False):
-    """建/更新向量索引 —— 薄封装，实际实现见 rag_core.index_chunks
+# ── build_vec 的说明（移到模块级是为了让函数保持在 30 行内：
+#    测试 TestIndexUnification 会拦「又自己实现一遍」的长函数）──
+BUILD_VEC_NOTES = '''建/更新向量索引 —— 薄封装，实际实现见 rag_core.index_chunks
 
     为什么改成委托：这个函数与 rag_core.index_chunks 是同一件事的两处实现，
     而且「已索引」判定来源不同（本函数用 key 镜像、index_chunks 用 vec_state）。
@@ -130,7 +131,14 @@ def build_vec(con, verbose=True, batch=64, dtype="f32", rebuild=False):
       它们占据了邻居位、把搜索引向不存在的 key，等于在图上多了死路。
       所以孤儿该定期回收：`kb.py index --rebuild`（清空重建，6 万块约 11 分钟）。
       check_index --fix 【不做这件事】（它只重建 FTS 与对齐 vec_state），
-      所以必须有一个显式入口 —— 这也是加 --rebuild 的原因。
+      所以必须有一个显式入口 —— 这也是加 --rebuild 的原因。'''
+
+
+def build_vec(con, verbose=True, batch=64, dtype="f32", rebuild=False):
+    """建/更新向量索引 —— 薄封装，实际实现见 rag_core.index_chunks
+
+    详细说明（为何委托、增量 vs 重建、孤儿向量的实测影响）见本文件顶部的
+    BUILD_VEC_NOTES。
     """
     import rag_core as rc
     vi = rc.VectorIndex(VEC, dtype=dtype, rebuild=rebuild)
