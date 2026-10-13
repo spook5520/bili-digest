@@ -560,6 +560,54 @@ def add_tag(con: sqlite3.Connection, item_uid: str, name: str,
                 (item_uid, name.strip(), kind, source))
 
 
+def backlog_count(con: sqlite3.Connection) -> int:
+    """还没抓过内容的条目数 —— 用来做 WIP 限制"""
+    return con.execute(
+        "SELECT COUNT(*) FROM item i WHERE NOT EXISTS("
+        "SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid)").fetchone()[0]
+
+
+def backlog_gate(con: sqlite3.Connection, action: str = "加新内容",
+                 limit: int = 50) -> None:
+    """WIP 限制 —— 在「加新内容」的路径上调用，未抓积压过多时【拦一下】
+
+    ★ 为什么要有这个（依据 arscontexta 的 behavioral anti-patterns 方法论）：
+      它指出 PKM 系统的失败【不在工具而在行为模式】，其中两个最致命：
+        · Collector's Fallacy（收藏 = 学习）
+        · under-processing（捕捉但不转化）
+      而解法是【结构性】的：
+        「WIP limits force processing over accumulation ——
+          当 inbox 满了，唯一的前进方向是处理，而不是继续收集」
+        「hook enforcement guarantees quality while instruction enforcement
+          merely suggests it」（钩子强制 vs 指令建议）
+
+      对照本项目：实测 353 条里 233 条（66%）【内容从未被接触】，
+      而四条「加新内容」的路径（discover / chain / pursue / import_collections）
+      【没有任何一处】会提这件事。也就是说：它可以无限收集，
+      而永远不处理 —— 正是它说的那个反模式，而且是在架构层面没有任何阻力。
+
+      我自己也是这个反模式的实例：这一整段会话里我加的几乎全是
+      系统（评估 / 统计 / 快照 / 评分统一 / 粒度 / 过滤），
+      而内容侧只有 8 条 seg_summary 试点。工具越精致，越像在产出。
+
+    ★ 为什么是「拦一下」而不是「禁止」：
+      批量导入（如首次导入整个收藏夹）是合理场景，硬禁会挡掉它。
+      所以默认拦、并告知数字与出路；要跳过由调用方显式决定。
+      这与项目里其他「该建议而非裁决」的地方一致（评分、断崖提示）。
+    """
+    n = backlog_count(con)
+    if n < limit:
+        return
+    raise SystemExit(
+        f"  [!] 还有 {n} 条内容未抓（占全部条目的多数），"
+        f"而你现在要{action}。\n"
+        f"      这正是 PKM 的典型反模式：收集不处理。\n"
+        f"      先处理它们的办法：\n"
+        f"        python batch_refine.py            抓取（分批 + 冷却，抗风控）\n"
+        f"        python kb.py list --tier raw      看哪些有内容、哪些没抓\n"
+        f"      确实要先加（如批量导入收藏夹）：在调用处传 force=True。")
+
+
 def _ensure_dims_col(con: sqlite3.Connection) -> None:
     """保证 lifecycle 有 dims 列（幂等）
 

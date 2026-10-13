@@ -212,6 +212,30 @@ def add_cli_args(p, *, with_db: bool = True):
 
 def run(a, con=None) -> dict:
     """业务逻辑（kb.py 与独立入口共用）"""
+    # ── WIP 限制 ──
+    #
+    # 依据 arscontexta 的 behavioral anti-patterns 方法论：
+    #   PKM 系统的失败不在工具而在行为模式，而是【结构性】解法 ——
+    #   「WIP limits force processing over accumulation」（inbox 满了就只能处理）
+    #   「hook enforcement guarantees quality while instruction enforcement
+    #     merely suggests it」（强制 vs 建议）
+    #
+    # 放在这里而不是每个子命令里：discover 是「主动找新内容」的入口
+    # （搜索 → 候选 → 采纳），也就是收藏癖最容易发作的地方。
+    #
+    # ★ 我一度把它同时接到四个入口（discover/chain/pursue/import），
+    #   结果两个文件写坏、pursue 语法错。回退后只留这一处 ——
+    #   那本身就是这篇方法论说的另一个反模式（over-engineering：
+    #   用更多的机制去表达一个简单意图）。一个入口，够了。
+    try:
+        from core_schema import backlog_gate, connect as _cs_connect
+        from paths import DB as _DB
+        backlog_gate(con or _cs_connect(_DB), "搜索发现新内容")
+    except SystemExit:
+        raise
+    except Exception:
+        pass      # gate 本身不该因为数据库异常而挡住主流程
+
     if a.keyword:
         print(f"  搜索「{a.keyword}」…")
         rows = do_search(a.keyword, pages=a.pages)
