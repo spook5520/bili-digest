@@ -62,6 +62,23 @@ DISCARD_THRESHOLD = 0.18   # < 此分且无收藏 → discarded
 # 见 score_item 的 marked 维度说明 —— 不存 reason 是因为 reason 会被重算覆盖。
 MARK_TAGS = ("important", "manual", "star")
 
+# HYSTERESIS  滞回带宽（进入某档要比留在该档更难）
+#
+# 为什么需要（控制论视角的审视结果）：
+#   阈值型决策没有滞回时，输入在阈值附近微动就会让输出反复横跳。
+#   实测 353 条里有 5 条的分数落在 knowledge 门槛（0.55）±0.02 内 ——
+#   而 score 的输入包含【会增长的量】（弹幕数、评论数、收藏数），
+#   所以抖动不是假设而是必然。
+#
+#   后果很实在：档位决定「哪些进 Obsidian 导出」，横跳意味着
+#   用户看到的知识地图会无缘无故变化（与社区发现不可复现是同一类病）。
+#
+#   滞回的做法（等价于施密特触发器）：把「进入」与「留在」用两个阈值
+#     · 已在 knowledge  → score 掉到 KEEP - HYSTERESIS 以下才离开
+#     · 不在 knowledge  → score 涨到 KEEP + HYSTERESIS 以上才进入
+#   这样单次微扰（小于带宽）不会改档，只有【持续的方向性变化】才会。
+HYSTERESIS = 0.03
+
 # 条目级评分器（统一抽象，见 score.py）
 # 权重与 W 逐项对应；W["penalty"] 是负值，故取绝对值传给 penalties。
 from score import Factor, Scorer as _Scorer, factor_bool as _fb  # noqa: E402
@@ -318,10 +335,36 @@ def decide(con: sqlite3.Connection, item_uid: str, rules: dict | None = None,
               + (" marked" if s.get("marked") else "")
               + (f" src={s.get('source', 0):.2f}" if s.get("source") else ""))
 
+    # 滞回：进入与留在某档用不同阈值（见 HYSTERESIS 的说明）
+    prev_tier = None
+    if lc:
+        try:
+            prev_tier = lc["tier"]
+        except (IndexError, KeyError, TypeError):
+            prev_tier = None
+
     if s["blocked"]:
         tier, reason = TIER_DISCARDED, f"blocked:{s['block_reason']}"
-    elif s["score"] >= KEEP_THRESHOLD:
-        tier, reason = TIER_KNOWLEDGE, f"score={s['score']:.3f} [{detail}]"
+        s["tier"] = tier
+        s["reason"] = reason
+        if apply:
+            set_tier(con, item_uid, tier, s["score"], reason, s["ttl"])
+        return s
+
+    # 先定「够不够 knowledge」（带滞回），再定「会不会被丢」
+    if prev_tier == TIER_KNOWLEDGE:
+        # 已在 knowledge 档：要掉到「门槛 - 带宽」以下才离开（更难被踢出去）
+        is_knowledge = s["score"] >= KEEP_THRESHOLD - HYSTERESIS
+        if is_knowledge:
+            reason = f"kept({s['score']:.3f}) [{detail}]"
+    else:
+        # 不在 knowledge 档：要涨到「门槛 + 带宽」以上才进入（更难挤进来）
+        is_knowledge = s["score"] >= KEEP_THRESHOLD + HYSTERESIS
+        if is_knowledge:
+            reason = f"score={s['score']:.3f} [{detail}]"
+
+    if is_knowledge:
+        tier = TIER_KNOWLEDGE
     elif s["score"] < DISCARD_THRESHOLD:
         if s["saved"]:
             tier, reason = TIER_CACHE, f"low({s['score']:.3f}) but saved [{detail}]"
