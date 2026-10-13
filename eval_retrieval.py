@@ -124,6 +124,43 @@ def build_queries(con, kind: str = "title", limit: int = 40) -> list:
                 ws = [w for w in ws if w and len(w) >= 2]
                 if len(ws) >= 3:
                     out.append((r["uid"], " ".join(ws[:3])))
+    elif kind == "fragment":
+        # 片段档：从条目内容里截一段当查询，期望命中该条目。
+        #
+        # 为什么要这一档（这是实测逼出来的）：标题档 R@1 = 100%（饱和），
+        # 主题词档的查词是 LLM 的抽象概括、与原文有语义鸿沟 —— 两者都不像
+        # 用户的真实处境。而 tip-of-the-tongue 研究给出的答案是「部分激活」：
+        # 想不起来时人持有的是【部分线索】。实测也印证了 ——
+        # 用完整标题（哪怕记错同音字/形近字）都能排第 1（向量检索兜住了），
+        # 但改成「只给内容片段」，排名就出现波动（1 1 1 3 1 9 2 2）。
+        # 所以片段档才是能分辨的那一档。
+        #
+        # 取【中段】而不是开头：开头常是「这是一期…」「大家好」这类套话，
+        # 与条目的独特性无关，会让每个片段都命中一堆条目。
+        for r in con.execute("""SELECT i.uid, i.item_id FROM item i
+                                WHERE EXISTS(SELECT 1 FROM content_block cb
+                                             WHERE cb.item_uid=i.uid
+                                             AND cb.kind='subtitle_seg')"""):
+            seg = con.execute("""SELECT text FROM content_block
+                                 WHERE item_uid=? AND kind='subtitle_seg'
+                                 ORDER BY offset_sec LIMIT 40""", (r["uid"],)).fetchall()
+            if len(seg) < 4:
+                continue
+            # ★ 从中间那一【段】里再截一小节 —— 第一版直接拿整段当查询，
+            #   37 条里只有 1 条通过（段中位 429 字，而我限制 20~120）。
+            #   第二版按标点切句，结果 0 条通过 —— 因为 subtitle_seg 的 text
+            #   是【空格分隔的字幕词】（「因为书籍没有精美画面 但我依然坚持…」），
+            #   本来就几乎没有句读标点，整段被当成一句。
+            #   改成按空格把词组装到目标长度：这才是「用户记得的那一小段」的粒度。
+            mid_seg = " ".join((seg[len(seg) // 2]["text"] or "").split())
+            toks = mid_seg.split(" ")
+            piece = ""
+            for t in toks:
+                if len(piece) + len(t) + 1 > 80:
+                    break
+                piece = (piece + " " + t).strip()
+            if 18 <= len(piece) <= 80:
+                out.append((r["uid"], piece))
     return out[:limit]
 
 
@@ -260,7 +297,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("limit", nargs="?", type=int, default=24)
     ap.add_argument("--qkind", default="title",
-                    choices=["title", "topic"])
+                    choices=["title", "topic", "fragment"])
     ap.add_argument("--compare", action="store_true",
                     help="额外跑一组参数对比（检验评估的分辨力）")
     a = ap.parse_args()
