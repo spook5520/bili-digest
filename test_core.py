@@ -180,7 +180,6 @@ class TestInvariants(unittest.TestCase):
 
     def test_louvain_finds_known_structure(self):
         """有唯一正确答案的构造图：两个团必须被分成【恰好两个】社区
-
         这是比「Q 不降」更强的检验 —— 它要求算法真的找到结构，
         而不只是「别把 Q 弄低」。实测价值：
         此前缺阶段二（社区聚合）时，这张图被分成 4 个社区、
@@ -230,6 +229,57 @@ class TestInvariants(unittest.TestCase):
             sides = {n[0] for n in mem}
             self.assertEqual(len(sides), 1,
                              f"社区 {mem} 跨了两个团 —— 结构没被识别")
+
+    def test_form_filter_semantics(self):
+        """形式过滤（时长/块数）的语义 —— 三条容易写错的边界
+
+        补这个过滤器的起因：按「检索策略决定内容构建」（INTERACT 2025 的
+        Obsidian 案例）逐条核对「用户会怎么问」与「库里存了什么」，
+        发现「形式」是半通状态 —— duration_sec 一直在 item 表里，
+        但没有查询入口。用户确实会这么想：「那个很长的教程」
+        「那个弹幕特别多的视频」。
+
+        三条边界（都是能写错的地方）：
+          ① 无任何条件 → 返回全部（而不是空集）——
+             若返回空，调用方会把「没给条件」误当成「没命中」而清空结果
+          ② duration_sec 为 NULL 的条目【不命中】任何时长条件 ——
+             不能用 COALESCE(0)，否则未知时长会被当成「0 秒」涌进短结果里
+          ③ 空 uid 列表 → 空集（而不是全表扫描）
+        """
+        import sqlite3
+        import form_filter as ff
+
+        con = sqlite3.connect(":memory:")
+        con.executescript("""
+            CREATE TABLE item(uid TEXT PRIMARY KEY, duration_sec REAL);
+            CREATE TABLE content_block(id INTEGER PRIMARY KEY, item_uid TEXT);
+        """)
+        # a: 100 秒 + 3 块    b: 90 分钟 + 1 块    c: 时长未知 + 2 块
+        con.executemany("INSERT INTO item VALUES(?,?)",
+                        [("a", 100.0), ("b", 5400.0), ("c", None)])
+        blocks = [(1, "a"), (2, "a"), (3, "a"), (4, "b"), (5, "c"), (6, "c")]
+        con.executemany("INSERT INTO content_block VALUES(?,?)", blocks)
+        allu = ["a", "b", "c"]
+
+        # ① 无条件下返回全部
+        self.assertEqual(ff.form_filter(con, allu), {"a", "b", "c"})
+        # ② NULL 时长不命中任何时长条件
+        self.assertEqual(ff.form_filter(con, allu, max_duration=200), {"a"},
+                         "时长未知的条目不该被算作「很短」")
+        self.assertEqual(ff.form_filter(con, allu, min_duration=10), {"a", "b"},
+                         "时长未知的条目也不该被算作「很长」")
+        # ③ 空输入
+        self.assertEqual(ff.form_filter(con, []), set())
+        # 块数（子查询）
+        self.assertEqual(ff.form_filter(con, allu, min_blocks=3), {"a"})
+        self.assertEqual(ff.form_filter(con, allu, max_blocks=2), {"b", "c"})
+        # 组合：两个条件同时施加是「与」
+        # （这里我第一版把期待写成 {"b"}，跑出来是 {"a"} —— 实现是对的：
+        #   a 时长 100 ≥10 且块数 3 ≥2；b 只有 1 块不满足。
+        #   写测试时的心算也会错，这正是测试要拦的那种错。）
+        self.assertEqual(ff.form_filter(con, allu, min_duration=10,
+                                        min_blocks=2), {"a"})
+        con.close()
 
 
 # ─────────────────────── temporal ───────────────────────

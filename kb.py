@@ -538,7 +538,9 @@ def cmd_search(a):
     hits = rc.hybrid(con, vi, a.query, top_k=k,
                      item_filter=a.uid, kinds=a.kinds.split(",") if a.kinds else None,
                      since=a.since, until=a.until,
-                     time_field=a.time_field, recency=a.recency)
+                     time_field=a.time_field, recency=a.recency,
+                     min_duration=a.min_duration, max_duration=a.max_duration,
+                     min_blocks=a.min_blocks, max_blocks=a.max_blocks)
     if not a.no_rerank:
         hits = rc.heuristic_rerank(hits, a.query)
     tinfo = ""
@@ -546,6 +548,28 @@ def cmd_search(a):
         tinfo = f"  时间 {tp.describe(a.since, a.until)}（按 {a.time_field}）"
     if a.recency:
         tinfo += f"  近期加权 {a.recency}"
+    # 形式过滤也要回显 —— 否则「结果变少了」会被误当成「库里没有」。
+    # （这是检索界面的一条老规矩：任何筛选条件都要说清，
+    #   因为「N 条」这个数字本身看不出是被筛过的。）
+    finfo = []
+    if a.min_duration is not None or a.max_duration is not None:
+        lo, hi = a.min_duration, a.max_duration
+        if lo and hi:
+            finfo.append(f"时长 {lo // 60}~{hi // 60}分")
+        elif lo:
+            finfo.append(f"时长 ≥{lo // 60}分")
+        else:
+            finfo.append(f"时长 ≤{hi // 60}分")
+    if a.min_blocks is not None or a.max_blocks is not None:
+        lo, hi = a.min_blocks, a.max_blocks
+        if lo is not None and hi is not None:
+            finfo.append(f"块数 {lo}~{hi}")
+        elif lo is not None:
+            finfo.append(f"块数 ≥{lo}")
+        else:
+            finfo.append(f"块数 ≤{hi}")
+    if finfo:
+        tinfo += "  形式 " + "·".join(finfo)
     print(f"  混合检索 命中 {len(hits)} 条（top-k={k}"
           f"{'，自适应' if a.auto_k else ''}）{tinfo}")
     # 断崖提示 —— 把「注意力成本」与「结果分布」说清楚。
@@ -586,6 +610,16 @@ def cmd_search(a):
         if 0 < rows_n < 10:
             tip.append(f"已攒 {rows_n} 条采纳，到 10 条就能看出排序问题在哪")
         print(f"  · {' · '.join(tip)}")
+        # 「感受」这条线索的入口提示。
+        # 按 INTERACT 2025 那篇 Obsidian 案例核对「用户会怎么问」与
+        # 「库里存了什么」时，annotation 是半通状态：能存（kb.py annotate）、
+        # 能搜（进了 FTS），但【没有任何地方提示它存在】——
+        # 用户不知道可以写，于是那条线索实际上是空的。
+        # 提示只在「结果看起来还没定论」（命中少或分数齐平）时出现，
+        # 免得每次检索都刷一行噪声。
+        if len(hits) < 3 or _cl["flat"]:
+            print("  · 想留一句自己的判断：kb.py annotate --add <条目> \"...\""
+                  "（会进检索，以后能搜到）")
     except Exception:
         pass
     print()
@@ -956,6 +990,12 @@ def main():
     p.add_argument("--until", help="结束时间，省略表示到现在")
     p.add_argument("--time-field", default="saved_at",
                    choices=["saved_at", "published_at"])
+    # 形式线索（时长 / 块数）—— 用户会这么问：「那个很长的教程」
+    # 「那个弹幕特别多的视频」。数据一直在 item.duration_sec 里，只是缺入口。
+    p.add_argument("--min-duration", type=int, metavar="秒", help="最短时长")
+    p.add_argument("--max-duration", type=int, metavar="秒", help="最长时长")
+    p.add_argument("--min-blocks", type=int, help="内容块数下限（弹幕/评论多 = 块多）")
+    p.add_argument("--max-blocks", type=int, help="内容块数上限")
     p.add_argument("--recency", type=float, default=0.0,
                    help="0~1 的近期加权强度，0 不启用")
     p.add_argument("--no-rerank", action="store_true")

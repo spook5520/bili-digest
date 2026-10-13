@@ -495,7 +495,10 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
            item_filter: str | None = None,
            kinds: list[str] | None = None,
            since=None, until=None, time_field: str = "saved_at",
-           recency: float = 0.0, kw_weight: float = 0.0) -> list[dict]:
+           recency: float = 0.0, kw_weight: float = 0.0,
+           min_duration: int | None = None, max_duration: int | None = None,
+           min_blocks: int | None = None, max_blocks: int | None = None,
+           ) -> list[dict]:
     """向量 + 全文，RRF 融合
 
     kw_weight  关键词二部图（keywords.py）的融合权重，0 = 不启用。
@@ -593,6 +596,18 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     if has_time_filter:
         uids = list({rows_map[b]["item_uid"] for b in rows_map})
         keep_uids = set(_tp.filter_items(con, uids, since, until, time_field))
+
+    # 形式过滤（时长 / 块数）：与时间过滤同构 —— 一次判定，主循环里筛。
+    # 补这个是因为「形式」是用户会用的线索（「那个很长的教程」
+    # 「那个弹幕特别多的视频」），而数据一直在 item.duration_sec 里、
+    # 只是没有查询入口。块数则用子查询一次算完（不逐条查库）。
+    if any(v is not None for v in (min_duration, max_duration,
+                                   min_blocks, max_blocks)):
+        import form_filter as _ff
+        uids = list({rows_map[b]["item_uid"] for b in rows_map})
+        form_keep = _ff.form_filter(con, uids, min_duration, max_duration,
+                                    min_blocks, max_blocks)
+        keep_uids = form_keep if keep_uids is None else (keep_uids & form_keep)
 
     out, seen = [], set()
     for bid, sc in ranked:
