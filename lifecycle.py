@@ -253,7 +253,14 @@ def score_item(con: sqlite3.Connection, item_uid: str,
     #   而「手动入库 + 内容空洞」的仍过不了 0.55 门槛。
     ncoll = con.execute("SELECT COUNT(*) FROM collection_member WHERE item_uid=?",
                         (item_uid,)).fetchone()[0]
-    saved = 1.0 if ncoll >= 1 else 0.5
+    # 「不在收藏」给 0.3 而不是 0.5 —— 这个数是算出来的，不是拍的：
+    #   底分 = saved×0.28 + src中位×0.14。取 0.5 时底分 0.188，
+    #   而 DISCARD_THRESHOLD 是 0.18 → 底分【超过】阈值，于是「丢弃」
+    #   这一档结构上不可能触发（实测 353 条最低 0.229、0 条被丢）。
+    #   取 0.3 时底分 0.132，低于阈值 → 丢弃可触发；
+    #   而它仍非零，保留了「不在收藏 ≠ 零意图」的本意。
+    #   在收藏的（1.0）底分 0.328，远高于阈值 → 不会被误丢。
+    saved = 1.0 if ncoll >= 1 else 0.3
     saved_bonus = min(ncoll - 1, 2) * 0.3 if ncoll > 1 else 0.0
 
     # 2) 手动标记（「这条重要」）—— 权重 0.20，是第二大的维度。
@@ -431,7 +438,7 @@ def _dims_snapshot(s: dict) -> dict:
 
 
 def _decide_tier(s: dict, prev_tier: str | None, has_raw: bool,
-                 detail: str = "") -> tuple[str, str]:
+                 detail: str = "", n_blocks: int | None = None) -> tuple[str, str]:
     """档位判定（含滞回）—— decide 与 sweep 共用
 
     为什么必须抽出来：这两个路径此前【各写了一遍判定】，而且不一致 ——
@@ -441,8 +448,19 @@ def _decide_tier(s: dict, prev_tier: str | None, has_raw: bool,
     而 sweep 算出 cache 310/knowledge 42/raw 1（实测）。
     用户看到的分档取决于【谁最后写的】—— 而 retier 走 sweep、入库走 decide。
 
-    抽成一个函数后，两者只在「怎么拿数据」上不同（这正是它们该有的区别：
-    一个逐条查、一个用预取），而【判定规则唯一】。
+    ★ n_blocks：内容块数。它【不改变档位】，只用来在 reason 里标出
+      「这条还没抓」—— 让那件事可见。
+
+      我一度想用它把「0 块」的条目直接判成 raw（理由：cache 的语义是
+      「有内容但不值得提炼」，对无内容的条目是错的标签）。但那是【错的】：
+      原设计（本函数上方的注释）写的是「其余 → cache；若留了原始材料则标
+      raw 备回溯」—— 也就是 cache 是【默认档】、raw 是【有材料的】。
+      0 块 = 没材料 → 归 cache 正是设计意图。改成 raw 之后
+      cache 归零（313 条全 raw），那本身就说明我把语义搞反了。
+
+      所以回退：档位逻辑不动，只在 reason 里让「未抓」可见 ——
+      需要「未抓」这个信息的地方（待抓清单）本来就有别的统计口径
+      （job_log / 无块计数），不必靠 tier 表达。
     """
     if s["blocked"]:
         return TIER_DISCARDED, f"blocked:{s['block_reason']}"
@@ -458,7 +476,9 @@ def _decide_tier(s: dict, prev_tier: str | None, has_raw: bool,
         if s["saved"]:
             return TIER_CACHE, f"low({s['score']:.3f}) but saved [{detail}]"
         return TIER_DISCARDED, f"low({s['score']:.3f}) [{detail}]"
-    return (TIER_RAW if has_raw else TIER_CACHE), f"mid({s['score']:.3f}) [{detail}]"
+    _tag = " no-content（未抓）" if (n_blocks == 0) else ""
+    return (TIER_RAW if has_raw else TIER_CACHE), \
+        f"mid({s['score']:.3f}) [{detail}]{_tag}"
 
 
 def decide(con: sqlite3.Connection, item_uid: str, rules: dict | None = None,
@@ -535,7 +555,10 @@ def decide(con: sqlite3.Connection, item_uid: str, rules: dict | None = None,
         return s
 
     # 判定规则见 _decide_tier（与 sweep 共用同一份，避免两处各写一遍）
-    tier, reason = _decide_tier(s, prev_tier, has_raw, detail)
+    # n_blocks 传进去 —— 让「有没有内容」先于分数决定（见 _decide_tier 的说明）
+    _nb = con.execute("SELECT COUNT(*) FROM content_block WHERE item_uid=?",
+                      (item_uid,)).fetchone()[0]
+    tier, reason = _decide_tier(s, prev_tier, has_raw, detail, n_blocks=_nb)
 
     s["tier"] = tier
     s["reason"] = reason
@@ -671,7 +694,8 @@ def score_from_prefetch(item: dict, pf: dict, rules: dict) -> dict:
     #   原为 0.0，而 score_item 早前改成了 0.5（理由：不在收藏 ≠ 零意图，
     #   它只是没进收藏夹）—— 改的时候漏了这一处，于是两个实现又分岔。
     #   这正是「同一逻辑两处实现」的典型代价：改一处必须想起另一处。
-    saved = 1.0 if ncoll >= 1 else 0.5
+    # 0.3 而非 0.5：见 score_item 里的验算（0.5 的底分会淹没 DISCARD 阈值）
+    saved = 1.0 if ncoll >= 1 else 0.3
     saved_bonus = min(ncoll - 1, 2) * 0.3 if ncoll > 1 else 0.0
 
     lc = pf["lc"].get(uid)
@@ -751,7 +775,8 @@ def sweep(con: sqlite3.Connection, apply: bool = False,
         # ★ 判定走共用函数（此前这里内联了一份，而且【没有滞回】，
         #   于是同一份数据 retier 与 decide 算出不同分档：
         #   decide 给 cache 233/knowledge 40/raw 80，sweep 给 cache 310/knowledge 42/raw 1）
-        tier, reason = _decide_tier(s, prev_tier, has_raw, _d)
+        tier, reason = _decide_tier(s, prev_tier, has_raw, _d,
+                                    n_blocks=pf.get("blk_n", {}).get(item["uid"], 0))
 
         out["total"] += 1
         out["by_tier"][tier] = out["by_tier"].get(tier, 0) + 1
