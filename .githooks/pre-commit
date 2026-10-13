@@ -73,19 +73,10 @@ check_content 'PiliNara|PiliPlus|\.dsh/|credentials\.yaml|SBL_API_KEY|GJ_API_KEY
 # 凭据字面值
 check_content 'SESSDATA=[A-Za-z0-9]{10}|sk-[a-zA-Z0-9]{20}|gho_[A-Za-z0-9]{20}' "凭据字面值"
 
-# ── ② commit message 也扫（这是我最容易漏的地方）──
-MSG=$(git log --format=%B -1 --no-walk 2>/dev/null || echo "")
-# pre-commit 阶段 message 还没生成，改用 .git/COMMIT_EDITMSG（若存在）
-if [ -f .git/COMMIT_EDITMSG ]; then
-  MSG=$(cat .git/COMMIT_EDITMSG)
-fi
-if echo "$MSG" | grep -qP 'BV(?!x{10}\b|Test)[0-9A-Za-z]{10}|spook|隔壁的程序员'; then
-  echo "  ✗ commit message 含敏感标识（真实 BV / 用户名 / UP 主名）"
-  echo "$MSG" | grep -nP 'BV(?!x{10}\b|Test)[0-9A-Za-z]{10}|spook|隔壁的程序员' | head -3 | sed 's/^/      /'
-  FAIL=1
-else
-  echo "  ✓ commit message"
-fi
+# ── ② commit message 的检查已移到 .githooks/commit-msg ──
+#   原因：pre-commit 阶段 Git 还没写入本次的 message，
+#   .git/COMMIT_EDITMSG 里是【上一次】的内容 —— 那一步有延迟，既漏又误伤。
+#   实测：本次提交被拦下，报的却是上一次提交消息里的 BV 号。
 
 # ── ③ 不该提交的临时文件 ──
 BADFILES=""

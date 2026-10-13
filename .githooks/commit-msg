@@ -1,0 +1,50 @@
+#!/bin/sh
+# 检查 commit message —— 用 commit-msg hook 而不是 pre-commit
+#
+# 为什么必须分开（这是 hook 自己的一个 bug）
+#   原先把 message 检查写在 pre-commit 里，读 .git/COMMIT_EDITMSG。
+#   但 pre-commit 阶段 Git 【还没写入】本次的 message ——
+#   COMMIT_EDITMSG 里留着的是【上一次】的内容。
+#   实测：提交「grow」时它去扫了「grow」的 message（对的），
+#   但下一次提交（生命周期评分的改动）被拦下，报的却是 grow 那次里的 BV 号。
+#   也就是说 pre-commit 的 message 检查有一步延迟，既会漏也会误伤。
+#
+#   Git 为此专门提供了 commit-msg hook：它接收 message 文件路径作为 $1，
+#   此时写的就是本次的 message。
+#
+# 与 pre-commit 的分工：
+#   pre-commit    查内容（真实 BV / 路径 / 客户端痕迹 / 凭据 / 文件类型）
+#   commit-msg    查 message（本文件）
+
+MSG_FILE="$1"
+[ -f "$MSG_FILE" ] || exit 0
+
+FAIL=0
+
+# 真实 BV（占位符 BVTestExample / BVxxxxxxxxxx 放行）
+if grep -qP 'BV(?!x{10}\b|Test)[0-9A-Za-z]{10}' "$MSG_FILE"; then
+  echo "  ✗ commit message 含真实 BV 号"
+  grep -nP 'BV(?!x{10}\b|Test)[0-9A-Za-z]{10}' "$MSG_FILE" | head -3 | sed 's/^/      /'
+  FAIL=1
+fi
+
+# 本地路径 / 用户名
+if grep -qP '([A-Za-z]:[\\/](Users|prompts))|/home/[a-z]+/|spook' "$MSG_FILE"; then
+  echo "  ✗ commit message 含本地路径或用户名"
+  FAIL=1
+fi
+
+# 客户端与宿主痕迹
+if grep -qP 'PiliNara|PiliPlus|\.dsh/|credentials\.yaml' "$MSG_FILE"; then
+  echo "  ✗ commit message 含客户端/宿主痕迹"
+  FAIL=1
+fi
+
+if [ "$FAIL" -eq 1 ]; then
+  echo "  ── message 检查未通过，提交已阻止 ──"
+  echo "    确需提交请用 git commit --no-verify（并说明原因）"
+  exit 1
+fi
+
+echo "  ✓ commit message"
+exit 0
