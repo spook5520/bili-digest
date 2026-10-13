@@ -58,6 +58,16 @@ IMPORT_DERIVED = {
     "summary": "summary",
     "key_points": "key_points",
     "insights": "insights",
+    # growth（增量提炼的 diff）必须在这里 —— 否则它就是「产出了但检索不到」
+    # 的静默降级：extract_incremental 写进 derived 表，但 sync_derived 不认它，
+    # 于是「视频有热度后多了哪些观点」这件事在检索面上完全不可见。
+    # 实测：跑通增量提炼后查 content_block，只有 summary/key_points/insights，
+    # 没有 growth。（这条链路此前没跑过，所以缺口一直没暴露。）
+    "growth": "growth",
+    # audience（观众视角）同理 —— 它是提炼产物之一、也是「观众怎么看」的检索入口。
+    # topics 刻意不加：它是主题词（短、偏元数据），索引进内容块只会变噪声
+    # （此前把 topics 当检索入口试过，实测无收益）。
+    "audience": "audience",
 }
 
 
@@ -80,6 +90,39 @@ def _render(value) -> str:
         return str(value)
     if isinstance(v, str):
         return v
+    # growth 形态：{"new_points": [...], "new_audience": [...],
+    #              "new_insights": [...], "revisions": [...], "growth_note": "..."}
+    #
+    # 必须专门渲染，否则会落到最后的 json.dumps —— 那样虽然也能索引，
+    # 但内容块里是一坨 JSON 字面量，向量与 FTS 拿到的都是噪声
+    # （键名、括号、引号都会被当成词）。
+    # 而且这个形态的语义是「相对首次提炼的增量」，渲染时要带上这层含义，
+    # 否则检索到它的人不知道「这些观点是后来才有的」。
+    if isinstance(v, dict) and ("new_points" in v or "growth_note" in v
+                                or "new_insights" in v):
+        parts = []
+        note = (v.get("growth_note") or "").strip()
+        if note:
+            parts.append(f"（增量更新）{note}")
+        elif any(v.get(k) for k in ("new_points", "new_insights", "new_audience")):
+            parts.append("（增量更新）该条目的素材后来增长了，以下是新增内容")
+        for key, label in (("new_insights", "新增结论"),
+                           ("new_points", "新增要点"),
+                           ("new_audience", "新增观众关注"),
+                           ("revisions", "对既有结论的修正")):
+            for x in (v.get(key) or []):
+                if isinstance(x, dict):
+                    body = x.get("claim") or x.get("text") or ""
+                    cites = x.get("block_ids") or x.get("cites") or []
+                    if body and cites:
+                        parts.append(f"[{label}] {body}（证据 {', '.join(map(str, cites))}）")
+                    elif body:
+                        parts.append(f"[{label}] {body}")
+                    else:
+                        parts.append(f"[{label}] {json.dumps(x, ensure_ascii=False)}")
+                else:
+                    parts.append(f"[{label}] {x}")
+        return "\n".join(p for p in parts if p)
     if isinstance(v, list):
         parts = []
         for x in v:
