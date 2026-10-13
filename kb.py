@@ -167,6 +167,105 @@ def cmd_mark(a):
     con.close()
 
 
+def cmd_pick(a):
+    """记一次「采纳」—— 检索后哪条真的有用。
+
+    这是本项目唯一的【真实反馈信号】：它同时说明「这条对」与
+    「它排在第几名」。（此前只记了问了什么、命中几条，没记哪条被用了，
+    导致「评分好不好」「排序对不对」都只能靠抽样看标题来判断。）
+    """
+    import obs
+    con = db_of(a)
+    obs.ensure_pick_table(con)
+
+    if a.list:
+        rows = con.execute("SELECT * FROM pick_log ORDER BY id DESC LIMIT 30").fetchall()
+        if not rows:
+            print("  还没有采纳记录。用法：先 kb.py search \"...\"，再看结果，"
+                  "然后 kb.py pick <第几条>")
+            con.close()
+            return
+        print(f"  最近 {len(rows)} 条采纳:")
+        for r in rows:
+            it = con.execute("SELECT item_id, title FROM item WHERE uid=?",
+                             (r["item_uid"],)).fetchone()
+            print(f"    #{r['rank']:<2} {r['item_uid'].split(':')[-1]:<14} "
+                  f"{str(it['title'])[:36] if it else '(条目已不在)'}"
+                  f"{'  · ' + r['note'] if r['note'] else ''}")
+        # 排名分布 —— 这是「排序质量」的直接证据
+        dist = {}
+        for r in con.execute("SELECT rank, COUNT(*) n FROM pick_log "
+                             "WHERE rank IS NOT NULL GROUP BY rank ORDER BY rank"):
+            dist[r["rank"]] = r["n"]
+        if dist:
+            tot = sum(dist.values())
+            top1 = dist.get(1, 0)
+            print("  排名分布: " + " · ".join(f"{k}位×{v}" for k, v in dist.items()))
+            print(f"  top1 占比 {top1/tot*100:.0f}%（越高说明排序越准）")
+        con.close()
+        return
+
+    if a.uid:
+        # 直接指定条目（跳过「第几条」）
+        uid = a.uid if a.uid.startswith("bilibili:") else f"bilibili:{a.uid}"
+        it = con.execute("SELECT item_id,title FROM item WHERE uid=?", (uid,)).fetchone()
+        if not it:
+            print(f"  库里没有 {uid}")
+            con.close()
+            return
+        lq = obs.last_query(con)
+        ok = obs.log_pick(con, 0, uid, query_id=lq["id"] if lq else None,
+                          question=lq["question"] if lq else None, note=a.note)
+        print(f"  {'✓' if ok else '✗'} 采纳 {it['item_id']}  {str(it['title'])[:44]}")
+        con.close()
+        return
+
+    if not a.rank:
+        print("  用法: kb.py pick <第几条>   或   kb.py pick --uid BVxxxx  或  kb.py pick --list")
+        con.close()
+        return
+
+    lq = obs.last_query(con)
+    if not lq:
+        print("  还没有检索记录 —— 先跑一次 kb.py search")
+        con.close()
+        return
+
+    # 从【存下来的命中】里取第 rank 条 —— 不再重跑查询。
+    #
+    # 为什么不能重跑（这是设计上的一个错误，实测才发现）：
+    #   重跑的 top_k / granularity 未必与用户当时看的一致，于是「第 N 条」
+    #   可能是另一个块。实测：search 显示第 2 条是「今天呢我们就来一期
+    #   FRIDA 的 hook」，而重跑后 pick 2 记成了「安卓 Python+Frida Hook入门教程」，
+    #   并且 pick 2 与 pick 4 指向了同一个条目。
+    #   采纳记录的意义就在于「用户确实看到的哪一条」，重跑会破坏这个语义。
+    stored = None
+    try:
+        if lq.get("hits_json"):
+            stored = json.loads(lq["hits_json"])
+    except Exception:
+        stored = None
+
+    if not stored:
+        print("  最近那次查询没有存下命中（可能是旧版本记的）—— 重新 search 一次再来")
+        con.close()
+        return
+    if len(stored) < a.rank:
+        print(f"  最近查询「{lq['question']}」当时只列出 {len(stored)} 条，"
+              f"没有第 {a.rank} 条")
+        con.close()
+        return
+    h = stored[a.rank - 1]
+    uid = h.get("uid")
+    ok = obs.log_pick(con, a.rank, uid, query_id=lq["id"], question=lq["question"],
+                      block_id=h.get("block_id"), note=a.note)
+    it = con.execute("SELECT item_id,title FROM item WHERE uid=?", (uid,)).fetchone()
+    print(f"  {'✓' if ok else '✗'} 采纳最近查询「{lq['question']}」的第 {a.rank} 条")
+    print(f"     {str(it['title'])[:52] if it else uid}")
+    print(f"     {str(h.get('text'))[:70]}")
+    con.close()
+
+
 def cmd_note(a):
     import obsidian_out as oo
     con = db_of(a)
@@ -252,6 +351,7 @@ def _log_search(con, a, hits, mode, gran, t0, top_uid=None):
             con, getattr(a, "query", "") or "",
             mode=mode, granularity=gran, n_hits=len(hits),
             top_uid=top_uid, ms=(_t.time() - t0) * 1000.0,
+            hits=hits,          # 连命中一起存 —— `kb.py pick N` 要按用户看到的第 N 条记
             filt={"since": getattr(a, "since", None),
                   "until": getattr(a, "until", None),
                   "uid": getattr(a, "uid", None),
@@ -614,6 +714,13 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="建库").set_defaults(fn=cmd_init)
+
+    p = sub.add_parser("pick", help="记一次「采纳」—— 检索后哪条真的有用（唯一的真实反馈）")
+    p.add_argument("rank", nargs="?", type=int, help="第几条（对最近一次 search）")
+    p.add_argument("--uid", help="直接指定条目，跳过排名")
+    p.add_argument("--note", help="为什么有用（可选）")
+    p.add_argument("--list", action="store_true", help="看已采纳记录与排名分布")
+    p.set_defaults(fn=cmd_pick)
 
     p = sub.add_parser("mark", help="给条目打/去「重要」标记（影响评分 0.20 的维度）")
     p.add_argument("uid", help="条目 id，如 BVxxxxxxxxxx 或 bilibili:BVxxxxxxxxxx")

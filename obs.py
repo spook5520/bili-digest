@@ -67,26 +67,181 @@ def ensure_table(con):
 
 def log_query(con, question: str, *, mode: str = None, granularity: str = None,
               n_hits: int = 0, top_uid: str = None, ms: float = 0.0,
-              filt: dict = None, commit: bool = True):
+              filt: dict = None, hits: list = None, commit: bool = True):
     """记一次检索
 
     失败不抛异常 —— 观测不该成为主流程的失败点（这是观测的常见反模式：
     为了记日志把功能搞挂）。所以这里吞掉异常，只保证「尽力记录」。
+
+    hits 会连同【命中的具体条目】一起存下来。为什么必须存：
+      `kb.py pick N` 要回答「用户看到的第 N 条是哪条」。
+      最初设计成「pick 时重跑那次查询」—— 错的：重跑的 top_k / granularity
+      未必与用户当时看的一致，于是第 N 条可能是别的。
+      实测踩到：search 显示第 2 条是「今天呢我们就来一期 FRIDA 的 hook」，
+      但 pick 2 记成了「安卓 Python+Frida Hook入门教程」，
+      而且 pick 2 与 pick 4 指向了同一个条目。
+      存下来就没有这个歧义 —— 采纳记录指向的是【用户当时确实看到的那一条】。
     """
     try:
         ensure_table(con)
+        cols = [r[1] for r in con.execute("PRAGMA table_info(query_log)")]
+        if "hits_json" not in cols:
+            con.execute("ALTER TABLE query_log ADD COLUMN hits_json TEXT")
+        compact = None
+        if hits:
+            compact = json.dumps([
+                {"rank": i + 1, "uid": h.get("item_uid") or h.get("uid"),
+                 "block_id": h.get("block_id"), "kind": h.get("kind"),
+                 "title": (h.get("title") or "")[:80],
+                 "text": (h.get("text") or "")[:160]}
+                for i, h in enumerate(hits)
+            ], ensure_ascii=False)
         con.execute(
-            "INSERT INTO query_log(ts,question,mode,granularity,n_hits,top_uid,ms,filt) "
-            "VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO query_log(ts,question,mode,granularity,n_hits,top_uid,ms,filt,"
+            "hits_json) VALUES(?,?,?,?,?,?,?,?,?)",
             (int(time.time()), question, mode, granularity, n_hits, top_uid,
-             round(ms, 1), json.dumps(filt, ensure_ascii=False) if filt else None))
+             round(ms, 1), json.dumps(filt, ensure_ascii=False) if filt else None,
+             compact))
         if commit:
             con.commit()
     except Exception:
         pass
 
 
-def report(con, only_empty: bool = False, limit: int = 25):
+def ensure_pick_table(con):
+    """采纳记录表 —— 「检索后哪条真的有用」是唯一能把主观判断变可验证的信号
+
+    为什么必须有它（控制论审视里查出的第一个可观测性缺口）：
+      此前只记了「问了什么、命中几条」（query_log），
+      但【没记「哪条被用了」】。于是在这个项目里：
+        · 「评分好不好」只能靠抽样看标题来判断（主观）
+        · 「检索排得对不对」只能靠看 top1 眼熟不眼熟（主观）
+        · assess.py 那次想做「检索质量自评估」失败，根因也在这 ——
+          没有标签，任何判据都只能是猜。
+      而「用户采纳了第 3 条」是【真实反馈】：它同时说明
+        「这条确实对」与「它排在 3 位而不是 1 位（排序有改进空间）」。
+
+    为什么不塞进 query_log：一次查询可能采纳多条（先看 2 再看 5），
+    而且采纳有自己的时间点（查询后多久才决定），粒度也不同。
+    """
+    con.execute("""CREATE TABLE IF NOT EXISTS pick_log (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts        INTEGER NOT NULL,
+        query_id  INTEGER,
+        question  TEXT,
+        rank      INTEGER,
+        item_uid  TEXT,
+        block_id  INTEGER,
+        note      TEXT
+    )""")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_pick_uid ON pick_log(item_uid)")
+    con.commit()
+
+
+def log_pick(con, rank: int, item_uid: str, *, query_id: int = None,
+             question: str = None, block_id: int = None, note: str = None) -> bool:
+    """记一次采纳（第 rank 条被用了）。与 log_query 一样：失败不影响主流程。"""
+    try:
+        ensure_pick_table(con)
+        con.execute(
+            "INSERT INTO pick_log(ts,query_id,question,rank,item_uid,block_id,note) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (int(time.time()), query_id, question, rank, item_uid, block_id, note))
+        con.commit()
+        return True
+    except Exception:
+        return False
+
+
+def last_query(con) -> dict | None:
+    """最近一次查询（供 `kb.py pick N` 引用）"""
+    ensure_table(con)
+    r = con.execute("SELECT * FROM query_log ORDER BY id DESC LIMIT 1").fetchone()
+    return dict(r) if r else None
+
+
+def pick_report(con, verbose: bool = True) -> dict:
+    """采纳记录能回答什么 —— 这是本项目唯一的「真标签」来源
+
+    三个问题，此前都只能靠主观判断：
+
+    ① 排序准不准
+       被采纳的是第几名？如果 top1 占比高，说明排序可信；
+       如果大量采纳落在第 3~5 名，说明【召回没问题但排序有问题】——
+       该去调融合权重（LITERAL_BOOST / RRF_K / 来源分层），而不是加召回。
+
+    ② 评分准不准
+       被采纳的条目，五维评分是什么水平？
+       如果它们普遍是高分段 → 评分与「实际有用」正相关，评分可信；
+       如果被打散的（有高有低）→ 评分与「有没有用」无关，那时它就更该
+       只做「提示」（这正是此前那条判断的实证依据）。
+
+    ③ 哪些条目真的被用过
+       被反复采纳的条目是「核心资产」；一次都没被采纳的值得回头看
+       （是我存错了，还是它只是没遇到对的问题）。
+    """
+    ensure_pick_table(con)
+    picks = con.execute("SELECT * FROM pick_log").fetchall()
+    out = {"n": len(picks), "rank_dist": {}, "top1_ratio": None,
+           "score_of_picked": [], "top_picked": []}
+    if not picks:
+        if verbose:
+            print("  还没有采纳记录 —— 先 kb.py search 再看结果，然后 kb.py pick <第几条>")
+        return out
+
+    for r in picks:
+        if r["rank"] is not None:
+            out["rank_dist"][r["rank"]] = out["rank_dist"].get(r["rank"], 0) + 1
+    tot_ranked = sum(out["rank_dist"].values())
+    if tot_ranked:
+        out["top1_ratio"] = out["rank_dist"].get(1, 0) / tot_ranked
+
+    # ② 评分对照：被采纳条目的分数 vs 全库
+    for r in picks:
+        row = con.execute("SELECT score FROM lifecycle WHERE item_uid=?",
+                          (r["item_uid"],)).fetchone()
+        if row and row["score"] is not None:
+            out["score_of_picked"].append(row["score"])
+    all_scores = [x[0] for x in con.execute(
+        "SELECT score FROM lifecycle WHERE score IS NOT NULL")]
+    out["score_all_mean"] = (sum(all_scores) / len(all_scores)) if all_scores else None
+    out["score_picked_mean"] = (sum(out["score_of_picked"]) / len(out["score_of_picked"])
+                                if out["score_of_picked"] else None)
+
+    # ③ 被反复采纳的
+    for r in con.execute("""SELECT item_uid, COUNT(*) n FROM pick_log
+                            GROUP BY item_uid ORDER BY -n LIMIT 10"""):
+        it = con.execute("SELECT item_id,title FROM item WHERE uid=?",
+                         (r["item_uid"],)).fetchone()
+        out["top_picked"].append((it["item_id"] if it else r["item_uid"], r["n"],
+                                  (it["title"] if it else "")))
+
+    if verbose:
+        print(f"  采纳记录 {out['n']} 条")
+        if out["rank_dist"]:
+            print(f"    排名分布: " +
+                  " · ".join(f"{k}位×{v}" for k, v in sorted(out["rank_dist"].items())))
+            print(f"    top1 占比 {out['top1_ratio']*100:.0f}%  "
+                  f"→ {'排序可信' if out['top1_ratio'] >= 0.5 else '排序有改进空间（召回够、排序差）'}")
+        if out["score_picked_mean"] is not None and out["score_all_mean"] is not None:
+            d = out["score_picked_mean"] - out["score_all_mean"]
+            print(f"    评分对照: 被采纳均值 {out['score_picked_mean']:.3f} · "
+                  f"全库均值 {out['score_all_mean']:.3f} （{d:+.3f}）")
+            if d > 0.05:
+                print(f"      → 正相关：评分与「实际有用」方向一致")
+            elif d < -0.05:
+                print(f"      → 负相关：评分高的反而不常被用，该复核维度权重")
+            else:
+                print(f"      → 无差别：评分与「有没有用」基本无关 —— "
+                      f"这正是「评分只该做提示、不该做门槛」的实证")
+        if out["top_picked"]:
+            print(f"    被反复采纳的:")
+            for bv, n, t in out["top_picked"][:5]:
+                print(f"      {n} 次  {bv:<14} {str(t)[:40]}")
+    return out
+
+
+def report(con, only_empty: bool = False, limit: int = 25, picks: bool = True):
     ensure_table(con)
     tot = con.execute("SELECT COUNT(*) n FROM query_log").fetchone()[0]
     if not tot:
@@ -142,6 +297,8 @@ def main():
         print("  已清空查询日志")
     else:
         report(con, only_empty=a.empty)
+        print()
+        pick_report(con)
     con.close()
 
 
