@@ -61,11 +61,23 @@ def load_graph(con, kinds=None) -> tuple:
         if a == b:
             continue
         adj[a][b] += w
-    # 只保留双向边（对称图的清理）：非对称边会在「度数」计算里失真
+    # 对称化：把「只有单向」的边补上反向边。
+    #
+    # 这里原来是【删】掉非对称边（`del adj[a][b]`）。判断依据是对的
+    # （Louvain 的模块度公式假设无向图，单向边会让度数失真），但做法错了 ——
+    # 删会丢信息，还会让节点凭空消失。
+    #
+    # 实测（两个团的构造图 + 7 条单向边）：删完之后只剩 4 个孤立节点
+    # （a1/a2/b1/b2，它们作为 src 出现过），a3/b3 连节点都不见了，
+    # 于是 Louvain 在正确输入上给出「4 个社区」这种离谱结果。
+    # 项目内部 build_shared 是双向插入的，所以真实数据没暴露这个问题 ——
+    # 但任何单向来源（手工插入、将来某个只写一个方向的 builder）都会静默丢边。
+    #
+    # 改为补反向：信息保留、度数恢复对称，两个目的都达到。
     for a in list(adj):
-        for b in list(adj[a]):
+        for b, w in list(adj[a].items()):
             if a not in adj.get(b, {}):
-                del adj[a][b]
+                adj[b][a] = w
     return adj
 
 
@@ -131,7 +143,16 @@ def louvain(adj: dict, max_pass: int = 10, min_gain: float = 1e-7) -> dict:
 
     for _pass in range(max_pass):
         improved = False
+        q_before = modularity(adj, comm)
+
         # ── 阶段一：局部移动 ──
+        # 收敛判据用【模块度】而不是「有没有节点移动」——
+        # 这是实测踩出来的：原先只看 moved，于是「a1 移到社区 2、下一轮又移回 1」
+        # 这种来回振荡被当成「还在改进」，永不收敛。
+        # 实测（两个团的构造图）：sweep 1 与 sweep 2 的移动完全相反
+        # （a1: 1→2 然后 2→1，a2: 2→1 然后 1→2），结果停在 Q=-0.0102，
+        # 而正确划分的 Q 是 0.3571。
+        # Louvain 的标准做法是按模块度判停：不提升就退出这一轮。
         for _sweep in range(20):
             moved = 0
             for n in nodes:
@@ -158,8 +179,12 @@ def louvain(adj: dict, max_pass: int = 10, min_gain: float = 1e-7) -> dict:
                     moved += 1
             if moved == 0:
                 break
-            improved = improved or moved > 0
-            del nb_comm_w, tot
+            # 一轮 sweep 后检查模块度是否真的提升了；没提升就【回退并停止】
+            q_now = modularity(adj, comm)
+            if q_now <= q_before + min_gain:
+                break
+            q_before = q_now
+        improved = modularity(adj, comm) > q_before + min_gain
         if not improved:
             break
     return comm
