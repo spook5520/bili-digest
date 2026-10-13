@@ -402,8 +402,10 @@ PROMPT = """你在为一个视频建立可检索的条目。
 请只输出 JSON，不要 markdown 代码块，不要解释：
 {{
   "summary": "这个内容是什么、讲了什么（2~4 句，据素材实际内容写，不要套模板）",
-  "key_points": ["具体信息点 —— 按素材里真正出现的东西写：\
-若是讲解则给要点与步骤，若是作品则给名称与版本，若是工具则给功能与获取方式"],
+  "key_points": [
+    {{"point": "具体信息点 —— 按素材里真正出现的东西写：\
+若是讲解则给要点与步骤，若是作品则给名称与版本，若是工具则给功能与获取方式", "cites": [编号]}}
+  ],
   "audience": ["观众关注、反复讨论或补充的点（来自弹幕与评论）；没有就给空数组"],
   "topics": ["主题词1", "主题词2"],
   "insights": [
@@ -428,7 +430,7 @@ PROMPT = """你在为一个视频建立可检索的条目。
 
 要求：
 1. 只依据上面片段，不要编造片段里没有的信息
-2. insights 里的每条结论必须给 cites（引用片段编号），没有依据就不要写
+2. insights 与 key_points 的每一条都要给 cites（引用片段编号），没有依据就不要写
 3. key_points 按素材实际内容写，不要因为「视频应该讲知识」就硬凑出知识点
 4. audience 只在弹幕/评论确实表达了观点时才写（这是观众视角，不是你的推测）
 5. 评分要拉开差距——不要全部给 3 分或 4 分
@@ -846,6 +848,16 @@ def extract_item(con, uid: str, force: bool = False,
         cites = [idx2id[c] for c in (it.get("cites") or []) if c in idx2id]
         insights.append({"claim": it.get("claim", ""), "cites": cites})
 
+    # key_points 同样回查原文。旧数据是字符串数组，这里两种都收 ——
+    # 字符串形式的 cite 为空（历史数据无法补，但至少不破坏读取）。
+    key_points = []
+    for kp in (j.get("key_points") or []):
+        if isinstance(kp, dict):
+            cites = [idx2id[c] for c in (kp.get("cites") or []) if c in idx2id]
+            key_points.append({"point": kp.get("point", ""), "cites": cites})
+        else:
+            key_points.append({"point": str(kp), "cites": []})
+
     _key, info = _load_api_key()
     model = info.split("|", 1)[1]
     ts = now_sec()
@@ -856,7 +868,8 @@ def extract_item(con, uid: str, force: bool = False,
 
     rows = [
         ("summary", j.get("summary", ""), None),
-        ("key_points", j.get("key_points") or [], None),
+        ("key_points", key_points, json.dumps([c for kp in key_points
+                                               for c in kp["cites"]] or [])),
         ("audience", j.get("audience") or [], None),
         ("topics", j.get("topics") or [], None),
         ("insights", insights, json.dumps([c for it in insights

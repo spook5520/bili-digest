@@ -151,7 +151,8 @@ def _render(value) -> str:
         for x in v:
             if isinstance(x, dict):
                 # insights 形态：{claim, cites:[...]}
-                claim = x.get("claim") or x.get("text") or ""
+                # key_points 形态：{point, cites:[...]}
+                claim = x.get("claim") or x.get("point") or x.get("text") or ""
                 cites = x.get("cites") or []
                 if claim and cites:
                     parts.append(f"{claim}（证据 {', '.join(map(str, cites))}）")

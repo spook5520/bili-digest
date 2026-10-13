@@ -266,8 +266,16 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
                      [" · ".join(f"#{t}" for t in provided["topics"])], "h2"))
 
     if provided.get("key_points"):
-        plan.append(("知识要点",
-                     [f"- {p}" for p in provided["key_points"]], "h2"))
+        # 兼容两种形态：字符串数组（旧）与 {point, cites} 数组（新）
+        lines = []
+        for p in provided["key_points"]:
+            if isinstance(p, dict):
+                txt = p.get("point") or ""
+                cs = p.get("cites") or []
+                lines.append(f"- {txt}" + (f"　`证据 {', '.join(map(str, cs))}`" if cs else ""))
+            else:
+                lines.append(f"- {p}")
+        plan.append(("知识要点", lines, "h2"))
 
     # 洞察：每条附证据时间戳（可追溯到字幕块）
     if provided.get("insights"):
