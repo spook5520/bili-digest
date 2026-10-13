@@ -51,16 +51,40 @@ QUERY_STOP = set("""
 关于 哪些 什么 哪个 怎么 为什么 讲了 说到 提到 提了 说了 有过 都有 在讲
 里 中 的 了 是 在 和 与 或 都 有 说 看 找 想 要 能 会 可以 应该
 帮我 给我 告诉 一下 一些 一点 大概 主要 整体 情况 方面 部分
+东西 事儿 事情 玩意 那个 这个 吧 啊 呀 呢 嘛 哈 哦
+话说 其实 就是 然后 所以 但是 因为 不过 反正 好像 可能
 """.split())
 
 
 def tokenize(query: str) -> list:
-    """按项目的分词器切词（委托 keywords._tok，全项目唯一实现）"""
-    try:
-        import keywords as kw
-        return kw._tok(query)
-    except Exception:
-        return [w for w in re.split(r"[\s,，。;；、]+", query or "") if w]
+    """查询分词 —— 只做切分与长度过滤，【不套用】关键词抽取的停用词表
+
+    为什么不复用 keywords._tok（实测踩到）：
+      keywords._tok 是给【关键词抽取】用的，它过滤单字、并套一张很激进的
+      STOP 表（那张表是为了「挑出最有代表性的词」而设计的）。
+      拿它处理【查询】会过狠 —— 实测：
+        「话说这个视频啊讲了啥」→ 返回 []（整句被清空）
+        tokenize 空 → strip_generic 只能回退到原查询 → 去噪等于没做。
+      而「如果全部词都被停用表滤掉就回退原查询」这个保护，
+      恰恰把问题掩盖了：看不出是「没东西可滤」还是「滤得太狠」。
+
+    查询与关键词的差别是真实的：
+      关键词抽取  目标是「用最少几个词代表整段内容」→ 该激进
+      查询分词    目标「还原用户想说什么」→ 该温和，只要切得开就行
+    停用词判断交给 QUERY_STOP（它专门收了查询里的意图词，语义明确）。
+
+    仍然保留：单字过滤（单字在中文检索里噪声太大）与纯符号/数字过滤。
+    """
+    import jieba
+    out = []
+    for w in jieba.cut(query or ""):
+        w = w.strip().lower()
+        if len(w) < 2:
+            continue
+        if re.fullmatch(r"[\d\W_]+", w):
+            continue
+        out.append(w)
+    return out
 
 
 def query_content_terms(con, query: str) -> dict:
