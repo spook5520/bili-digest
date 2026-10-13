@@ -645,6 +645,32 @@ def cmd_search(a):
                   "（会进检索，以后能搜到）")
     except Exception:
         pass
+
+    # ── 同条目集中的提示 ──
+    #
+    # 依据：Carbonell & Goldstein 的 MMR (SIGIR 1998) 引出的「结果多样性」问题。
+    # 我按它去量化本项目的冗余，结果推翻了自己的假设 ——
+    # 实测（8 条改写查询）：top-10 里单条目占比均值 48%、最高 100%，
+    # 但【时间相邻对只 0.4】、【近似重复 0 对】。
+    # 也就是说：冗余不是「同一视频的相邻段各占一席」，也不是「重复文本」，
+    # 而是【同一视频的不同位置都相关】—— 而那往往是合理的：
+    # 查「25岁在不同类型单位上班的感受」，那期视频的 12 段都在讲这件事，
+    # top-10 全来自它是对的。
+    #
+    # 所以【不该上 MMR】：那会牺牲「该视频就是答案」的情形，去展示相关性
+    # 更低的其它条目。正确做法是【切粒度】—— 条目级聚合（-g item）
+    # 本来就能回答「是哪一期」。这里只加一行提示，让用户知道那个入口存在
+    # （否则他只会看到 10 条同源结果，不知道该换粒度）。
+    if gran == "block" and len(hits) >= 4:
+        from collections import Counter as _C
+        _c = _C(h.get("item_uid") for h in hits)
+        _top_uid, _top_n = _c.most_common(1)[0]
+        if _top_n >= max(4, len(hits) // 2):
+            _t = next((h.get("title") for h in hits
+                       if h.get("item_uid") == _top_uid), "")
+            print(f"  · 其中 {_top_n}/{len(hits)} 条来自《{str(_t)[:28]}》"
+                  f"—— 想只看「是哪一期」用 -g item；看整段用 -g seg")
+
     print()
     _log_search(con, a, hits, "hybrid", "block", _t0,
                 top_uid=(hits[0].get("item_uid") if hits else None))
