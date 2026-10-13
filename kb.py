@@ -527,6 +527,30 @@ def cmd_search(a):
     elif _cl["cut"] < len(hits):
         print(f"  ↓ 第 {_cl['cut']} 条之后有断层（比值 {_cl['ratio']}）——"
               f"再往后的 {len(hits) - _cl['cut']} 条多半是填充")
+
+    # ── 降低反馈摩擦（「反者道之动」审视的落地）──
+    #
+    # 那次审视发现一条最隐蔽的反向运动：
+    #   系统做的事越多（抓取/提炼/建边/评分/社区/导出），
+    #   就越需要判据来判断「做得好不好」；而判据的质量取决于【人给的信号量】，
+    #   后者零增长（6 个需要人给信号的机制，总共只有 8 条输入，3 个是零）。
+    #   即：自动化越成功 → 越依赖反馈 → 反馈越少。
+    #
+    # 对策不是催人多用，而是把【反馈的成本降到接近零】——
+    # 就在他看到结果的那一刻提示，而且说清「用了会带来什么」。
+    try:
+        import obs as _obs
+        rows_n = con.execute("SELECT COUNT(*) FROM pick_log").fetchone()[0]
+        same = con.execute("SELECT COUNT(*) FROM query_log WHERE question=?",
+                           (a.query,)).fetchone()[0]
+        tip = [f"有用就回一句：kb.py pick <编号>"]
+        if same > 1:
+            tip.append(f"这个问题你问过 {same} 次")
+        if 0 < rows_n < 10:
+            tip.append(f"已攒 {rows_n} 条采纳，到 10 条就能看出排序问题在哪")
+        print(f"  · {' · '.join(tip)}")
+    except Exception:
+        pass
     print()
     _log_search(con, a, hits, "hybrid", "block", _t0,
                 top_uid=(hits[0].get("item_uid") if hits else None))
