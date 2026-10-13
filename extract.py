@@ -494,18 +494,32 @@ def normalize_scores(raw: dict) -> dict:
 
 
 def material_state(con, uid: str) -> dict:
-    """素材指纹：各来源的块数与最大块 id
+    """素材指纹：各【素材类】来源的块数与最大块 id
 
     用途：判断「提炼之后素材有没有增长」。
     视频热度上来了，弹幕评论会持续增加 —— 这时该做的不是重新总结，
     而是看「新增了什么观点」。指纹里的 max_id 就是新增块的起点。
 
     返回 {"subtitle": {"n": 623, "max_id": 12288}, "danmaku": {...}, ...}
+
+    ★ 只统计素材类 kind —— 这是踩过的隐雷：
+      原实现用 `GROUP BY kind` 统计【所有】kind，于是提炼产物本身
+      （insights / key_points / summary / audience / topics —— 它们也是
+      content_block 里的块）被算进了指纹。提炼一次就让这些「派生物」多出几块，
+      下次对比时被当成【素材增长】，而真实素材（弹幕/评论）根本没变。
+      当前没触发误判只因派生物共 5 块 < MIN_GROWTH_BLOCKS(20)，
+      但派生物一多就会误报「需要增量提炼」。
+
+      判据：指纹该描述【输入】（抓来的内容），不是【输出】（加工产物）。
+      这与「内容 / 加工」的划分一致：content_block 里两类混存，指纹只看其中一类。
     """
+    SOURCE_KINDS = ("meta", "subtitle", "subtitle_seg", "danmaku", "comment")
+    ph = ",".join("?" * len(SOURCE_KINDS))
     out = {}
     for r in con.execute(
-            "SELECT kind, COUNT(*) n, MAX(id) mx FROM content_block "
-            "WHERE item_uid=? GROUP BY kind", (uid,)):
+            f"SELECT kind, COUNT(*) n, MAX(id) mx FROM content_block "
+            f"WHERE item_uid=? AND kind IN ({ph}) GROUP BY kind",
+            (uid,) + SOURCE_KINDS):
         out[r["kind"]] = {"n": r["n"], "max_id": r["mx"] or 0}
     return out
 
