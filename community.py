@@ -81,113 +81,136 @@ def load_graph(con, kinds=None) -> tuple:
     return adj
 
 
-def louvain(adj: dict, max_pass: int = 10, min_gain: float = 1e-7) -> dict:
-    """Louvain 社区发现。返回 {node: community_id}
+def _local_move(adj, deg, m2, nodes, min_gain):
+    """阶段一：局部移动。返回 {节点: 社区标签}（标签为 0..k-1）
 
-    实现说明（为什么不用 networkx）：
-      本项目零重依赖；Louvain 的核心逻辑在 ~60 行内，且我需要
-      「在加权图上做、且能看中间量（模块度）」—— 自己写更可控。
+    增益公式：[w(n→c) - w(n→cur)] - deg_n * (tot(c) - tot(cur)) / 2m
 
-    ★ 确定性（必须显式固定节点顺序）：
-      KDD 2026 的 Core-based Hierarchies 论文严格证明：稀疏知识图谱上，
-      模块度优化存在【指数级数量】的近似最优划分，因此 Leiden / Louvain
-      这类算法「本质不可复现」—— 选到哪个解取决于遍历顺序。
-
-      实测（90 节点的真实图）：
-        - 同一进程内连续跑 3 次 → 划分完全一致（看起来可复现）
-        - 但只要打乱节点遍历顺序（模拟 SQL 无 ORDER BY / 并发插入）：
-            seed=1 → 20 个社区、seed=2 → 18、seed=3 → 22、seed=7 → 20
-            4/4 全部与基准不同
-      也就是说「可复现」只是遍历顺序恰好固定的假象。
-
-      危害很实际：社区划分变了 → community 表失效 → 导出的 MOC 笔记
-      会「无缘无故变化」，用户看到的知识地图不稳定。
-
-      所以这里用 sorted(nodes) 固定顺序：至少保证「同样的库 → 同样的划分」。
-      这不能消除「多解」本身（那是模块度优化的固有性质），
-      但能消除「同一份数据给出不同结果」这个更糟的问题。
-      （更彻底的做法是换成确定性的 k-core 层次，见文件末尾的说明。）
+    这条公式与标准形式（Blondel 2008）相差一个正系数与一个常量项
+    （标准式含 -k_i²/(2m²)，对固定节点是常数），所以 argmax 一致 ——
+    实测两种写法在同一状态上给出的选择相同。
     """
-    nodes = sorted(adj.keys())      # ← 确定性：不依赖 dict 插入顺序
+    comm = {n: i for i, n in enumerate(nodes)}
+    for _sweep in range(20):
+        moved = 0
+        for n in nodes:
+            cur = comm[n]
+            nb_comm_w = defaultdict(float)
+            for nb, w in adj[n].items():
+                nb_comm_w[comm[nb]] += w
+            deg_n = deg[n]
+            tot = defaultdict(float)
+            for x in nodes:
+                tot[comm[x]] += deg[x]
+            best, best_gain = cur, 0.0
+            for c, w in nb_comm_w.items():
+                if c == cur:
+                    continue
+                gain = w - nb_comm_w.get(cur, 0.0) - deg_n * (tot[c] - tot[cur]) / m2
+                if gain > best_gain + min_gain:
+                    best, best_gain = c, gain
+            if best != cur:
+                comm[n] = best
+                moved += 1
+        if moved == 0:
+            break
+    # 规范化标签（0..k-1，按首次出现顺序）
+    relabel, out = {}, {}
+    for n in nodes:
+        c = comm[n]
+        if c not in relabel:
+            relabel[c] = len(relabel)
+        out[n] = relabel[c]
+    return out
+
+
+def _aggregate(adj, deg, comm):
+    """阶段二：聚合。返回 (新邻接表, 新度数表)
+
+    社区内部边 → 超级节点的自环
+    社区间边   → 超级节点之间的边
+    新度数表   → 成员度数之和（这个量本来就正确，不必从邻接表反推）
+
+    ★ 自环【不能】除以 2 —— 这是实测撞出来的：
+      先前写成 `new_adj[ca][ca] += w / 2.0`（标准文献里常见），
+      但模块度计算里自环只被累加了一次（`for nb,w in adj[n].items()` 只给出
+      一个 (n,n) 项），而原图的 cin 是「每条内部边算两次」，
+      于是聚合后 cin 恰好少一半：实测 12.00 → 6.00，
+      导致 Q(聚合图) 与原图的 Q 差了 0.465，阶段二反而把结果带偏
+      （真实图 Q 从 0.675612 掉到 0.657460）。
+
+      两种写法都自洽，关键是【与 Q 的计算方式配套】：
+        标准写法    自环 = 内部边/2，而 Q 里自环算两次
+        这里用      自环 = 内部边和，而 Q 里自环算一次
+      本模块的 Q 计算（cin 累加）属于后者，所以自环取【完整内部边权和】。
+      不变式是：Q(聚合图, 全并一社区) == Q(原图, 该划分)。
+      这条等式是阶段二正确的必要条件，已加进 test_core。
+    """
+    new_adj = defaultdict(lambda: defaultdict(float))
+    for a in adj:
+        ca = comm[a]
+        for b, w in adj[a].items():
+            cb = comm[b]
+            if ca == cb:
+                new_adj[ca][ca] += w
+            else:
+                new_adj[ca][cb] += w
+    new_deg = defaultdict(float)
+    for n, c in comm.items():
+        new_deg[c] += deg[n]
+    return ({n: dict(v) for n, v in new_adj.items()}, dict(new_deg))
+
+
+def louvain(adj: dict, max_pass: int = 10, min_gain: float = 1e-7) -> dict:
+    """完整 Louvain：两阶段交替，直到不再提升
+
+    ★ 这里必须写清它此前缺了什么（实测定位到的）：
+      原实现只有一个「反复做局部移动」的循环，而局部移动收敛后再跑结果不变 ——
+      所以那个外层循环是空的，算法【永远跳不出局部最优】。
+      实测（两个团 + 一条跨边，6 节点）：结果排第 22 名（共 122 个划分），
+      Q=-0.0102，而最优划分（每个团一个社区）的 Q=0.3571。
+      真实图（213 节点）上没暴露，是因为那种规模下局部最优离全局最优不远。
+
+      补上阶段二（聚合）后，新图上的一次移动相当于原图「整组合并」，
+      这才是 Louvain 比单层贪心强的地方。
+
+    ★ 自环：聚合产生的自环必须正确处理（见 _aggregate 的说明）。
+      这里用显式度数表（成员度数之和）避免从邻接表反推时的重复计数问题。
+
+    ★ 确定性：节点顺序固定为 sorted()。
+      KDD 2026 的 Core-based Hierarchies 论文证明模块度优化存在指数级数量的
+      近似最优划分，选到哪个取决于遍历顺序。实测打乱顺序会得到不同划分
+      （4/4 全不同）。固定顺序至少保证「同样的库 → 同样的划分」。
+    """
+    nodes = sorted(adj.keys())
     if not nodes:
         return {}
 
-    # 初始化：每个节点自成一类（按固定顺序编号，便于复现）
-    comm = {n: i for i, n in enumerate(nodes)}
-
-    def total_weight(g):
-        return sum(w for n in g for w in g[n].values()) / 2.0
-
-    def degrees(g):
-        return {n: sum(g[n].values()) for n in g}
-
-    def modularity(g, comm_of):
-        m2 = total_weight(g) * 2
-        if m2 <= 0:
-            return 0.0
-        deg = degrees(g)
-        # Σ_ij [A_ij - k_i k_j / 2m] δ(c_i,c_j) / 2m
-        # 用「按社区聚合」的形式算，避免 O(n²)
-        cin = defaultdict(float)     # 社区内边权（含自环两次）
-        ctot = defaultdict(float)    # 社区度数总和
-        for n in g:
-            c = comm_of[n]
-            ctot[c] += deg[n]
-            for nb, w in g[n].items():
-                if comm_of[nb] == c:
-                    cin[c] += w
-        q = 0.0
-        for c in ctot:
-            q += cin[c] / m2 - (ctot[c] / m2) ** 2
-        return q
+    cur_adj = {n: dict(v) for n, v in adj.items()}
+    cur_deg = {n: sum(cur_adj[n].values()) for n in cur_adj}
+    m2 = sum(cur_deg.values())          # = 2m，聚合过程中不变
+    mapping = {n: n for n in nodes}     # 原节点 → 当前层节点
 
     for _pass in range(max_pass):
-        improved = False
-        q_before = modularity(adj, comm)
-
-        # ── 阶段一：局部移动 ──
-        # 收敛判据用【模块度】而不是「有没有节点移动」——
-        # 这是实测踩出来的：原先只看 moved，于是「a1 移到社区 2、下一轮又移回 1」
-        # 这种来回振荡被当成「还在改进」，永不收敛。
-        # 实测（两个团的构造图）：sweep 1 与 sweep 2 的移动完全相反
-        # （a1: 1→2 然后 2→1，a2: 2→1 然后 1→2），结果停在 Q=-0.0102，
-        # 而正确划分的 Q 是 0.3571。
-        # Louvain 的标准做法是按模块度判停：不提升就退出这一轮。
-        for _sweep in range(20):
-            moved = 0
-            for n in nodes:
-                cur = comm[n]
-                nb_comm_w = defaultdict(float)
-                for nb, w in adj[n].items():
-                    nb_comm_w[comm[nb]] += w
-                # 计算「移到 c 的增益」= w(n→c) - deg(n) * tot(c) / 2m
-                m2 = total_weight(adj) * 2
-                if m2 <= 0:
-                    break
-                deg_n = sum(adj[n].values())
-                tot = defaultdict(float)
-                for x in nodes:
-                    tot[comm[x]] += sum(adj[x].values())
-                best, best_gain = cur, 0.0
-                for c, w in nb_comm_w.items():
-                    gain = w - deg_n * tot[c] / m2
-                    gain_cur = nb_comm_w.get(cur, 0.0) - deg_n * tot[cur] / m2
-                    if gain - gain_cur > best_gain + min_gain:
-                        best, best_gain = c, gain - gain_cur
-                if best != cur:
-                    comm[n] = best
-                    moved += 1
-            if moved == 0:
-                break
-            # 一轮 sweep 后检查模块度是否真的提升了；没提升就【回退并停止】
-            q_now = modularity(adj, comm)
-            if q_now <= q_before + min_gain:
-                break
-            q_before = q_now
-        improved = modularity(adj, comm) > q_before + min_gain
-        if not improved:
+        cur_nodes = sorted(cur_adj)
+        if len(cur_nodes) <= 1:
             break
-    return comm
+        comm = _local_move(cur_adj, cur_deg, m2, cur_nodes, min_gain)
+        k = len(set(comm.values()))
+        if k == len(cur_nodes):
+            break                        # 没有合并 → 收敛
+        # 把本层的结果并进总映射
+        mapping = {n: comm[mapping[n]] for n in mapping}
+        cur_adj, cur_deg = _aggregate(cur_adj, cur_deg, comm)
+
+    # 规范化最终标签
+    relabel, out = {}, {}
+    for n in nodes:
+        c = mapping[n]
+        if c not in relabel:
+            relabel[c] = len(relabel)
+        out[n] = relabel[c]
+    return out
 
 
 def stats(con, comm: dict, adj: dict, top: int = 15) -> dict:

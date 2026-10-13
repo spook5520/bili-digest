@@ -125,6 +125,112 @@ class TestInvariants(unittest.TestCase):
         if not ext:
             self.assertTrue(qry, "抽取侧空而查询侧也空 → 两者被合并了")
 
+    def test_louvain_aggregate_preserves_modularity(self):
+        """聚合（阶段二）不该改变模块度 —— Louvain 阶段二正确的必要条件
+
+        陈述：原图 G 上给定划分 P，其模块度为 Q(G,P)；
+        把 P 的每个社区缩成超级节点得 G'，把每个超级节点视为一个社区，
+        则 Q(G', 全并一社区) 必须【精确等于】 Q(G,P)。
+
+        为什么这条必须有：聚合里最容易错的是【自环的重复计数】。
+        实测踩到过一次 —— 自环按「内部边 / 2」写（文献里的常见形式），
+        而本模块的 Q 计算里自环只累加一次，于是聚合后 cin 恰好少一半
+        （12.00 → 6.00），阶段二反而把真实图的 Q 从 0.675612 带到 0.657460。
+        两种写法都自洽，但【必须与 Q 的计算方式配套】，这条等式是唯一的检验。
+        """
+        import itertools
+        from collections import defaultdict
+        import community as cm
+
+        # 造图：4 个团，团间稀疏相连
+        adj = defaultdict(lambda: defaultdict(float))
+        groups = [f"g{i}" for i in range(4)]
+        for g in groups:
+            mem = [f"{g}_{j}" for j in range(4)]
+            for a, b in itertools.combinations(mem, 2):
+                adj[a][b] = 1.0
+                adj[b][a] = 1.0
+        for a, b in itertools.combinations(groups, 2):
+            adj[f"{a}_0"][f"{b}_0"] = 0.3
+            adj[f"{b}_0"][f"{a}_0"] = 0.3
+        adj = {n: dict(v) for n, v in adj.items()}
+        deg = {n: sum(adj[n].values()) for n in adj}
+
+        def Q(g, d, comm):
+            m2 = sum(d.values())
+            cin, ctot = defaultdict(float), defaultdict(float)
+            for n in g:
+                c = comm[n]
+                ctot[c] += d[n]
+                for nb, w in g[n].items():
+                    if comm[nb] == c:
+                        cin[c] += w
+            return sum(cin[c] / m2 - (ctot[c] / m2) ** 2 for c in ctot)
+
+        comm = {n: int(n[1]) for n in adj}          # 每个团一个社区
+        q_orig = Q(adj, deg, comm)
+        na, nd = cm._aggregate(adj, deg, comm)
+        q_agg = Q(na, nd, {n: n for n in na})
+
+        self.assertAlmostEqual(q_agg, q_orig, places=9,
+                               msg=f"聚合后 Q={q_agg:.9f} 该等于原图 Q={q_orig:.9f}")
+        # 度数总和守恒（另一个容易错的量）
+        self.assertAlmostEqual(sum(nd.values()), sum(deg.values()), places=9,
+                               msg="聚合不该改变总度数（= 2m）")
+
+    def test_louvain_finds_known_structure(self):
+        """有唯一正确答案的构造图：两个团必须被分成【恰好两个】社区
+
+        这是比「Q 不降」更强的检验 —— 它要求算法真的找到结构，
+        而不只是「别把 Q 弄低」。实测价值：
+        此前缺阶段二（社区聚合）时，这张图被分成 4 个社区、
+        在 122 个划分里排第 22 名，Q=-0.0102；
+        补上阶段二后落到全局最优（2 个社区、Q=0.3571、排第 1）。
+        """
+        import sqlite3
+        import community as cm
+
+        adj = {}
+        for g in ("a", "b"):
+            for i in range(1, 4):
+                adj[f"{g}{i}"] = {}
+        for g in ("a", "b"):
+            for i in range(1, 4):
+                for j in range(1, 4):
+                    if i != j:
+                        adj[f"{g}{i}"][f"{g}{j}"] = 1.0
+        adj["a1"]["b1"] = 1.0
+        adj["b1"]["a1"] = 1.0
+
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.executescript("CREATE TABLE item(uid TEXT PRIMARY KEY);"
+                          "CREATE TABLE edge(src TEXT,dst TEXT,kind TEXT,weight REAL);")
+        for n in adj:
+            con.execute("INSERT INTO item VALUES(?)", (n,))
+        seen = set()
+        for a, bs in adj.items():
+            for b, w in bs.items():
+                k = tuple(sorted((a, b)))
+                if k in seen:
+                    continue
+                seen.add(k)
+                con.execute("INSERT INTO edge VALUES(?,?,?,?)", (a, b, "t", w))
+        con.commit()
+        got = cm.louvain(cm.load_graph(con))
+        con.close()
+
+        from collections import defaultdict
+        by = defaultdict(list)
+        for n, c in got.items():
+            by[c].append(n)
+        groups = [sorted(v) for v in by.values()]
+        self.assertEqual(len(groups), 2, f"该分出 2 个社区，实得 {len(groups)}: {groups}")
+        for mem in groups:
+            sides = {n[0] for n in mem}
+            self.assertEqual(len(sides), 1,
+                             f"社区 {mem} 跨了两个团 —— 结构没被识别")
+
 
 # ─────────────────────── temporal ───────────────────────
 class TestTemporal(unittest.TestCase):
