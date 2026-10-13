@@ -70,73 +70,24 @@ INTENT_PATTERNS = [
 # 并不算低 —— 因为它确实是这个语料里的中频词。但它对「我要找什么内容」
 # 零贡献。而这类词是【有限可枚举的】（中文查询的常见虚词/意图词），
 # 所以直接列比调阈值可靠。
-QUERY_STOP = set("""
-收藏 视频 观众 问题 内容 评论 弹幕 字幕 这个 那个 这些 那些 我的 我 你
-我们 你们 他们 她们 咱们 大家 自己 别人 的话 来说 之类 等等 一些 一点
-关于 哪些 什么 哪个 怎么 为什么 讲了 说到 提到 提了 说了 有过 都有 在讲
-里 中 的 了 是 在 和 与 或 都 有 说 看 找 想 要 能 会 可以 应该
-帮我 给我 告诉 一下 一些 一点 大概 主要 整体 情况 方面 部分
-""".split())
-
-
-def query_content_terms(con, query: str) -> dict:
-    """用关键词二部图的 df 值给查询词打权重（IDF）
-
-    解决的问题（实测）：
-      「我收藏里关于 RAG 都讲了什么」—— 结果全在讲「收藏」，
-      因为「收藏」是高频通用词而「RAG」不是，但检索对两者一视同仁。
-      「这个视频里观众提了哪些工程问题」同理，被「视频/观众/问题」主导。
-
-    为什么用 keywords 表而不是另建一份 IDF：
-      keywords.py 已从全部内容块统计了每个词的 df（文档频率），
-      那正是 IDF 需要的唯一输入。它此前被我当作「第三路检索」用过，
-      实测无收益 —— 但用在【查询词加权】上才是它的正确用途。
-
-    返回 {词: idf}，idf = log((N+1)/(df+1))；不在词表里的词给最大权重
-    （未知词通常是专有名词，信息量最大 —— 这条假设该显式说明）。
-    """
-    import math
-    try:
-        import keywords as kw
-        terms = kw._tok(query)
-    except Exception:
-        return {}
-    # 先剔意图词（见 QUERY_STOP）
-    terms = [t for t in terms if t not in QUERY_STOP]
-    if not terms:
-        return {}
-    n = con.execute("SELECT COUNT(*) n FROM content_block").fetchone()["n"] or 1
-    out = {}
-    for t in terms:
-        r = con.execute("SELECT df FROM keyword WHERE term=?", (t,)).fetchone()
-        out[t] = math.log((n + 1) / ((r["df"] if r else 1) + 1))
-    return out
+# 查询意图词表与查询词处理 —— 已抽到 query_terms（基础层），
+# 避免「基础层 import 加工层」的层次倒置，也避免词表在两处漂移。
+from query_terms import QUERY_STOP, query_content_terms  # noqa: E402
+from query_terms import strip_generic as _strip_generic_impl
 
 
 def _strip_generic(con, query: str, min_idf_ratio: float = 0.5) -> str:
-    """去掉信息量过低的查询词（意图词表 + IDF 双阈值）
+    """去噪（委托 query_terms.strip_generic —— 全项目唯一实现）
 
-    判据：
-      ① 在 QUERY_STOP 里的 → 直接剔除（性质判定）
-      ② idf 低于「最高 idf 词」的 min_idf_ratio 倍 → 剔除（频率兜底）
-
-    实测阈值取值：0.25 太松（「收藏」idf 6.5 能通过），
-    0.5 能拦住它，同时保住「传统」（6.9）这类虽常见但有主题含义的词。
-
-    保护：剔除后没剩词则原样返回（不能把查询清空）。
+    历史说明（这段逻辑的两次修正都值得留着，因为都是反直觉的坑）：
+      ① 「剔除后只剩 1 个词就退回原查询」这种保护是【反的】——
+         「我收藏里关于 RAG 都讲了什么」去噪后只剩 ['rag']，
+         被那条保护退回，去噪等于白做；而「只剩一个内容词」恰恰最理想。
+      ② 阈值 0.25 太松（「收藏」idf 6.5 能过），0.5 能拦住它，
+         同时保住「传统」（6.9）这类虽常见但有主题含义的词。
+    这两条已经写进 query_terms 的说明里，这里只做转发。
     """
-    w = query_content_terms(con, query)
-    if not w:
-        return query          # 完全没剩才回退（剔除后为空）
-    # 注意：只剩 1 个词【也要用】。
-    # 早先写的是 len(w) < 2 就原样返回 —— 结果「我收藏里关于 RAG 都讲了什么」
-    # 剔除意图词后只剩 ['rag']，被这条「保护」退回原查询，去噪等于白做。
-    # 而「只剩 1 个内容词」恰恰是最理想的情况（意图最聚焦）。
-    mx = max(w.values())
-    keep = [t for t, v in w.items() if v >= mx * min_idf_ratio]
-    if not keep:
-        return query
-    return " ".join(keep)
+    return _strip_generic_impl(con, query, min_idf_ratio)
 
 
 def detect_intent(query: str) -> str:

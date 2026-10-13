@@ -87,9 +87,10 @@ def expand_query(con, query: str, max_expand: int = MAX_EXPAND,
     意图词扩展出的是更多意图词，没有意义。
     """
     try:
-        import aggregate as ag
-        import keywords as kw
-        terms = [t for t in kw._tok(query) if t not in ag.QUERY_STOP]
+        # 用 query_terms 的统一词表（基础层）而不是 aggregate 的 ——
+        # 实测两处停用词表不一致，导致扩展词里混进「我们」「的话」。
+        from query_terms import QUERY_STOP, tokenize
+        terms = [t for t in tokenize(query) if t not in QUERY_STOP]
     except Exception:
         return {"query": query, "added": [], "base": []}
 
@@ -123,11 +124,11 @@ def expand_query(con, query: str, max_expand: int = MAX_EXPAND,
 
     # ③ 扩展词也要过一遍意图词表 ——
     # 实测扩展结果里混进了「我们」「的话」「他们」这类词，因为 keywords 的
-    # 停用词表比 aggregate 的 QUERY_STOP 短（后者专门收了中文查询的
-    # 意图词/虚词）。两处词表不一致就会漏。
+    # 停用词表比 query_terms.QUERY_STOP 短（后者专门收了中文查询的
+    # 意图词/虚词）。现在两边共用同一份，不会再漂移。
     try:
-        import aggregate as ag
-        added = [t for t in added if t not in ag.QUERY_STOP]
+        from query_terms import QUERY_STOP
+        added = [t for t in added if t not in QUERY_STOP]
     except Exception:
         pass
     added = added[:max_expand]

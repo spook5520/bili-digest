@@ -239,9 +239,39 @@ def sync_derived(con, uid: str = None, verbose: bool = False) -> dict:
             if not t:
                 continue
             h = _hash(ck, t)
-            if con.execute("SELECT 1 FROM content_block WHERE kind=? AND hash=?",
-                           (ck, h)).fetchone():
-                continue
+
+            # ★ 先清掉该条目该 kind 的【旧提炼块】，再写当前的。
+            #
+            # 为什么必须删（实测踩到）：原实现只做「同 hash 不重复插入」，
+            # 不同内容就新增 —— 于是同一个条目重新提炼一次，新旧两版都留下。
+            # 实测 content_block 里有 30 组重复（每组 2 个，ts 一旧一新、字数不同），
+            # 而 derived 侧只有一条（UNIQUE(item_uid,kind) 保证覆盖式）。
+            #
+            # 后果正是 Re3 (ACL 2026) 说的「过期文档干扰」：
+            # 检索走的是 content_block，所以会把【旧版本的结论】也召回出来。
+            # 我此前以为「覆盖式更新避免了这个问题」—— 那只对 derived 层成立。
+            #
+            # 判据：derived 是提炼产物的【单一真源】（一 kind 一条），
+            # content_block 是它的【派生视图】—— 派生视图必须跟随真源，
+            # 而不是自己累积历史。
+            #
+            # 注意只对提炼产物这么做：annotation 是【追加】语义（人的批注只会变多），
+            # 所以下面的 annotation 分支不删。
+            old_ids = [x[0] for x in con.execute(
+                "SELECT id FROM content_block WHERE item_uid=? AND kind=?",
+                (r["item_uid"], ck))]
+            for bid in old_ids:
+                con.execute("DELETE FROM content_block WHERE id=?", (bid,))
+                # 索引镜像要同步，否则留下孤儿向量（此前专门写 GC 清过一次）
+                try:
+                    con.execute("DELETE FROM vec_state WHERE block_id=?", (bid,))
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    con.execute("DELETE FROM block_fts WHERE rowid=?", (bid,))
+                except sqlite3.OperationalError:
+                    pass
+
             con.execute(
                 "INSERT INTO content_block(item_uid,kind,offset_sec,seq,text,"
                 "author,weight,extras,hash,created_at,origin,producer) "

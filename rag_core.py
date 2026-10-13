@@ -467,8 +467,12 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     # 所以下沉到这里 —— 一致性该建立在共用实现上，不是各模块各自复制。
     q_vec = question
     try:
-        import aggregate as _ag
-        _q2 = _ag._strip_generic(con, question)
+        # 用 query_terms（基础层）而不是 aggregate（加工层）——
+        # 这里原本 `import aggregate`，造成「基础层 import 加工层」的层次倒置：
+        # rag_core 被 10 个模块依赖，改 aggregate 可能波及整片地基。
+        # 去噪逻辑本身已抽到 query_terms，这里只是换个 import 来源。
+        from query_terms import strip_generic as _sg
+        _q2 = _sg(con, question)
         if _q2 and _q2 != question:
             q_vec = _q2
     except Exception:

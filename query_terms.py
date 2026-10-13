@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+query_terms —— 查询词的处理（去噪 / IDF 加权）
+
+为什么单独成模块
+    这段逻辑原本住在 aggregate.py 里（聚合功能），但 rag_core.hybrid 也要用它
+    （向量路需要净化后的查询）。于是出现了「基础层 import 加工层」：
+        rag_core（被 10 个模块依赖的基础） → aggregate（加工）
+    一次依赖结构审视里数出来的反向边之一。
+
+    没有构成循环（aggregate 不反过来 import rag_core），但仍是层次倒置：
+    改 aggregate 可能波及 rag_core，而 rag_core 是 10 个模块的地基。
+    更根本的是「归属错了」—— 「中文查询里哪些词是意图词」是【领域的常识】，
+    不是「聚合」这个功能专有的。
+
+    所以抽出来放在基础位置，由需要的人 import：
+        rag_core   用 strip_generic 净化送进向量路的查询
+        aggregate  用两者做证据筛选与去噪
+        expand     用 QUERY_STOP 过滤扩展词（此前它用 keywords 的停用词表，
+                   两份词表不一致导致「我们」「的话」漏过）
+
+    这也顺带修掉一个隐患：「同一份词表在两处各写一份」时必然漂移
+    （实测 expand 与 aggregate 的停用词就不一致）。现在只有一份。
+"""
+
+import math
+import re
+import sys
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+
+HERE = Path(__file__).parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+
+# 查询意图词（虚词 / 元词 / 检索动作词）
+#
+# 这些词在【查询】里出现不代表用户想找它们，它们只表达「我要怎么用结果」：
+#   收藏 / 视频 / 弹幕   —— 说的是数据来源
+#   讲了 / 提到 / 说到   —— 说的是动作
+#   哪些 / 什么 / 怎么   —— 说的是疑问形式
+# 而它们在【内容】里也可能是正文词（比如视频真的在讲「收藏夹功能」）——
+# 所以只在处理查询时剔除，不影响索引。
+QUERY_STOP = set("""
+收藏 视频 观众 问题 内容 评论 弹幕 字幕 这个 那个 这些 那些 我的 我 你
+我们 你们 他们 她们 咱们 大家 自己 别人 的话 来说 之类 等等 一些 一点
+关于 哪些 什么 哪个 怎么 为什么 讲了 说到 提到 提了 说了 有过 都有 在讲
+里 中 的 了 是 在 和 与 或 都 有 说 看 找 想 要 能 会 可以 应该
+帮我 给我 告诉 一下 一些 一点 大概 主要 整体 情况 方面 部分
+""".split())
+
+
+def tokenize(query: str) -> list:
+    """按项目的分词器切词（委托 keywords._tok，全项目唯一实现）"""
+    try:
+        import keywords as kw
+        return kw._tok(query)
+    except Exception:
+        return [w for w in re.split(r"[\s,，。;；、]+", query or "") if w]
+
+
+def query_content_terms(con, query: str) -> dict:
+    """用关键词二部图的 df 值给查询词打权重（IDF）
+
+    解决的问题（实测）：
+      「我收藏里关于 RAG 都讲了什么」—— 结果全在讲「收藏」，
+      因为「收藏」是高频通用词而「RAG」不是，但检索对两者一视同仁。
+      「这个视频里观众提了哪些工程问题」同理，被「视频/观众/问题」主导。
+
+    为什么用 keywords 表而不是另建一份 IDF：
+      keywords.py 已从全部内容块统计了每个词的 df —— 那正是 IDF 需要的唯一输入。
+      它此前被当作「第三路检索」用过，实测无收益；
+      用在「查询词加权」上才是它的正确用途。
+
+    返回 {词: idf}，idf = log((N+1)/(df+1))；
+    不在词表里的词按 df=1 处理（未知词通常是专有名词，信息量最大 ——
+    这条假设该显式说明）。
+    """
+    terms = [t for t in tokenize(query) if t not in QUERY_STOP]
+    if not terms:
+        return {}
+    n = con.execute("SELECT COUNT(*) n FROM content_block").fetchone()["n"] or 1
+    out = {}
+    for t in terms:
+        r = con.execute("SELECT df FROM keyword WHERE term=?", (t,)).fetchone()
+        df = (r["df"] if r else 1) or 1
+        out[t] = math.log((n + 1) / (df + 1))
+    return out
+
+
+def strip_generic(con, query: str, min_idf_ratio: float = 0.5) -> str:
+    """去掉信息量过低的查询词（意图词表 + IDF 双阈值）
+
+    判据：
+      ① 在 QUERY_STOP 里的 → 直接剔除（性质判定）
+      ② idf 低于「最高 idf 词」的 min_idf_ratio 倍 → 剔除（频率兜底）
+
+    实测阈值取值：0.25 太松（「收藏」idf 6.5 能通过），
+    0.5 能拦住它，同时保住「传统」（6.9）这类虽常见但有主题含义的词。
+
+    ★ 两个曾经踩到的坑（都写在调用方需要知道的理由里）：
+      ① 「剔除后只剩 1 个词就退回原查询」这种保护是【反的】——
+         「只剩 1 个内容词」恰恰是最理想的情况（查询被净化到了本质）。
+      ② 限定范围（item_filter）时【不该去噪】—— 范围小、噪声风险低，
+         意图词反而提供定位线索。这个判断留给调用方。
+    """
+    terms = tokenize(query)
+    if not terms:
+        return query
+    weights = query_content_terms(con, query)
+    content = [t for t in terms if t in weights]
+    if not content:
+        return query
+    top = max(weights[t] for t in content)
+    kept = [t for t in content if weights[t] >= top * min_idf_ratio]
+    if not kept:
+        return query
+    return " ".join(kept)
+
+
+# 兼容旧调用点（aggregate 里原有两个私有名，避免一次性改动太多地方）
+_strip_generic = strip_generic
