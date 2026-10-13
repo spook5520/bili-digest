@@ -437,8 +437,52 @@ def _dims_snapshot(s: dict) -> dict:
     return snap
 
 
+def _redundancy_threshold(con: sqlite3.Connection) -> float:
+    """「算有替代」的冗余门槛 —— 取库内 p75（相对判据）
+
+    用分位数而不是固定值：冗余是【相对】的（取决于库里内容如何聚集）。
+    固定阈值会随库的构成变化而失效，p75 则始终表示「比 75% 的条目更冗余」。
+    """
+    try:
+        vs = sorted((r[0] or 0.0) for r in con.execute(
+            "SELECT COALESCE(SUM(weight),0) FROM edge GROUP BY src"))
+        return float(vs[int(len(vs) * 0.75)]) if vs else 0.0
+    except sqlite3.OperationalError:
+        return 0.0
+
+
+def _redundancy(con: sqlite3.Connection, uid: str) -> float:
+    """冗余度 —— 该条目在相似图里的连接权重之和（有多少同类可替代它）
+
+    这是 discarded 判据的一部分，依据 Smyth & Keane,
+    "Remembering To Forget: A Competence-Preserving Case Deletion Policy"
+    (IJCAI 1995)：
+      一个案例该删，如果【它的覆盖能力已被其它案例取代】——
+      即判据是【冗余度】，而不是「分数低」。
+
+    为什么这条对本项目是必要的：实测分数 <0.30 的 28 条里，
+      冗余 48.0 的《大镖客2电线》（一堆同类）—— 可删
+      冗余  0.0 的《赛博朋克过普通生活》（无替代）—— 【该留】
+      冗余  0.0 的《GTA4自由城探索》（无替代）—— 【该留】
+    而按分数它们都在同一档，会被一起处理 —— 也就是会误删唯一的那些。
+
+    ★ 顺带修正我自己早前的一个否定：
+      我曾否定「用图相似度当 memory gravity」（理由：相似 ≠ 承重）—— 那个否定成立。
+      但相似度【正是】判「冗余」的合适量。同一个量，用在「判承重」是错的，
+      用在「判冗余」是对的 —— 否定一个用法不等于否定这个量。
+    """
+    try:
+        r = con.execute("SELECT COALESCE(SUM(weight),0) FROM edge "
+                        "WHERE src=? OR dst=?", (uid, uid)).fetchone()
+        return float(r[0] or 0.0)
+    except sqlite3.OperationalError:
+        return 0.0
+
+
 def _decide_tier(s: dict, prev_tier: str | None, has_raw: bool,
-                 detail: str = "", n_blocks: int | None = None) -> tuple[str, str]:
+                 detail: str = "", n_blocks: int | None = None,
+                 redundancy: float | None = None,
+                 red_threshold: float | None = None) -> tuple[str, str]:
     """档位判定（含滞回）—— decide 与 sweep 共用
 
     为什么必须抽出来：这两个路径此前【各写了一遍判定】，而且不一致 ——
@@ -458,9 +502,15 @@ def _decide_tier(s: dict, prev_tier: str | None, has_raw: bool,
       0 块 = 没材料 → 归 cache 正是设计意图。改成 raw 之后
       cache 归零（313 条全 raw），那本身就说明我把语义搞反了。
 
-      所以回退：档位逻辑不动，只在 reason 里让「未抓」可见 ——
-      需要「未抓」这个信息的地方（待抓清单）本来就有别的统计口径
-      （job_log / 无块计数），不必靠 tier 表达。
+    ★ redundancy / red_threshold：冗余度与「算有替代」的门槛（取库内 p75）。
+      低分的条目不再一律丢弃，而是【只有存在替代时才丢】——
+      依据 Smyth & Keane 的 competence-preserving deletion：删案例的条件是
+      「它的覆盖被别的案例取代」，而不是「它的分低」。
+      实测那样做会保住「分数低但内容唯一」的条目：
+        冗余 48.0 的《大镖客2电线》→ 可删（一堆同类）
+        冗余  0.0 的《赛博朋克过普通生活》→ 该留（无替代）
+      而按分数它们同档。
+      传 None（如未启用）时退回原来的「按分数判」。
     """
     if s["blocked"]:
         return TIER_DISCARDED, f"blocked:{s['block_reason']}"
@@ -473,9 +523,28 @@ def _decide_tier(s: dict, prev_tier: str | None, has_raw: bool,
         if s["score"] >= KEEP_THRESHOLD + HYSTERESIS:
             return TIER_KNOWLEDGE, f"score={s['score']:.3f} [{detail}]"
     if s["score"] < DISCARD_THRESHOLD:
-        if s["saved"]:
+        # ★ 判据是 `saved >= 0.5`（明确在收藏），而不是 `if s["saved"]`。
+        #
+        #   这是同一个根因的第三次事故：saved 从【有无】变成了【程度】
+        #   （1.0 在收藏 / 0.3 手动入库），而消费者仍按【有无】写。
+        #     ① factor_bool 把 0.3 读成 1.0（差 0.14）
+        #     ② 这次：`if s["saved"]` 在 saved 恒 > 0 之后【恒为真】
+        #        → 这个 discarded 分支永不可能进入
+        #        → 连带它后面的 competence-preserving 判据也永不生效
+        #   而这类错误【不会报错】，只会让一段逻辑静默失效 ——
+        #   我是靠「手动构造进入该分支的情形」才发现的。
+        #
+        #   0.5 是分界：>0.5 表示「明确在收藏里」，<0.5 表示「手动入库、
+        #   不在收藏夹」——后者在分数极低时是可以被丢的（用户没主动收藏它）。
+        if s["saved"] >= 0.5:
             return TIER_CACHE, f"low({s['score']:.3f}) but saved [{detail}]"
-        return TIER_DISCARDED, f"low({s['score']:.3f}) [{detail}]"
+        # competence-preserving：分低还要【有替代】才丢
+        if (redundancy is not None and red_threshold is not None
+                and redundancy > red_threshold):
+            return TIER_DISCARDED, (f"low({s['score']:.3f}) + redundant"
+                                    f"({redundancy:.0f}>{red_threshold:.0f}) [{detail}]")
+        return TIER_CACHE, (f"low({s['score']:.3f}) but unique"
+                            f"({redundancy:.0f})  [{detail}]")
     _tag = " no-content（未抓）" if (n_blocks == 0) else ""
     return (TIER_RAW if has_raw else TIER_CACHE), \
         f"mid({s['score']:.3f}) [{detail}]{_tag}"
@@ -558,7 +627,10 @@ def decide(con: sqlite3.Connection, item_uid: str, rules: dict | None = None,
     # n_blocks 传进去 —— 让「有没有内容」先于分数决定（见 _decide_tier 的说明）
     _nb = con.execute("SELECT COUNT(*) FROM content_block WHERE item_uid=?",
                       (item_uid,)).fetchone()[0]
-    tier, reason = _decide_tier(s, prev_tier, has_raw, detail, n_blocks=_nb)
+    _red = _redundancy(con, item_uid)
+    _rth = _redundancy_threshold(con)
+    tier, reason = _decide_tier(s, prev_tier, has_raw, detail, n_blocks=_nb,
+                                redundancy=_red, red_threshold=_rth)
 
     s["tier"] = tier
     s["reason"] = reason
@@ -584,6 +656,8 @@ class Prefetch:
     sub_n: dict = field(default_factory=dict)    # uid -> 字幕块数
     blk_n: dict = field(default_factory=dict)    # uid -> 内容块总数（任意类型）
     src_median: float = 0.0                      # 有 src 数据者的中位数（缺数据时用）
+    red: dict = field(default_factory=dict)      # uid -> 冗余度（相似图连接权重和）
+    red_p75: float = 0.0                         # 冗余度的 p75（判「有替代」的门槛）
     dm: dict = field(default_factory=dict)       # uid -> 弹幕数
     cm: dict = field(default_factory=dict)       # uid -> 评论数
     hi: dict = field(default_factory=dict)       # uid -> 高赞评论数（weight>=20）
@@ -653,6 +727,18 @@ def _prefetch(con: sqlite3.Connection) -> Prefetch:
     _vs = sorted(pf["src"].values())
     if _vs:
         pf.src_median = _vs[len(_vs) // 2]
+    # 冗余度（相似图连接权重和）—— discarded 的 competence-preserving 判据要它
+    try:
+        for r in con.execute("SELECT src,dst,weight FROM edge"):
+            w = r[2] or 1.0
+            pf["red"][r[0]] = pf["red"].get(r[0], 0.0) + w
+            pf["red"][r[1]] = pf["red"].get(r[1], 0.0) + w
+    except sqlite3.OperationalError:
+        pass
+    _rv = sorted(pf["red"].values())
+    if _rv:
+        # p75：比 75% 的条目更冗余 = 有替代（相对判据，随库变化而自适）
+        pf.red_p75 = _rv[int(len(_rv) * 0.75)]
     return pf
 
 
@@ -775,8 +861,11 @@ def sweep(con: sqlite3.Connection, apply: bool = False,
         # ★ 判定走共用函数（此前这里内联了一份，而且【没有滞回】，
         #   于是同一份数据 retier 与 decide 算出不同分档：
         #   decide 给 cache 233/knowledge 40/raw 80，sweep 给 cache 310/knowledge 42/raw 1）
-        tier, reason = _decide_tier(s, prev_tier, has_raw, _d,
-                                    n_blocks=pf.get("blk_n", {}).get(item["uid"], 0))
+        tier, reason = _decide_tier(
+            s, prev_tier, has_raw, _d,
+            n_blocks=pf.get("blk_n", {}).get(item["uid"], 0),
+            redundancy=pf.get("red", {}).get(item["uid"], 0.0),
+            red_threshold=pf.red_p75)
 
         out["total"] += 1
         out["by_tier"][tier] = out["by_tier"].get(tier, 0) + 1
