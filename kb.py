@@ -147,6 +147,26 @@ def cmd_retier(a):
     con.close()
 
 
+def cmd_mark(a):
+    """给条目打/去「重要」标记 —— marked 维度（权重 0.20）的写入路径"""
+    import lifecycle as lc
+    con = db_of(a)
+    uid = a.uid if a.uid.startswith("bilibili:") else f"bilibili:{a.uid}"
+    row = con.execute("SELECT item_id,title FROM item WHERE uid=?", (uid,)).fetchone()
+    if not row:
+        print(f"  库里没有 {uid}")
+        con.close()
+        return
+    before = lc.score_item(con, uid)["score"]
+    lc.set_mark(con, uid, a.name, not a.off)
+    after = lc.score_item(con, uid)["score"]
+    act = "取消" if a.off else "打上"
+    print(f"  {act}「{a.name}」标记: {row['item_id']}  {str(row['title'])[:40]}")
+    print(f"  分数 {before:.3f} → {after:.3f}（{after - before:+.3f}）")
+    print(f"  提示：跑 kb.py retier --apply 才会写进 lifecycle 表")
+    con.close()
+
+
 def cmd_note(a):
     import obsidian_out as oo
     con = db_of(a)
@@ -166,9 +186,19 @@ def cmd_note(a):
     if a.all:
         # 注意列名是 item_uid（lifecycle 表），不是 uid ——
         # 这条分支此前没被跑过（没人用 --all 导出过笔记），错误一直藏着
+        #
+        # 档位不该是硬门槛（见 README 的「评分的定位」），所以这里留口子：
+        # 默认仍是 knowledge + raw（vault 是给人看的视图，一次从 79 篇变 353 篇
+        # 会失焦），但 --tier 可指定、--all-tiers 可全导。
+        if getattr(a, "all_tiers", False):
+            tiers = (TIER_CACHE, TIER_KNOWLEDGE, TIER_RAW, "discarded")
+        elif getattr(a, "tier", None):
+            tiers = tuple(t.strip() for t in a.tier.split(",") if t.strip())
+        else:
+            tiers = (TIER_KNOWLEDGE, TIER_RAW)
+        ph = ",".join("?" * len(tiers))
         uids = [r[0] for r in con.execute(
-            "SELECT item_uid FROM lifecycle WHERE tier IN (?,?)",
-            (TIER_KNOWLEDGE, TIER_RAW))]
+            f"SELECT item_uid FROM lifecycle WHERE tier IN ({ph})", tiers)]
     if not uids:
         raise SystemExit("没指定 --uid 也没有可输出的条目")
     for uid in uids:
@@ -585,6 +615,12 @@ def main():
 
     sub.add_parser("init", help="建库").set_defaults(fn=cmd_init)
 
+    p = sub.add_parser("mark", help="给条目打/去「重要」标记（影响评分 0.20 的维度）")
+    p.add_argument("uid", help="条目 id，如 BVxxxxxxxxxx 或 bilibili:BVxxxxxxxxxx")
+    p.add_argument("--name", default="important", help="标记名（important/manual/star）")
+    p.add_argument("--off", action="store_true", help="取消标记")
+    p.set_defaults(fn=cmd_mark)
+
     p = sub.add_parser("fetch", help="采集条目（联网）")
     p.add_argument("ids", nargs="+")
     p.add_argument("--platform", default="bilibili")
@@ -658,6 +694,10 @@ def main():
     p.add_argument("--subdir", default="B站")
     p.add_argument("--uid", action="append")
     p.add_argument("--all", action="store_true", help="输出所有 knowledge/raw 条目")
+    p.add_argument("--tier", default=None,
+                   help="指定档位（逗号分隔），如 knowledge,raw,cache,discarded")
+    p.add_argument("--all-tiers", action="store_true",
+                   help="导出所有档位（含 cache 与 discarded）")
     p.add_argument("--list", action="store_true", help="只列出待输出条目")
     p.add_argument("--limit", type=int, default=30)
     p.set_defaults(fn=cmd_note)

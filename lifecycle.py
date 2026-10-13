@@ -58,6 +58,10 @@ W = {
 KEEP_THRESHOLD = 0.55      # ≥ 此分进 knowledge
 DISCARD_THRESHOLD = 0.18   # < 此分且无收藏 → discarded
 
+# 用户标记「这条重要」用的标签名（存 tag 表，kind='custom'）。
+# 见 score_item 的 marked 维度说明 —— 不存 reason 是因为 reason 会被重算覆盖。
+MARK_TAGS = ("important", "manual", "star")
+
 # 条目级评分器（统一抽象，见 score.py）
 # 权重与 W 逐项对应；W["penalty"] 是负值，故取绝对值传给 penalties。
 from score import Factor, Scorer as _Scorer, factor_bool as _fb  # noqa: E402
@@ -138,6 +142,28 @@ def classify_freshness(title: str, published_at: int | None,
     return kind, ttl, round(score, 4)
 
 
+def set_mark(con: sqlite3.Connection, item_uid: str, name: str = "important",
+             on: bool = True) -> bool:
+    """给条目打/去「重要」标记 —— 这是 marked 维度（权重 0.20）的写入路径。
+
+    为什么需要它：marked 是全项目第二大权重，但此前【只有读取没有写入】——
+    实测只有 2 条早前手写 SQL 的残留，等于这个维度一直没生效。
+    设计有意、实现缺失，是「写了但没接线」的又一例。
+
+    name 取 MARK_TAGS 里任一个都可以（important / manual / star 同义）。
+    """
+    if name not in MARK_TAGS:
+        name = "important"
+    if on:
+        con.execute("INSERT OR REPLACE INTO tag(item_uid,name,kind,source) "
+                    "VALUES(?,?,?,?)", (item_uid, name, "custom", "human"))
+    else:
+        con.execute("DELETE FROM tag WHERE item_uid=? AND name=? AND kind='custom'",
+                    (item_uid, name))
+    con.commit()
+    return True
+
+
 def score_item(con: sqlite3.Connection, item_uid: str,
                rules: dict | None = None) -> dict:
     """给单条 item 打分，返回各维度明细（可复现，便于解释）"""
@@ -170,10 +196,24 @@ def score_item(con: sqlite3.Connection, item_uid: str,
     saved = 1.0 if ncoll >= 1 else 0.5
     saved_bonus = min(ncoll - 1, 2) * 0.3 if ncoll > 1 else 0.0
 
-    # 2) 手动标记：lifecycle 里被显式设成 knowledge 且 reason 含 manual
+    # 2) 手动标记（「这条重要」）—— 权重 0.20，是第二大的维度。
+    #
+    # ★ 这里原本只读 lifecycle.reason 里有没有 "manual"。实测发现：
+    #   reason 是【系统算出来的】（`f"score={s['score']}"` 之类），
+    #   每次重算都会覆盖，所以「手动标记」根本活不下来；
+    #   而全项目也【没有任何写入 marked 的路径】—— 只有 2 条早前手写 SQL 的残留。
+    #   即：一个权重 0.2 的维度实际基本失效。
+    #
+    #   改法：标记存在 tag 里（kind='custom'，与 system 标签分开），
+    #   因为 tag 是【用户输入】、reason 是【系统输出】—— 混在一起必然被覆盖。
+    #   同时兼容旧的 reason 含 "manual"，不让历史数据失效。
     lc = con.execute("SELECT tier,reason FROM lifecycle WHERE item_uid=?",
                      (item_uid,)).fetchone()
-    marked = 1.0 if (lc and lc["reason"] and "manual" in (lc["reason"] or "")) else 0.0
+    marked = 0.0
+    if any(t in MARK_TAGS for t in tags):
+        marked = 1.0
+    elif lc and lc["reason"] and "manual" in (lc["reason"] or ""):
+        marked = 1.0            # 兼容历史
 
     # 3) 内容密度：字幕字数÷时长（字/秒），并看是否有评论/弹幕
     sub_chars, sub_n = 0, 0
@@ -269,18 +309,27 @@ def decide(con: sqlite3.Connection, item_uid: str, rules: dict | None = None,
     if s.get("missing"):
         return s
 
+    # reason 里带【维度明细】，而不只是总分。
+    # 动机：评分不可验证（没有标签），那至少该【可解释】——
+    # 看到 "low=0.174" 无法回答「为什么低」，而
+    # "saved=0.50 density=0.23 fresh=0.16" 能直接指出是哪几项拖的。
+    detail = (f"saved={s.get('saved', 0):.2f} density={s.get('density', 0):.2f} "
+              f"quality={s.get('quality', 0):.2f} fresh={s.get('freshness', 0):.2f}"
+              + (" marked" if s.get("marked") else "")
+              + (f" src={s.get('source', 0):.2f}" if s.get("source") else ""))
+
     if s["blocked"]:
         tier, reason = TIER_DISCARDED, f"blocked:{s['block_reason']}"
     elif s["score"] >= KEEP_THRESHOLD:
-        tier, reason = TIER_KNOWLEDGE, f"score={s['score']}"
+        tier, reason = TIER_KNOWLEDGE, f"score={s['score']:.3f} [{detail}]"
     elif s["score"] < DISCARD_THRESHOLD:
         if s["saved"]:
-            tier, reason = TIER_CACHE, f"low({s['score']}) but saved"
+            tier, reason = TIER_CACHE, f"low({s['score']:.3f}) but saved [{detail}]"
         else:
-            tier, reason = TIER_DISCARDED, f"low={s['score']}"
+            tier, reason = TIER_DISCARDED, f"low({s['score']:.3f}) [{detail}]"
     else:
         tier = TIER_RAW if has_raw else TIER_CACHE
-        reason = f"mid={s['score']}"
+        reason = f"mid({s['score']:.3f}) [{detail}]"
 
     s["tier"] = tier
     s["reason"] = reason

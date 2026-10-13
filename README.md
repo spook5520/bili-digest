@@ -137,8 +137,30 @@ kb.py search "..." --partitioned  # 分区链路
 
 ```bash
 kb.py retier         # 重算分级（cache / knowledge / raw / discarded）
+kb.py mark BVxxxx    # 标记「这条重要」（影响评分 0.20 的维度）—— 需再跑 retier 生效
 kb.py blocksuggest   # 从已淘汰条目里建议屏蔽规则
 ```
+
+**评分的定位：它是提示，不是门槛。**
+五维评分（收藏 0.28 / 标记 0.20 / 密度 0.18 / 来源 0.14 / 质量 0.12 / 新鲜度 0.08）
+给出一个保留价值分。**提炼不看档位、检索不看档位** ——
+全库都能搜到、都能被提炼，不因为档位低而被排除在外。
+
+唯一按档位收敛的是 Obsidian 导出：默认只导 `knowledge` + `raw`（79 条），
+因为 vault 是「给人看的视图」，一次铺 353 篇会失焦。
+想连冷门的也导出来看，用 `--tier cache` 或 `--all-tiers`：
+
+```bash
+kb.py note --all --vault <路径> --all-tiers   # 导出全部 353 条
+kb.py note --all --vault <路径> --tier cache  # 只导 cache
+```
+
+这样定是有意的：评分**不可验证**（没有标签能说「这个分是对的」），
+而本地存储便宜 —— 用不可靠的判据做不可逆的决定（比如「永久不导出」）不划算。
+所以宁可保留一切，让检索与时间来决定价值。
+
+评分理由会写进 `lifecycle.reason`（含各维度明细），
+可以直接查「这条为什么低分」。
 
 ### 输出
 
