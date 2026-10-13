@@ -618,9 +618,17 @@ def extract_incremental(con, uid: str, verbose: bool = True) -> dict | None:
     这时想知道的不是「重新总结一遍」，而是「多了哪些观点」。
     重跑全量会丢掉首次的成果（且那些结论并未过时）。
 
-    产出存为 kind='growth'（追加，可多次），内容形如：
+    产出存为 kind='growth'，内容形如：
       {"new_points": [...], "new_audience": [...],
        "new_insights": [...], "revisions": [...], "growth_note": "..."}
+
+    关于「重复增量」：derived 表有 UNIQUE(item_uid, kind)，所以 growth
+    只保留【最近一次】的 diff，不是「可多次追加的历史」。这是表结构决定的
+    （早先的 docstring 写成「追加，可多次」，与表结构矛盾）。
+    这也符合时效性检索的做法 —— Re3 (ACL 2026) 的主张是识别并【抑制】
+    过期的「事实版本」，而不是把每个版本都留在检索面上。
+    「演进」体现为 growth 里的 revisions 字段（模型标注哪些旧结论需修正），
+    以及 growth_note（这次增量的一句话说明）。
     """
     chk = needs_incremental(con, uid)
     if not chk["needed"]:
@@ -679,11 +687,13 @@ def extract_incremental(con, uid: str, verbose: bool = True) -> dict | None:
                            if i in idx2id]
 
     ensure_table(con)
-    # 追加为 growth 记录（保留历史，不覆盖）
-    con.execute("DELETE FROM derived WHERE item_uid=? AND kind='growth'",
-                (uid,))
+    # 写入 growth。derived 表有 UNIQUE(item_uid, kind)，所以这里是
+    # 「保留最近一次 diff」而不是「追加历史」—— 用 UPSERT 表达这个语义，
+    # 比先 DELETE 再 INSERT 更清楚（两者效果相同，但意图更明确）。
     con.execute(
-        "INSERT INTO derived(item_uid,kind,content,created_at) VALUES(?,?,?,?)",
+        "INSERT INTO derived(item_uid,kind,content,created_at) VALUES(?,?,?,?) "
+        "ON CONFLICT(item_uid,kind) DO UPDATE SET "
+        "content=excluded.content, created_at=excluded.created_at",
         (uid, "growth", json.dumps(j, ensure_ascii=False), now_sec()))
     # 更新素材指纹（下次增量以此为基准）
     _save_material_state(con, uid)
