@@ -493,6 +493,39 @@ def normalize_scores(raw: dict) -> dict:
     return out
 
 
+def redundancy(con, uid: str) -> dict:
+    """素材冗余度 —— 素材有多「重复」
+
+    一次信息论审视的副产品（假设被否定，但留下这个有用的量）：
+      我本来假设「块数不能代表信息量」（弹幕多但信息少），想去改成
+      「按熵排提炼优先级」。实测【假设不成立】：
+      块数与「熵 × 去重块数」的相关系数是 0.99 —— 高度相关，
+      而且全库重复率均值只有 0.08（弹幕并没有大量刷屏）。
+      所以「按块数排优先级」是合理的，不改。
+
+      但那个审视算出了另一个有用的量：**重复率**（范围 0 ~ 0.73）。
+      正常条目都在 0.1 以下，而少数几条高到 0.36 / 0.73 ——
+      那意味着素材里大量内容是在说同一件事（刷屏、循环、或字幕本身就是重复的）。
+
+    用途：反映「素材质量」，而不是「素材多少」。
+      · 提炼时：重复率高说明素材本身冗余，产出会更稀薄
+      · 字幕：重复率极高可能说明平台给的字幕是错的（如循环歌词）
+      · 与「块数」配合看：块多 + 重复高 ≠ 值得优先提炼
+    """
+    rows = con.execute(
+        "SELECT text FROM content_block WHERE item_uid=? "
+        "AND kind IN ('subtitle','subtitle_seg','danmaku','comment')",
+        (uid,)).fetchall()
+    n = len(rows)
+    if n < 5:
+        return {"n": n, "uniq": n, "dup_rate": 0.0}
+    texts = [(r["text"] or "").strip() for r in rows]
+    # 「重复」的判据用前 20 字相同 —— 弹幕刷屏的常见形态是同一句反复发，
+    # 而不是整段一字不差（后面可能带不同的颜文字或空格）。
+    uniq = len({t[:20] for t in texts})
+    return {"n": n, "uniq": uniq, "dup_rate": round(1 - uniq / n, 3)}
+
+
 def material_state(con, uid: str) -> dict:
     """素材指纹：各【素材类】来源的块数与最大块 id
 
