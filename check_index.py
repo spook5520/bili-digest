@@ -220,7 +220,9 @@ def check(verbose: bool = True) -> dict:
     # 取 hash 列而不是自己算 —— core_schema 的算法是
     # md5(f"{kind}|{offset_sec}|{seq}|{text}")，自己算 md5(text) 会全都不匹配
     rows = con.execute("SELECT id, kind, text, hash FROM content_block").fetchall()
-    by_id = {r["id"]: (r["kind"], r["hash"]) for r in rows}
+    # 同时留一份 text —— 「向量是否过期」的判据要落在文本层（见下面 ③），
+    # 而 text 是那一步唯一可靠的输入。
+    by_id = {r["id"]: (r["kind"], r["hash"], r["text"]) for r in rows}
     kinds = {}
     for r in rows:
         kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
@@ -240,11 +242,33 @@ def check(verbose: bool = True) -> dict:
     # ③ 文本变更检测（向量过期）—— 比对库里的 hash 列
     stale = []
     try:
-        vs = {r["block_id"]: r["hash"] for r in
-              con.execute("SELECT block_id, hash FROM vec_state")}
-        for bid, (k, h) in by_id.items():
-            if bid in vs and vs[bid] and h and vs[bid] != h:
-                stale.append(bid)
+        # ★ 判据要落在【文本层】，不能直接用 block_hash ——
+        #   block_hash 的输入是 (kind, text, offset_sec, seq)，
+        #   而向量只由 text 决定。实测撞到过：回填了 536 条 subtitle_seg 的
+        #   hash（把它们统一到 block_hash 的公式，text 一字未动），
+        #   结果这里报「文本已变但向量未更新 536」—— 纯误报。
+        #
+        #   所以比较的是「文本指纹」：block_hash(kind, text)（不带 offset/seq）。
+        #   若 vec_state 里没有这一列（老记录），则不据它判断（保守跳过，
+        #   宁可漏报也不误报 —— 误报会让人去跑不必要的全量重建）。
+        cols = [r[1] for r in con.execute("PRAGMA table_info(vec_state)")]
+        if "text_hash" not in cols:
+            try:
+                con.execute("ALTER TABLE vec_state ADD COLUMN text_hash TEXT")
+                con.commit()
+                cols.append("text_hash")
+            except sqlite3.OperationalError:
+                pass
+        if "text_hash" in cols:
+            from core_schema import block_hash as _bh
+            vs = {r["block_id"]: r["text_hash"] for r in
+                  con.execute("SELECT block_id, text_hash FROM vec_state")}
+            for bid, (k, h, t) in by_id.items():
+                cur = vs.get(bid)
+                if not cur:
+                    continue          # 老记录没指纹 → 跳过（不误报）
+                if cur != _bh(k, t):
+                    stale.append(bid)
     except sqlite3.OperationalError:
         pass
 
