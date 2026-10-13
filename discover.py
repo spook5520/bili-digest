@@ -34,39 +34,34 @@ CAND = HERE / "discover_candidates.json"
 SELF_COLLECTION = "自主添加"
 
 
-def _duration_sec(s) -> int | None:
-    """把 "12:34" / "1:02:03" 转成秒"""
-    if not s:
-        return None
-    if isinstance(s, (int, float)):
-        return int(s)
-    parts = str(s).split(":")
-    try:
-        parts = [int(p) for p in parts]
-    except ValueError:
-        return None
-    sec = 0
-    for p in parts:
-        sec = sec * 60 + p
-    return sec
-
+# 注：此处原有一个 _duration_sec（把 "12:34" 转成秒）——
+# 改成走 adapter 后成了死代码：adapter.search 返回的 duration_sec 已经是秒数
+# （由 bili_shelf.dur_to_sec 在那个平台边界处完成转换）。
+# 删掉它是为了不留「同一件事的第二处实现」——那是本项目反复踩到的坑。
 
 def do_search(keyword: str, page: int = 1, pages: int = 1) -> list[dict]:
-    """调 bili_shelf 的搜索（带节流）"""
-    import bili_shelf as bs
-    cred = None
-    # bili_shelf 的入口名是 load_credential；保留其它名字以兼容改名
-    for fn in ("load_credential", "load_cred", "get_cred", "read_cred"):
-        if hasattr(bs, fn):
-            cred = getattr(bs, fn)()
-            break
-    if cred is None:
-        raise SystemExit("取不到凭证，先用 bili_shelf.py 跑一次以确认凭证可用")
+    """调 adapter 的搜索 —— 返回【归一格式】而不是平台原始格式
 
-    th = bs.Throttle() if hasattr(bs, "Throttle") else None
+    为什么改成走 adapter（这是一个「有架构但没走」的实例）：
+      adapters.py 早就把平台差异收敛好了（fetch_item / search 都返回
+      platform / item_id / author_uid / duration_sec / extras 这套统一字段），
+      而本文件此前【绕过它】直接调 bili_shelf.search_video，拿到的是 B站 原始
+      格式 —— 于是下游全部写成 r.get("bvid") / r.get("mid") / r.get("play")。
+
+      后果：本文件是【平台耦合】的。适配第二个平台时，抓取层可以新增一个
+      fetcher 就完事，但这里要逐处改名（而且 duration 的形态也从 "12:34"
+      变成秒数）—— 正是「有架构却没用上」的那种漏。
+      （项目里同型的例子：sync_derived 有幂等的名义却每次重建、
+        discover 这里有 adapter 却直接读原始字段。）
+
+    归一后的字段：platform / item_id / title / url / author_uid /
+    author_name / published_at / duration_sec / extras{play,danmaku,...}
+    """
+    from adapters import get_adapter
+    ad = get_adapter(PLATFORM)
     out = []
     for p in range(page, page + pages):
-        res = bs.search_video(cred, keyword, page=p, throttle=th)
+        res = ad.search(keyword, page=p)
         out.extend(res)
         if not res:
             break
@@ -104,20 +99,22 @@ def show_candidates(data: dict, mark_blocked: bool = True):
             con = connect(DB)
             rules = load_blocklist(con)
             for r in rows:
-                hit, _ = is_blocked(rules, item_id=r.get("bvid", ""),
-                                    author_uid=str(r.get("mid") or ""),
+                hit, _ = is_blocked(rules, item_id=r.get("item_id", ""),
+                                    author_uid=str(r.get("author_uid") or ""),
                                     text=r.get("title", ""))
                 if hit:
-                    blocked_ids.add(r.get("bvid"))
+                    blocked_ids.add(r.get("item_id"))
             con.close()
         except Exception:
             pass
     for i, r in enumerate(rows, 1):
-        dur = r.get("duration") or ""
-        play = r.get("play") or 0
-        flag = "  [已屏蔽]" if r.get("bvid") in blocked_ids else ""
+        # duration_sec 是秒数（adapter 归一后的形态），展示时转成 mm:ss
+        _d = r.get("duration_sec")
+        dur = f"{int(_d)//60}:{int(_d)%60:02d}" if _d else ""
+        play = (r.get("extras") or {}).get("play") or 0
+        flag = "  [已屏蔽]" if r.get("item_id") in blocked_ids else ""
         print(f"  {i:>3}  {str(dur):>7}  {play:>9,}  "
-              f"{str(r.get('author'))[:14]:<14} {str(r.get('title'))[:40]}{flag}")
+              f"{str(r.get('author_name'))[:14]:<14} {str(r.get('title'))[:40]}{flag}")
     print(f"\n  采纳：python discover.py --adopt 1,3,5   （或 --adopt-all）")
 
 
@@ -158,7 +155,7 @@ def do_adopt(indices: list[int], data: dict, refine_after: bool = False,
 
     added, skipped = 0, 0
     for r in picked:
-        bvid = r.get("bvid")
+        bvid = r.get("item_id")
         if not bvid:
             continue
         exists = con.execute("SELECT uid FROM item WHERE item_id=?", (bvid,)).fetchone()
@@ -170,13 +167,15 @@ def do_adopt(indices: list[int], data: dict, refine_after: bool = False,
                 con, platform=PLATFORM, item_id=bvid,
                 title=r.get("title"),
                 url=item_url(PLATFORM, bvid),
-                author_uid=str(r.get("mid") or "") or None,
-                author_name=r.get("author"),
-                published_at=r.get("pubdate"),
+                author_uid=str(r.get("author_uid") or "") or None,
+                author_name=r.get("author_name"),
+                published_at=r.get("published_at"),
                 saved_at=now_sec(),
-                duration_sec=_duration_sec(r.get("duration")),
-                extras={"play": r.get("play"), "danmaku_count": r.get("danmaku"),
-                        "desc": r.get("description"), "tags": r.get("tag"),
+                duration_sec=r.get("duration_sec"),
+                extras={"play": (r.get("extras") or {}).get("play"),
+                        "danmaku_count": (r.get("extras") or {}).get("danmaku"),
+                        "desc": (r.get("extras") or {}).get("description"),
+                        "tags": (r.get("extras") or {}).get("search_tag"),
                         "source": "discover", "keyword": data.get("keyword")})
             added += 1
         con.execute("""
