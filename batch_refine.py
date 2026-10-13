@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+batch_refine —— 可长时间安全运行的批量提炼
+
+为什么需要它（而不是直接 refine --limit 300）：
+  · 269 条要跑 40+ 分钟，中途必然被打断（关终端、重启、睡觉）
+  · 现在中断后重跑要从头算队列，看不出「跑到哪了」
+  · B站风控是累积的：一轮跑太久会触发 412
+
+本脚本解决三件事：
+  1. 断点续跑    进度写 batch_state.json，重跑自动跳过已完成的
+  2. 分批+冷却   每批 N 条后歇 M 秒（默认 20 条 / 90 秒），避免风控累积
+  3. 实时进度    每批结束打印「已完成 / 剩余 / 预计剩余时间」
+
+用法：
+  python batch_refine.py                   跑完剩余全部（分批 + 冷却）
+  python batch_refine.py --batch 10        每批 10 条
+  python batch_refine.py --cooldown 120    批间冷却 120 秒
+  python batch_refine.py --status          只看进度，不跑
+  python batch_refine.py --reset           清空进度重新开始
+"""
+
+import json
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+
+from core_schema import now_sec  # noqa: E402
+from paths import DB  # noqa: E402
+
+STATE = HERE / "batch_state.json"
+DEFAULT_BATCH = 20
+DEFAULT_COOLDOWN = 90
+SOURCES = "meta,sub,reply"      # 含评论：R@1 86%，仅次于弹幕；且短视频常无字幕
+
+
+def load_state() -> dict:
+    if STATE.exists():
+        try:
+            return json.loads(STATE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"done": [], "failed": [], "rounds": 0, "started_at": None}
+
+
+def save_state(s: dict) -> None:
+    STATE.write_text(json.dumps(s, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def pending(con, state) -> list:
+    """还缺内容的条目（不看 state，直接看库里有没有块）"""
+    rows = con.execute("""
+        SELECT i.item_id, i.title FROM item i
+        WHERE NOT EXISTS(SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid)
+        ORDER BY i.saved_at DESC
+    """).fetchall()
+    return [(r[0], r[1]) for r in rows]
+
+
+def show_status(con, state) -> None:
+    all_pending = pending(con, state)
+    tot = con.execute("SELECT COUNT(*) FROM item").fetchone()[0]
+    done_n = tot - len(all_pending)
+    print(f"  条目总数   {tot}")
+    print(f"  已有内容   {done_n}  ({done_n/tot*100:.1f}%)")
+    print(f"  待抓取     {len(all_pending)}")
+    print(f"  本轮已处理 {len(state['done'])}（state 记录）")
+    if state.get("failed"):
+        print(f"  失败记录   {len(state['failed'])}")
+        for f in state["failed"][-3:]:
+            print(f"      {f['item_id']}  {f['reason'][:50]}")
+    if state.get("rounds"):
+        print(f"  已完成批次 {state['rounds']}")
+    if state.get("started_at"):
+        t0 = state["started_at"]
+        print(f"  开始于     {time.strftime('%H:%M:%S', time.localtime(t0))}")
+
+
+def run(batch: int, cooldown: int, max_total: int = 0) -> None:
+    import refine
+
+    con = sqlite3.connect(str(DB))
+    con.row_factory = sqlite3.Row
+    state = load_state()
+    if not state.get("started_at"):
+        state["started_at"] = now_sec()
+
+    todo = pending(con, state)
+    con.close()
+
+    if not todo:
+        print("  ✓ 没有待抓取的条目了")
+        return
+    if max_total:
+        todo = todo[:max_total]
+
+    print(f"  待抓取 {len(todo)} 条，每批 {batch} 条，批间冷却 {cooldown}s")
+    t0 = time.time()
+    processed = 0
+    cur_cooldown = cooldown        # 自适应冷却：遇风控翻倍，顺利则逐步收回
+    dead_batches = 0               # 连续「整批零成功」的批次数
+
+    for i in range(0, len(todo), batch):
+        chunk = todo[i:i + batch]
+        state["rounds"] += 1
+        print(f"\n  ── 第 {state['rounds']} 批（{i+1}~{i+len(chunk)}/{len(todo)}）"
+              f"  冷却基数 {cur_cooldown}s ──")
+
+        th = refine.FetchThrottle(base_ms=5000, max_ms=15000)
+        st = refine.refine(limit=len(chunk), order="saved",
+                           do_extract=True, do_index=False,
+                           dry=False, sources=SOURCES, throttle=th)
+
+        got = st.get("imported", 0)
+        failed = st.get("failed", 0)
+        aborted = st.get("aborted", False)
+        processed += got
+        for bv, _t in chunk:
+            state["done"].append(bv)
+        save_state(state)
+
+        # 风控感知：批失败率高或触发中止 → 冷却翻倍（上限 15 分钟）
+        # 实测教训：固定 30s 冷却在 meta,sub,reply（4~5 请求/视频）下不够 ——
+        # 第 1 批 4 个就 412，冷却 30s 后第 2 批仍全失败。
+        if aborted or (failed and failed >= len(chunk) / 2):
+            cur_cooldown = min(cur_cooldown * 2, 900)
+            print(f"      [!] 本批风控明显（失败 {failed}/{len(chunk)}"
+                  f"{'，已中止' if aborted else ''}）→ 冷却提高到 {cur_cooldown}s")
+        elif got == len(chunk):
+            # 整批顺利 → 冷却缓慢收回（但不低于原始值）
+            cur_cooldown = max(cooldown, int(cur_cooldown * 0.8))
+
+        # 连续整批零成功 = 账号级限制，不是间隔不足。继续跑只会把封控拖长。
+        # 实测：冷却从 60s 翻到 240s，两批仍然 4/4 全失败，说明冷却解决不了。
+        dead_batches = dead_batches + 1 if got == 0 else 0
+        if dead_batches >= 2:
+            print(f"\n  [!] 连续 {dead_batches} 批零成功 —— 判定为账号级风控，"
+                  f"停止本轮。")
+            print(f"      建议等 1~2 小时后再跑；或改用更省请求的模式")
+            print(f"      （`--sources meta,sub`：2~3 请求/视频，实测可连跑 20 个）")
+            break
+
+        el = time.time() - t0
+        rate = processed / el * 60 if el > 0 else 0
+        left = len(todo) - (i + len(chunk))
+        eta = left / rate if rate > 0 else 0
+        print(f"      批结果 {st}")
+        print(f"      累计 {processed} 条，用时 {el/60:.1f} 分，"
+              f"{rate:.1f} 条/分，剩余 {left} 条 ≈ {eta:.0f} 分钟")
+
+        if left > 0:
+            print(f"      冷却 {cur_cooldown}s…")
+            time.sleep(cur_cooldown)
+
+    # 收尾：切段 + 建索引（顺序不能反）
+    print("\n  ── 收尾 ──")
+    print("  切字幕段…", refine.step_segment())
+    print("  建索引…", refine.step_index())
+    print(f"\n  ✓ 完成。本轮处理 {processed} 条，总用时 {(time.time()-t0)/60:.1f} 分钟")
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="可断点续跑的批量提炼")
+    ap.add_argument("--batch", type=int, default=DEFAULT_BATCH)
+    ap.add_argument("--cooldown", type=int, default=DEFAULT_COOLDOWN)
+    ap.add_argument("--max", type=int, default=0, help="本次最多跑几条（0=全部）")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--reset", action="store_true")
+    a = ap.parse_args()
+
+    if a.reset:
+        save_state({"done": [], "failed": [], "rounds": 0, "started_at": None})
+        print("  进度已清空（注意：这只清 state，已抓的内容仍在库里）")
+        return
+
+    con = sqlite3.connect(str(DB))
+    con.row_factory = sqlite3.Row
+    if a.status:
+        show_status(con, load_state())
+        con.close()
+        return
+    con.close()
+
+    run(a.batch, a.cooldown, a.max)
+
+
+if __name__ == "__main__":
+    main()

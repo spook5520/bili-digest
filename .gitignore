@@ -1,0 +1,49 @@
+# ── 数据（体积大、可由代码重新生成）──
+*.db
+*.db-shm
+*.db-wal
+knowledge.db.bak-*
+*.usearch
+*.keys.json
+vec_state/
+
+# 抓取产物（原始数据，可从网络重取）
+bili-digest-out/
+rag1/
+v4/
+v5/
+*.sqlite
+*.sqlite.bak
+
+# ── 模型（约 91MB，首次运行自动下载）──
+models/
+models--*/
+
+# ── 运行产物与日志 ──
+*.log
+audit_result.json
+bench*_result.json
+calibrate*_result.json
+batch_state.json
+discover_candidates.json
+search-*.json
+__pycache__/
+*.pyc
+
+# ── 归档（保留在本地，不进版本库）──
+_archive/
+
+# ── 系统 ──
+.DS_Store
+Thumbs.db
+
+# ── 开发过程文档（审计/踩坑记录，含案例 BV 号，不入版本库）──
+docs-*.md
+_survey.md
+restart-dsh.ps1
+
+# ── 一次性维护脚本（本地工具，含路径与替换规则）──
+_anonymize.py
+_genericize.py
+_*.py
+.env

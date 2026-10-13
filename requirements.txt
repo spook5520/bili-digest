@@ -1,0 +1,4 @@
+fastembed>=0.3
+usearch>=2.9
+jieba>=0.42
+numpy>=1.24

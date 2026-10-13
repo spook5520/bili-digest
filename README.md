@@ -1,0 +1,211 @@
+<div align="center">
+
+# bili-digest
+
+**把 B站收藏变成本地可检索的知识库**
+
+抓字幕 / 弹幕 / 评论 &nbsp;→&nbsp; LLM 提炼成结构化条目 &nbsp;→&nbsp; 按内容搜索
+
+<img src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
+<img src="https://img.shields.io/badge/Deps-4-2ea043?style=for-the-badge" alt="Deps" />
+<img src="https://img.shields.io/badge/Tests-105%20passing-success?style=for-the-badge" alt="Tests" />
+<img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="License" />
+
+</div>
+
+---
+
+## 快速开始
+
+```bash
+pip install fastembed usearch jieba numpy     # 1. 装依赖
+python doctor.py                              # 2. 自检（会告诉你还缺什么）
+python kb.py init && python kb.py import      # 3. 建库并导入收藏
+python kb.py fetch --limit 20                 # 4. 抓内容
+python kb.py derive --limit 20                # 5. 提炼
+python kb.py search "你的问题"                 # 6. 搜
+```
+
+> 首次检索或提炼会自动下载嵌入模型（约 90MB），之后检索离线可用。
+
+## 配置
+
+`python doctor.py` 会逐项检查依赖、数据目录、嵌入模型、索引、B站凭据、LLM 连通性，**每项失败都给修法**。也可以 `cp .env.example .env` 把配置写进文件。
+
+**B站凭据**（抓收藏夹 / 弹幕 / 评论需要）
+
+> 取法：浏览器登录 B站 → `F12` → `Application` → `Cookies` → `SESSDATA` 的值
+
+```bash
+export KB_BILI_SESSDATA=<你的 SESSDATA>       # 推荐
+export KB_BILI_HIVE=/path/to/account.hive     # 或：客户端的登录态文件
+python kb.py fetch --sessdata <值>             # 或：命令行临时用
+```
+
+**LLM**（提炼 / 合成需要）— 任何 OpenAI 兼容端点
+
+```bash
+KB_LLM_BASE=https://api.deepseek.com/v1
+KB_LLM_MODEL=deepseek-chat
+KB_LLM_KEY=<你的 key>
+```
+
+指向本地服务可让内容不出网：
+
+```bash
+KB_LLM_BASE=http://127.0.0.1:8000/v1          # vLLM
+KB_LLM_BASE=http://127.0.0.1:11434/v1         # Ollama
+KB_LLM_BASE=http://127.0.0.1:1234/v1          # LM Studio
+KB_LLM_KEY=not-needed
+```
+
+<details>
+<summary><b>全部可配置项</b></summary>
+
+| 变量 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `KB_DATA_DIR` | 脚本目录 | 库 / 索引 / 模型 / 抓取产物 |
+| `KB_BILI_SESSDATA` | — | B站登录态 |
+| `KB_BILI_HIVE` | — | 客户端登录态文件（能拿到 DedeUserID） |
+| `KB_LLM_BASE` | `https://api.deepseek.com/v1` | LLM 端点 |
+| `KB_LLM_MODEL` | `deepseek-chat` | 模型名 |
+| `KB_LLM_KEY` | — | API key |
+| `KB_EMBED_MODEL` | `BAAI/bge-small-zh-v1.5` | 换模型须同时改维度并 `--rebuild` |
+| `KB_EMBED_DIM` | `512` | 嵌入维度 |
+| `KB_HF_ENDPOINT` | `https://hf-mirror.com` | 模型下载镜像 |
+| `KB_AD_SERVER` | `https://bsbsb.top` | 广告段数据源，留空则跳过 |
+| `KB_VAULT` | 自动浅扫 | Obsidian vault 路径 |
+| `KB_CONTEXT_TARGET` | 脚本目录 `kb-context.md` | 提示词片段写入目标 |
+
+</details>
+
+## 用法
+
+### 抓取
+
+```bash
+kb.py fetch --limit 20                 # 批量
+kb.py fetch --uid bilibili:BVxxxx      # 单条
+kb.py fetch --sources meta,sub         # 精简模式（省请求、降风控）
+python refetch_blocks.py --check       # 找出抓过但漏了弹幕/评论的条目
+python batch_refine.py                 # 批量全流程（断点续跑 + 自适应冷却）
+```
+
+### 提炼
+
+```bash
+kb.py derive --limit 20                       # 批量
+kb.py derive --uid bilibili:BVxxxx --force    # 重提炼
+kb.py derive --incremental                    # 只提炼素材有增长的条目
+kb.py synth --report                          # 跨条目综述
+```
+
+产出字段：`摘要` `要点` `观众视角` `主题词` `洞察` `五维评分`。每条洞察带 `block_id`，可回查原文。
+
+### 检索
+
+```bash
+kb.py search "..."                # 块级（默认）：定位到哪句话
+kb.py search "..." -g item        # 条目级：哪个视频
+kb.py search "..." -g topic       # 主题级：按主题归组
+kb.py search "..." --since 7d     # 时间过滤
+kb.py search "..." --partitioned  # 分区链路
+```
+
+### 分级与屏蔽
+
+```bash
+kb.py retier         # 重算分级（cache / knowledge / raw / discarded）
+kb.py blocksuggest   # 从已淘汰条目里建议屏蔽规则
+```
+
+### 输出
+
+```bash
+python obsidian_out.py                 # Obsidian 笔记（双链 + 批注同步）
+python kb_mcp.py                       # MCP server（stdio）
+python build_context_index.py --apply  # 提示词片段（供宿主自动加载）
+```
+
+<details>
+<summary><b>接入 MCP 宿主</b>（Claude Desktop / Cursor / 任何 stdio 宿主）</summary>
+
+```json
+{
+  "mcpServers": {
+    "bili_kb": {
+      "command": "python",
+      "args": ["/absolute/path/to/kb_mcp.py"]
+    }
+  }
+}
+```
+
+可用工具：`kb_search` `kb_item` `kb_related` `kb_synthesize` `kb_stats` `kb_annotate`
+
+</details>
+
+### 体检
+
+```bash
+python doctor.py           # 配置自检
+python check_index.py      # 索引一致性 + 数据完整性抽查
+python obs_selfrecall.py   # 检索鲁棒性观测
+```
+
+## 数据边界
+
+| 环节 | 在 哪 | 说 明 |
+| :--- | :--- | :--- |
+| 抓取 | 出网 | B站 API |
+| 存储 | **本地** | 单文件 SQLite + usearch 索引 |
+| 检索 | **本地** | 本地 ONNX 嵌入模型，无网络调用 |
+| 提炼 | 出网 | 条目原文（约 2000 字）发给 `KB_LLM_BASE` |
+
+不想出网 → 把 `KB_LLM_BASE` 指向本地推理服务，或跳过提炼。
+
+## 架构
+
+| 概念 | 职责 | 主要模块 |
+| :--- | :--- | :--- |
+| **内容** | 原文与派生物统一进 `content_block` | `core_schema` `sources` `bili_digest` `seg_boundary` |
+| **加工** | 判定、提炼、增量、合成 | `classify` `evidence` `extract` `synthesize` |
+| **评分** | 六维评分 + 生命周期分级 | `score` `lifecycle` `source_weight` |
+| **检索** | 混合检索 + 三种粒度聚合 | `rag_core` `partitioned_search` `retrieve` `temporal` |
+
+配置集中在 `paths.py` · 来源注册表在 `sources.py` · 平台适配在 `adapters.py`
+
+## 已知限制
+
+| 限制 | 现状 |
+| :--- | :--- |
+| 数据密度 | 条目里约 1/4 有内容、1/6 有提炼 |
+| 短文本相似度 | 中文任意两段余弦相似度都在 0.7~0.9，故用相对排名 + sigmoid 门控 |
+| B站 AI 字幕会串轨 | 偶尔返回与本视频无关的字幕；已加跨度校验拦截 |
+| 字幕层 R@1 低于弹幕层 | 分区检索已缓解，未根治 |
+| 评测集用合成查询 | 偏向字面匹配 |
+| 平台仅 B站 | `adapters.py` 未在第二平台验证 |
+
+## 依赖与借鉴
+
+**直接依赖**：`fastembed` · `usearch` · `jieba` · `numpy`
+
+**思路借鉴**（设计参考，代码自写）：
+
+| 项目 | 借鉴 |
+| :--- | :--- |
+| [chonkie](https://github.com/chonkie-inc/chonkie) | 语义分段（按边界切，不按固定时间窗） |
+| [LightRAG](https://github.com/HKUDS/LightRAG) | 图谱检索（同作者 / 共享主题边） |
+| [bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect) | B站接口文档 |
+| [TLRKFXE/BiliShelf](https://github.com/TLRKFXE/BiliShelf) | 收藏夹同步的节流策略 |
+| [unified-agent-memory](https://github.com/Noelune/unified-agent-memory) | 索引进提示词 + 工具查细节 |
+
+**评估后未采用**：`bilibili-api`（缺 LICENSE）· `yutto`（GPL-3.0）· `bilix`（停更）· `ragflow`（需 Docker）· `txtai`（一体化框架）
+
+## 许可与隐私
+
+<table>
+<tr><td width="120"><b>许可</b></td><td>MIT — 见 <a href="./LICENSE">LICENSE</a></td></tr>
+<tr><td><b>凭据</b></td><td>由使用者显式提供（<code>--sessdata</code> / <code>KB_BILI_SESSDATA</code> / <code>KB_BILI_HIVE</code>），程序不扫描磁盘、不落盘、不进版本库</td></tr>
+<tr><td><b>数据文件</b></td><td><code>knowledge.db</code> · <code>vectors.usearch</code> · <code>bili-digest-out/</code> · 笔记目录 — 均不入版本库</td></tr>
+</table>

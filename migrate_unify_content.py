@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+migrate_unify_content —— 统一「内容」概念
+
+概念层的问题（见 docs-概念审计.md 问题 1）：
+  同是「对内容的再加工」，产出物却落在三处，检索可见性各不相同：
+    subtitle_seg（切分产物）  → content_block  → 可检索
+    summary/insights（提炼）  → derived        → 不可检索
+    annotation（人的批注）    → annotation 表  → 不可检索
+
+降维后的做法：承认「加工产出物也是内容」，给 content_block 增加内容的
+来源维度，而不是新建表或把派生物散在各处。
+
+新增两列：
+  origin    'captured'（抓来的） | 'derived'（产出的）
+  producer  'bili_digest' | 'seg_boundary' | 'extract' | 'human'
+
+导入范围（只导入「文本可检索」的派生物）：
+  ✓ derived.summary      条目摘要      检索价值最高
+  ✓ derived.key_points   知识要点
+  ✓ derived.insights     洞察（含证据时间戳）
+  ✓ annotation           人的批注（人的判断，之前完全不可见）
+  ✗ derived.topics       是标签不是正文；已用于 graph，导入反而污染检索
+  ✗ derived.scores       纯数值，无文本可检索
+
+用法：
+  python migrate_unify_content.py --check     迁移前检查（不改库）
+  python migrate_unify_content.py --apply     执行迁移
+"""
+
+import hashlib
+import json
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+from core_schema import block_hash, connect, now_sec  # noqa: E402
+from paths import DB  # noqa: E402
+
+# 现有 kind → (origin, producer)
+BACKFILL = {
+    "danmaku": ("captured", "bili_digest"),
+    "subtitle": ("captured", "bili_digest"),
+    "comment": ("captured", "bili_digest"),
+    "meta": ("captured", "bili_digest"),
+    "subtitle_seg": ("derived", "seg_boundary"),
+}
+
+# derived.kind → content_block.kind（导入的派生物）
+IMPORT_DERIVED = {
+    "summary": "summary",
+    "key_points": "key_points",
+    "insights": "insights",
+}
+
+
+def _hash(kind: str, text: str) -> str:
+    """内容块指纹 —— 委托给 core_schema.block_hash（全项目唯一实现）
+
+    原实现是 md5(f"{kind}||{text}")，与 add_block 的公式不同，
+    导致同一文本经不同路径写入 hash 不同、唯一索引 idx_cb_hash 拦不住重复。
+    """
+    return block_hash(kind, text)
+
+
+def _render(value) -> str:
+    """把 derived 的 JSON 值渲染成可读文本"""
+    if value is None:
+        return ""
+    try:
+        v = json.loads(value)
+    except (ValueError, TypeError):
+        return str(value)
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        parts = []
+        for x in v:
+            if isinstance(x, dict):
+                # insights 形态：{claim, cites:[...]}
+                claim = x.get("claim") or x.get("text") or ""
+                cites = x.get("cites") or []
+                if claim and cites:
+                    parts.append(f"{claim}（证据 {', '.join(map(str, cites))}）")
+                elif claim:
+                    parts.append(claim)
+                else:
+                    parts.append(json.dumps(x, ensure_ascii=False))
+            else:
+                parts.append(str(x))
+        return "\n".join(p for p in parts if p)
+    return json.dumps(v, ensure_ascii=False)
+
+
+def check(verbose: bool = True) -> dict:
+    con = connect(DB)
+    con.row_factory = sqlite3.Row
+    cols = [r[1] for r in con.execute("PRAGMA table_info(content_block)")]
+    has_cols = "origin" in cols and "producer" in cols
+
+    out = {"has_columns": has_cols, "existing": {}, "to_import": {}}
+    for r in con.execute("SELECT kind, COUNT(*) n FROM content_block "
+                         "GROUP BY kind ORDER BY -n"):
+        out["existing"][r["kind"]] = r["n"]
+
+    # 待导入（排除已导入过的 —— 按 hash 幂等）
+    for dk, ck in IMPORT_DERIVED.items():
+        n = 0
+        for r in con.execute("SELECT content FROM derived WHERE kind=?", (dk,)):
+            t = _render(r["content"]).strip()
+            if not t:
+                continue
+            h = _hash(ck, t)
+            dup = con.execute(
+                "SELECT 1 FROM content_block cb WHERE cb.kind=? AND cb.hash=?",
+                (ck, h)).fetchone()
+            if not dup:
+                n += 1
+        out["to_import"][f"derived.{dk}→{ck}"] = n
+
+    ann = con.execute("SELECT COUNT(*) FROM annotation").fetchone()[0]
+    already = 0
+    for r in con.execute("SELECT item_uid, text FROM annotation"):
+        t = (r["text"] or "").strip()
+        if not t:
+            continue
+        h = _hash("annotation", t)
+        if con.execute("SELECT 1 FROM content_block cb WHERE cb.kind=? AND cb.hash=?",
+                       ("annotation", h)).fetchone():
+            already += 1
+    out["to_import"]["annotation→annotation"] = ann - already
+    out["annotation_total"] = ann
+
+    if verbose:
+        print(f"  content_block 是否已有 origin/producer 列: "
+              f"{'✓' if has_cols else '✗ 需添加'}")
+        print(f"\n  现有内容块:")
+        for k, n in out["existing"].items():
+            print(f"    {k:<16} {n:>6}")
+        print(f"\n  待纳入检索的派生物:")
+        for k, n in out["to_import"].items():
+            print(f"    {k:<28} {n:>5}")
+        tot = sum(out["to_import"].values())
+        print(f"    {'合计':<28} {tot:>5}")
+    con.close()
+    return out
+
+
+def ensure_origin_cols(con) -> list:
+    """确保 content_block 有 origin/producer 列（SQLite 的 ADD COLUMN 是 O(1)）"""
+    cols = [r[1] for r in con.execute("PRAGMA table_info(content_block)")]
+    added = []
+    if "origin" not in cols:
+        con.execute("ALTER TABLE content_block ADD COLUMN origin TEXT")
+        added.append("origin")
+    if "producer" not in cols:
+        con.execute("ALTER TABLE content_block ADD COLUMN producer TEXT")
+        added.append("producer")
+    return added
+
+
+def sync_derived(con, uid: str = None, verbose: bool = False) -> dict:
+    """把 derived / annotation 渲染进 content_block —— **幂等**，提炼后应即时调用
+
+    为什么必须有这个函数（而不是只靠 apply 跑一次）：
+      提炼结果要写两条路 ——
+        derived         原始记录（JSON，供 kb_item 展示结构化的要点/洞察）
+        content_block   可检索的内容块（纳入向量与 FTS 索引）
+      只写前者的话，这条提炼结果检索不到 —— 是静默降级。
+      此前这件事只存在于 apply()（一次性迁移脚本）里，没有接进提炼流程，
+      实测导致后来提炼的 4 条（用户手动给 BV 号跑的）全是
+      「derived 有全套、content_block 里一块都没有」。
+
+    uid 给定时只处理该条目（提炼后即时同步）；None 处理全部（补历史）。
+    返回 {"summary": n, "key_points": n, ..., "annotation": n}
+    """
+    ensure_origin_cols(con)
+    ts = now_sec()
+    out = {}
+
+    where = " WHERE item_uid=?" if uid else ""
+    for dk, ck in IMPORT_DERIVED.items():
+        n = 0
+        for r in con.execute(
+                f"SELECT item_uid, content, created_at FROM derived "
+                f"WHERE kind=?{where.replace(' WHERE', ' AND') if where else ''}",
+                ((dk, uid) if uid else (dk,))):
+            t = _render(r["content"]).strip()
+            if not t:
+                continue
+            h = _hash(ck, t)
+            if con.execute("SELECT 1 FROM content_block WHERE kind=? AND hash=?",
+                           (ck, h)).fetchone():
+                continue
+            con.execute(
+                "INSERT INTO content_block(item_uid,kind,offset_sec,seq,text,"
+                "author,weight,extras,hash,created_at,origin,producer) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (r["item_uid"], ck, None, None, t, None, None, None,
+                 h, r["created_at"] or ts, "derived", "extract"))
+            n += 1
+        if n:
+            out[ck] = n
+
+    # 人的批注（也是内容，也该能检索到）
+    n_ann = 0
+    sql = "SELECT item_uid, text, created_at FROM annotation"
+    args = ()
+    if uid:
+        sql += " WHERE item_uid=?"
+        args = (uid,)
+    for r in con.execute(sql, args):
+        t = (r["text"] or "").strip()
+        if not t:
+            continue
+        h = _hash("annotation", t)
+        if con.execute("SELECT 1 FROM content_block WHERE kind=? AND hash=?",
+                       ("annotation", h)).fetchone():
+            continue
+        con.execute(
+            "INSERT INTO content_block(item_uid,kind,offset_sec,seq,text,"
+            "author,weight,extras,hash,created_at,origin,producer) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (r["item_uid"], "annotation", None, None, t, None, None, None,
+             h, r["created_at"] or ts, "derived", "human"))
+        n_ann += 1
+    if n_ann:
+        out["annotation"] = n_ann
+    con.commit()
+    if verbose:
+        print(f"    派生物入检索: {out or '无新增'}")
+    return out
+
+
+def apply(verbose: bool = True) -> dict:
+    con = connect(DB)
+    con.row_factory = sqlite3.Row
+    con.execute("BEGIN")
+
+    # ① 加列（SQLite 的 ADD COLUMN 是 O(1) 元数据操作）
+    cols = [r[1] for r in con.execute("PRAGMA table_info(content_block)")]
+    added = []
+    if "origin" not in cols:
+        con.execute("ALTER TABLE content_block ADD COLUMN origin TEXT")
+        added.append("origin")
+    if "producer" not in cols:
+        con.execute("ALTER TABLE content_block ADD COLUMN producer TEXT")
+        added.append("producer")
+
+    # ② 回填现有块
+    filled = 0
+    for kind, (origin, producer) in BACKFILL.items():
+        cur = con.execute(
+            "UPDATE content_block SET origin=?, producer=? "
+            "WHERE kind=? AND (origin IS NULL OR producer IS NULL)",
+            (origin, producer, kind))
+        filled += cur.rowcount
+    # 未列在 BACKFILL 里的 kind（防御：未来新增的 kind）
+    cur = con.execute("UPDATE content_block SET origin='captured', "
+                      "producer='unknown' WHERE origin IS NULL")
+    filled += cur.rowcount
+
+    # ③ 导入派生物
+    ts = now_sec()
+    imported = {}
+    for dk, ck in IMPORT_DERIVED.items():
+        n = 0
+        for r in con.execute(
+                "SELECT item_uid, content, created_at FROM derived WHERE kind=?",
+                (dk,)):
+            t = _render(r["content"]).strip()
+            if not t:
+                continue
+            h = _hash(ck, t)
+            if con.execute(
+                    "SELECT 1 FROM content_block WHERE kind=? AND hash=?",
+                    (ck, h)).fetchone():
+                continue
+            con.execute(
+                "INSERT INTO content_block(item_uid,kind,offset_sec,seq,text,"
+                "author,weight,extras,hash,created_at,origin,producer) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (r["item_uid"], ck, None, None, t, None, None, None,
+                 h, r["created_at"] or ts, "derived", "extract"))
+            n += 1
+        imported[f"derived.{dk}"] = n
+
+    # ④ 导入人的批注
+    n_ann = 0
+    for r in con.execute("SELECT item_uid, text, created_at FROM annotation"):
+        t = (r["text"] or "").strip()
+        if not t:
+            continue
+        h = _hash("annotation", t)
+        if con.execute("SELECT 1 FROM content_block WHERE kind=? AND hash=?",
+                       ("annotation", h)).fetchone():
+            continue
+        con.execute(
+            "INSERT INTO content_block(item_uid,kind,offset_sec,seq,text,"
+            "author,weight,extras,hash,created_at,origin,producer) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (r["item_uid"], "annotation", None, None, t, None, None, None,
+             h, r["created_at"] or ts, "derived", "human"))
+        n_ann += 1
+    imported["annotation"] = n_ann
+
+    # ⑤ 索引（给新列建索引，按 origin 过滤时用得到）
+    con.execute("CREATE INDEX IF NOT EXISTS idx_cb_origin "
+                "ON content_block(origin, kind)")
+    con.commit()
+
+    total = con.execute("SELECT COUNT(*) FROM content_block").fetchone()[0]
+    by_origin = {r[0]: r[1] for r in con.execute(
+        "SELECT COALESCE(origin,'?'), COUNT(*) FROM content_block GROUP BY origin")}
+    con.close()
+
+    r = {"added_columns": added, "backfilled": filled,
+         "imported": imported, "total_blocks": total,
+         "by_origin": by_origin}
+    if verbose:
+        print(f"  新增列: {added or '（已存在）'}")
+        print(f"  回填现有块: {filled} 条")
+        print(f"  导入派生物:")
+        for k, v in imported.items():
+            print(f"    {k:<22} {v:>5}")
+        print(f"\n  内容块总数: {total}")
+        print(f"  按来源分布: {by_origin}")
+        print(f"\n  [!] 索引已失效 —— 必须重建：python build_kb_index.py")
+    return r
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="统一内容概念：把派生物纳入内容块")
+    ap.add_argument("--check", action="store_true", help="只检查（不改库）")
+    ap.add_argument("--apply", action="store_true", help="执行迁移")
+    a = ap.parse_args()
+
+    if a.apply:
+        t0 = time.time()
+        apply()
+        print(f"  耗时 {time.time()-t0:.1f}s")
+    else:
+        check()
+
+
+if __name__ == "__main__":
+    main()

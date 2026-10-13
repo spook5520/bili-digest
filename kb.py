@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+kb —— B站知识库统一入口
+
+把各模块串成一条链：
+  core_schema   通用 schema（平台无关）
+  adapters      平台适配与导入（目前 B站可用）
+  lifecycle     分级与 TTL
+  obsidian_out  笔记输出
+  rag_core      混合检索（HNSW 向量 + jieba 全文）
+
+典型流程：
+  1. 采内容   python kb.py fetch    BV1xxx --db knowledge.db
+  2. 导已有   python kb.py import   --digest bili-digest-out/
+  3. 管屏蔽   python kb.py block    add --kind up --value 12345 --label 某UP
+  4. 定分级   python kb.py retier   --apply
+  5. 建索引   python kb.py index
+  6. 出笔记   python kb.py note     --vault D:\\Obsidian --uid bilibili:BV1xxx
+  7. 检索     python kb.py search   "造枪的路线"
+"""
+
+import argparse
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+
+import core_schema as cs
+import lifecycle as lc
+import rag_core as rc
+from paths import source_key, bili_uid
+import paths as cs_paths
+from core_schema import BLOCK_KINDS, TIER_CACHE, TIER_KNOWLEDGE, TIER_RAW, connect
+
+DEFAULT_DB = str(cs_paths.DB)
+DEFAULT_VEC = str(cs_paths.VEC)
+
+
+def db_of(a) -> sqlite3.Connection:
+    return connect(a.db)
+
+
+# ─────────────────────── 运行 ───────────────────────
+def cmd_init(a):
+    con = db_of(a)
+    mode = cs.ensure_fts(con)
+    print(f"  已建库 {a.db}")
+    print(f"  schema v{cs.SCHEMA_VERSION}  FTS 方案 {mode}"
+          f"（jieba {'可用' if cs.has_jieba() else '缺失，已退到 trigram'}）")
+    con.close()
+
+
+def cmd_fetch(a):
+    import adapters
+    con = db_of(a)
+    ad = adapters.get_adapter(a.platform)
+    for iid in a.ids:
+        try:
+            r = adapters.import_item(con, ad, iid, fetch_content=not a.meta_only)
+            print(f"  {iid}: {r}")
+        except Exception as e:
+            print(f"  {iid}: 失败 {type(e).__name__} {str(e)[:60]}")
+    con.close()
+
+
+def cmd_import(a):
+    import adapters
+    con = db_of(a)
+    base = Path(a.digest)
+    raws = []
+    if (base / "raw.sqlite").exists():
+        # 传入的是单个视频目录：要指向目录里的 raw.sqlite，
+        # 而不是目录本身（否则 sqlite3 报 unable to open database file）
+        raws = [(base.name, base / "raw.sqlite")]
+    else:
+        raws = [(d.name, d / "raw.sqlite") for d in sorted(base.iterdir())
+                if d.is_dir() and (d / "raw.sqlite").exists()]
+    if not raws:
+        print(f"  在 {base} 下没找到 raw.sqlite")
+        return
+    agg = {"ok": 0, "skipped": 0, "blocks": 0}
+    for name, raw in raws:
+        r = adapters.import_digest(con, raw)
+        if r.get("skipped"):
+            agg["skipped"] += 1
+            print(f"  {name}: 屏蔽跳过（{r['reason']}）")
+        elif r.get("error"):
+            print(f"  {name}: {r['error']}")
+        else:
+            blk = r.get("blocks") or {}
+            n = sum(blk.values()) if isinstance(blk, dict) else blk
+            agg["ok"] += 1
+            agg["blocks"] += n
+            print(f"  {name}: {n} 块  tier={r['tier']}  score={r['score']}")
+    print(f"\n  导入 {agg['ok']} 条，跳过 {agg['skipped']} 条，共 {agg['blocks']} 块")
+    print(f"  库内现有 {cs.stats(con)['items']} 条目")
+    con.close()
+
+
+def cmd_block(a):
+    con = db_of(a)
+    if a.action == "add":
+        cs.add_block_rule(con, a.kind, a.value, a.label, a.reason)
+        con.commit()
+        print(f"  已加屏蔽 {a.kind}:{a.value}"
+              f"{' (' + a.label + ')' if a.label else ''}")
+        print("  提示：跑 `kb.py retier --apply` 让已入库内容也生效")
+    elif a.action == "rm":
+        cur = con.execute("DELETE FROM blocklist WHERE kind=? AND value=?",
+                          (a.kind, a.value))
+        con.commit()
+        print(f"  已删 {cur.rowcount} 条规则")
+    elif a.action == "list":
+        rules = cs.load_blocklist(con)
+        for kind in BLOCK_KINDS:
+            items = rules[kind]
+            if items:
+                print(f"  [{kind}] {len(items)} 条")
+                for e in items[:20]:
+                    print(f"      {e['value']}"
+                          f"{'  ' + e['label'] if e['label'] else ''}")
+    con.close()
+
+
+def cmd_retier(a):
+    con = db_of(a)
+    r = lc.sweep(con, apply=a.apply)
+    print(f"  扫描 {r['total']} 条")
+    for t, n in sorted(r["by_tier"].items(), key=lambda x: -x[1]):
+        print(f"    {t:<12} {n}")
+    if a.expire:
+        e = lc.expire(con, apply=a.apply)
+        print(f"  TTL 到期 {e['expired']}  容量淘汰 {e['evicted']}  "
+              f"事后屏蔽 {e['blocked_knowledge']}")
+    print("  演练模式；加 --apply 生效" if not a.apply else "  已生效")
+    con.close()
+
+
+def cmd_note(a):
+    import obsidian_out as oo
+    con = db_of(a)
+    if a.list:
+        # lifecycle 的主键列是 item_uid（不是 uid）
+        for r in con.execute(
+                "SELECT i.uid,i.title,l.tier FROM item i "
+                "LEFT JOIN lifecycle l ON l.item_uid=i.uid "
+                "WHERE COALESCE(l.tier,?) IN (?,?) ORDER BY i.saved_at DESC LIMIT ?",
+                (TIER_CACHE, TIER_KNOWLEDGE, TIER_RAW, a.limit)):
+            print(f"  {r['tier'] or '?':<10} {r['uid']:<24} {(r['title'] or '')[:44]}")
+        con.close()
+        return
+    if not a.vault:
+        raise SystemExit("需要 --vault 指定 Obsidian vault 路径")
+    uids = a.uid or []
+    if a.all:
+        # 注意列名是 item_uid（lifecycle 表），不是 uid ——
+        # 这条分支此前没被跑过（没人用 --all 导出过笔记），错误一直藏着
+        uids = [r[0] for r in con.execute(
+            "SELECT item_uid FROM lifecycle WHERE tier IN (?,?)",
+            (TIER_KNOWLEDGE, TIER_RAW))]
+    if not uids:
+        raise SystemExit("没指定 --uid 也没有可输出的条目")
+    for uid in uids:
+        try:
+            rel = oo.suggest_related(con, uid)
+            # 取 LLM 提炼结果（若提炼过）一并写入笔记
+            d = {}
+            try:
+                import extract as _ex
+                _ex.ensure_table(con)
+                d = _ex.get_derived(con, uid)
+            except Exception as e:
+                dbg(f"提炼结果读取失败: {e}")
+            p = oo.write_note(con, uid, a.vault, a.subdir, related=rel,
+                              summary=d.get("summary"),
+                              key_points=d.get("key_points"),
+                              insights=d.get("insights"),
+                              topics=d.get("topics"))
+            lc.touch(con, uid)
+            print(f"  {p.name}")
+        except SystemExit as e:
+            print(f"  {uid}: {e}")
+    con.commit()
+    con.close()
+
+
+def cmd_index(a):
+    con = db_of(a)
+    vi = rc.VectorIndex(a.vec, dtype=a.dtype)
+    print(f"  向量后端 {vi.mode}  当前 {vi.size} 条  内存 {vi.memory_mb():.1f}MB")
+    if vi.mode == "numpy":
+        print("  [!] 未装 usearch，退到内存暴力扫描。")
+        print("      小规模可用；到十万级请装：pip install usearch==2.9.2")
+    r = rc.index_chunks(con, vi)
+    print(f"  新增 {r['new']}，跳过 {r['skipped']}"
+          f"{'，耗时 ' + str(r.get('elapsed')) + 's' if r.get('elapsed') else ''}")
+    print(f"  索引总量 {vi.size}  内存 {vi.memory_mb():.1f}MB  → {a.vec}")
+    con.close()
+
+
+def _log_search(con, a, hits, mode, gran, t0, top_uid=None):
+    """记录一次检索 —— 可观测性的接入点
+
+    为什么失败要吞：观测不该成为主流程的失败点。
+    「为了记日志把搜索搞挂」是观测的常见反模式。
+    """
+    try:
+        import obs
+        import time as _t
+        obs.log_query(
+            con, getattr(a, "query", "") or "",
+            mode=mode, granularity=gran, n_hits=len(hits),
+            top_uid=top_uid, ms=(_t.time() - t0) * 1000.0,
+            filt={"since": getattr(a, "since", None),
+                  "until": getattr(a, "until", None),
+                  "uid": getattr(a, "uid", None),
+                  "partitioned": getattr(a, "partitioned", False)})
+    except Exception:
+        pass
+
+
+def cmd_search(a):
+    con = db_of(a)
+    import temporal as tp
+    import time as _t
+    _t0 = _t.time()
+
+    gran = getattr(a, "granularity", "block")
+
+    # ── 条目级 / 主题级：走统一检索入口（retrieve.py）──
+    # 概念上粒度不是「另一种检索器」，而是「召回后如何聚合」；
+    # 这里把两种链路的块级召回结果交给 retrieve 做聚合。
+    if gran in ("item", "topic"):
+        import retrieve as rv
+        if getattr(a, "partitioned", False):
+            import partitioned_search as ps
+            from fastembed import TextEmbedding
+            vi = ps._load_index()
+            model = TextEmbedding(model_name=ps.EMBED_MODEL,
+                                  cache_dir=str(Path(__file__).parent / "models"))
+            mode = "partitioned"
+        else:
+            vi = rc.VectorIndex(a.vec)
+            model = None
+            mode = "hybrid"
+        kw = {}
+        if a.uid:
+            kw["item_filter"] = a.uid
+        if a.since or a.until:
+            kw["since"] = a.since
+            kw["until"] = a.until
+            kw["time_field"] = a.time_field
+        hits = rv.retrieve(con, vi, a.query, granularity=gran, top_k=a.top_k,
+                           mode=mode, model=model, **kw)
+        print(f"  {gran} 粒度 命中 {len(hits)} 条（链路 {mode}）\n")
+        _log_search(con, a, hits, mode, gran, _t0,
+                    top_uid=(hits[0].get("item_uid") if hits else None))
+        for i, h in enumerate(hits, 1):
+            if gran == "item":
+                print(f"  [{i}] {h['score']:.3f} 《{str(h['title'])[:40]}》"
+                      f"  命中 {h['n_hits']} 块 {h['matched_kinds']}")
+                ev = h["evidence"]
+                print(f"        证据[{ev['kind']}/{ev['origin_hint']}] "
+                      f"{ev['text'][:60]}")
+                if h["summary"]:
+                    print(f"        摘要: {h['summary'][:64]}")
+                if a.show_source and h.get("url"):
+                    print(f"        {h['url']}")
+            else:
+                print(f"  [{i}] {h['score']:.3f} 「{h['topic']}」"
+                      f"  {h['n_items']} 个条目")
+                for it in h["items"][:4]:
+                    print(f"        {it['score']:.3f} {it['evidence'][:58]}")
+        con.close()
+        return
+
+    if getattr(a, "partitioned", False):
+        # 分区检索：按「块间独立度」分组，各自归一化后融合
+        # （见 partitioned_search.py 的说明：字幕行与弹幕在同一向量空间
+        #   竞争时尺度不可比，且绝对相似度阈值不可用）
+        import partitioned_search as ps
+        from fastembed import TextEmbedding
+        vi = ps._load_index()
+        model = TextEmbedding(model_name=ps.EMBED_MODEL,
+                              cache_dir=str(Path(__file__).parent / "models"))
+        hits = ps.search(con, vi, model, a.query, a.top_k, item_filter=a.uid)
+        dropped = None
+        if hits and "_dropped_partitions" in hits[-1]:
+            dropped = hits.pop()["_dropped_partitions"]
+        print(f"  分区检索 命中 {len(hits)} 条\n")
+        _log_search(con, a, hits, "partitioned", "block", _t0)
+        for i, h in enumerate(hits, 1):
+            loc = {"subtitle_seg": "段落", "subtitle": "字幕行", "danmaku": "弹幕",
+                   "comment": "评论", "meta": "标题简介"}.get(h["kind"], h["kind"])
+            tm = ""
+            if h.get("offset_sec") is not None:
+                m, s = divmod(int(h["offset_sec"]), 60)
+                tm = f" {m:02d}:{s:02d}"
+            print(f"  [{i}] {h['part_score']:.3f} [{h['partition']}/{loc}]{tm} "
+                  f"{h['text'][:60]}")
+            if a.show_source:
+                print(f"        ← 《{str(h['title'])[:40]}》 {h.get('url') or ''}")
+        if dropped:
+            print(f"\n  （分区被门控丢弃：{dropped} —— 最高相似度低于阈值，"
+                  f"视为该分区无相关内容）")
+        con.close()
+        return
+
+    vi = rc.VectorIndex(a.vec)
+    if not vi.size:
+        raise SystemExit("向量索引为空，先跑 `kb.py index`")
+    k = rc.auto_top_k(a.query, a.top_k) if a.auto_k else a.top_k
+    hits = rc.hybrid(con, vi, a.query, top_k=k,
+                     item_filter=a.uid, kinds=a.kinds.split(",") if a.kinds else None,
+                     since=a.since, until=a.until,
+                     time_field=a.time_field, recency=a.recency)
+    if not a.no_rerank:
+        hits = rc.heuristic_rerank(hits, a.query)
+    tinfo = ""
+    if a.since or a.until:
+        tinfo = f"  时间 {tp.describe(a.since, a.until)}（按 {a.time_field}）"
+    if a.recency:
+        tinfo += f"  近期加权 {a.recency}"
+    print(f"  混合检索 命中 {len(hits)} 条（top-k={k}"
+          f"{'，自适应' if a.auto_k else ''}）{tinfo}\n")
+    _log_search(con, a, hits, "hybrid", "block", _t0,
+                top_uid=(hits[0].get("item_uid") if hits else None))
+    for i, h in enumerate(hits, 1):
+        print(f"  [{i}] {rc.fmt_hit(h)}")
+        if a.show_source and h.get("title"):
+            print(f"        ← 《{h['title'][:40]}》 {h.get('url') or ''}")
+    con.close()
+
+
+def cmd_graph(a):
+    """知识图谱边（graph.py）—— 逻辑委托"""
+    import graph as gp
+    con = db_of(a)
+    con.row_factory = sqlite3.Row
+    try:
+        if a.build:
+            vault = a.vault
+            if vault is None:
+                # 不递归扫家目录：KB_VAULT 环境变量优先，否则浅扫常见位置
+                from paths import find_vault
+                vault = find_vault()
+                if vault is None:
+                    print("  找不到 Obsidian vault（用 KB_VAULT 或 --vault 指定）——"
+                          "只建「同UP/共享主题」两类边")
+            print("  建边中…")
+            print("  " + json.dumps(gp.build_all(vault), ensure_ascii=False))
+            print("  " + json.dumps(gp.stats(con), ensure_ascii=False))
+        elif a.expand:
+            r = gp.expand(con, a.expand, hops=a.hops)
+            print(f"  从 {a.expand} 扩展 {a.hops} 跳，发现 {r['discovered']} 个条目")
+            for lv in r["levels"]:
+                print(f"\n  ── 第 {lv['hop']} 跳 ──")
+                for it in lv["items"][:8]:
+                    print(f"    {it['score']:.3f}  [{it['tier'] or '?'}] "
+                          f"{str(it['title'])[:46]}")
+        else:
+            print(json.dumps(gp.stats(con), ensure_ascii=False, indent=1))
+    finally:
+        con.close()
+
+
+def cmd_stats(a):
+    con = db_of(a)
+    s = cs.stats(con)
+    for k in ("items", "blocks", "collections", "members", "tags"):
+        print(f"  {k:<12} {s[k]}")
+    for group in ("by_platform", "by_kind", "by_tier", "blocklist"):
+        if s.get(group):
+            print(f"  {group}:")
+            for k, v in s[group].items():
+                print(f"      {k:<14} {v}")
+    vi = rc.VectorIndex(a.vec)
+    print(f"  向量索引     {vi.size} 条  {vi.memory_mb():.1f}MB  ({vi.mode})")
+
+    # 索引一致性：数据变更不会自动触发重建，静默不一致比报错危险
+    # （实际发生过：seg_boundary 重建 393 条 subtitle_seg 后没入索引，
+    #   分区检索的 seg 分区其实是空的，而没有任何地方提示）
+    try:
+        import check_index as ci
+        r = ci.check(verbose=False)
+        if r["consistent"]:
+            print(f"  索引一致性   ✓")
+        else:
+            kinds = ", ".join(f"{k}缺{v}" for k, v in r["missing_by_kind"].items())
+            print(f"  索引一致性   ✗ 缺 {r['missing']} 条（{kinds}）"
+                  f"  孤立 {r['orphan']}  过期 {r['stale']}")
+            print(f"               跑 `python build_kb_index.py` 重建"
+                  f"（或 `python check_index.py --fix`）")
+    except Exception as e:
+        print(f"  索引一致性   检查失败: {type(e).__name__}: {str(e)[:50]}")
+    con.close()
+
+
+def cmd_adapter(a):
+    import adapters
+    print("  已注册平台：")
+    for name in adapters.ADAPTERS:
+        try:
+            adapters.get_adapter(name)
+            state = "可用"
+        except NotImplementedError:
+            state = "占位（接口已定）"
+        except Exception:
+            state = "需要凭证"
+        print(f"    {name:<10} {state}")
+
+
+def cmd_discover(a):
+    """搜索视频并采纳进知识库（discover.py）—— 逻辑委托"""
+    import discover as dp
+    con = db_of(a)
+    con.row_factory = sqlite3.Row
+    try:
+        dp.run(a, con)
+    finally:
+        con.close()
+
+
+def cmd_refine(a):
+    """提炼流水线：cache → knowledge（refine.py，参数单一来源）"""
+    import refine as rf
+    st = rf.run(a)
+    print(f"\n  {json.dumps(st, ensure_ascii=False)}")
+
+
+def cmd_derive(a):
+    """LLM 提炼：摘要/要点/观众视角/主题/洞察（extract.py）"""
+    import extract as ex
+    con = db_of(a)
+
+    # 建素材指纹基线（不调 LLM）—— 增量机制的前提
+    if getattr(a, "baseline", False):
+        ex.set_baseline(con)
+        con.close()
+        return
+
+    # 增量提炼：素材增长后只看新增部分（弹幕评论变多的场景）
+    if getattr(a, "incremental", False):
+        uids = ([a.uid] if a.uid else
+                [r["item_uid"] for r in con.execute(
+                    "SELECT item_uid FROM derived WHERE kind='summary' "
+                    "ORDER BY created_at DESC LIMIT ?", (a.limit or 100,))])
+        need, done = [], 0
+        for uid in uids:
+            chk = ex.needs_incremental(con, uid)
+            if chk["needed"]:
+                need.append((uid, chk))
+        print(f"  检查 {len(uids)} 条，需要增量 {len(need)} 条")
+        for uid, chk in need:
+            print(f"\n  增量 {uid}\n    原因：{chk['reason']}")
+            r = ex.extract_incremental(con, uid)
+            if r:
+                done += 1
+        print(f"\n  完成 {done}/{len(need)}")
+        if done:
+            _auto_index(con)
+        con.close()
+        return
+
+    if a.show:
+        d = ex.get_derived(con, a.show)
+        if not d:
+            print("  无提炼结果")
+        for k, v in d.items():
+            print(f"\n  [{k}]\n    {json.dumps(v, ensure_ascii=False)[:400]}")
+    elif a.uid:
+        print(f"  提炼 {a.uid}")
+        r = ex.extract_item(con, a.uid, force=a.force)
+        if r:
+            print(f"    摘要: {str(r.get('summary'))[:90]}")
+            print(f"    要点 {len(r.get('key_points') or [])} 条 / "
+                  f"观众视角 {len(r.get('audience') or [])} 条 / "
+                  f"洞察 {len(r.get('insights') or [])} 条")
+            _auto_index(con)
+    else:
+        r = ex.extract_many(con, limit=a.limit, tier=a.tier, force=a.force)
+        print(f"\n  完成 {r['ok']}/{r['total']}，失败 {r['fail']}")
+        if r.get("ok"):
+            _auto_index(con)
+    con.close()
+
+
+def _auto_index(con, verbose: bool = True) -> bool:
+    """提炼后自动增量索引 —— 让「提炼完就能搜到」成为默认行为
+
+    为什么需要（实测反复踩）：
+      派生物（summary/key_points/insights）要进 content_block 才能检索，
+      而进了 content_block 还得进向量/FTS 索引才真正可搜。
+      这个链条此前每步都要手动跑，实测忘了 4 次 ——
+      「提炼了但搜不到」不是能力缺失，是链条没闭合。
+
+      增量索引很快（实测新增 3 条 0.3 秒），所以可以直接做，不必让人记。
+
+    返回是否真的索引了（已同步则跳过，不重复编码）。
+    """
+    try:
+        import rag_core as rc
+        from paths import VEC
+        n_blocks = con.execute("SELECT COUNT(*) FROM content_block").fetchone()[0]
+        keys = rc.load_index_keys(VEC)
+        if keys is not None and len(keys) >= n_blocks:
+            return False                      # 已同步
+    except Exception:
+        pass
+    try:
+        import build_kb_index as bi
+        r = bi.build_vec(con, verbose=False, rebuild=False)
+        if verbose:
+            print(f"  ✓ 已增量索引 {r.get('indexed', 0)} 条 —— 新提炼的内容现在可检索")
+        return True
+    except Exception as e:
+        if verbose:
+            print(f"  [!] 自动索引失败，请手动跑 build_kb_index.py"
+                  f"（{type(e).__name__}: {str(e)[:50]}）")
+        return False
+
+
+def cmd_blocksuggest(a):
+    """屏蔽增强（block_plus.py）—— 逻辑与参数都委托，本函数只负责建连接"""
+    import block_plus as bp
+    con = db_of(a)
+    con.row_factory = sqlite3.Row
+    try:
+        bp.run(a, con)
+    finally:
+        con.close()
+
+
+def cmd_synth(a):
+    """反刍合成（synthesize.py）—— 逻辑委托，本函数只负责建连接"""
+    import synthesize as sy
+    con = db_of(a)
+    con.row_factory = sqlite3.Row
+    try:
+        sy.run(a, con)
+    finally:
+        con.close()
+
+
+def cmd_weights(a):
+    """源权重（source_weight.py）—— 逻辑委托"""
+    import source_weight as sw
+    con = db_of(a)
+    con.row_factory = sqlite3.Row
+    try:
+        sw.run(a, con)
+    finally:
+        con.close()
+
+
+def cmd_annotate(a):
+    """我的思考（annotate.py）—— 逻辑委托"""
+    import annotate as an
+    con = db_of(a)
+    con.row_factory = sqlite3.Row
+    try:
+        an.run(a, con)
+    finally:
+        con.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="kb", description="B站知识库（通用 schema，可扩展多平台）",
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    ap.add_argument("--db", default=DEFAULT_DB)
+    ap.add_argument("--vec", default=DEFAULT_VEC)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init", help="建库").set_defaults(fn=cmd_init)
+
+    p = sub.add_parser("fetch", help="采集条目（联网）")
+    p.add_argument("ids", nargs="+")
+    p.add_argument("--platform", default="bilibili")
+    p.add_argument("--meta-only", action="store_true", help="只取元数据不抓内容")
+    p.set_defaults(fn=cmd_fetch)
+
+    p = sub.add_parser("import", help="导入已抓取的 raw.sqlite")
+    p.add_argument("--digest", required=True, help="bili-digest-out 目录或某个视频目录")
+    p.set_defaults(fn=cmd_import)
+
+    p = sub.add_parser("block", help="屏蔽库")
+    p.add_argument("action", choices=["add", "rm", "list"])
+    p.add_argument("--kind", choices=BLOCK_KINDS)
+    p.add_argument("--value")
+    p.add_argument("--label", help="人类可读名称，如 UP 名")
+    p.add_argument("--reason")
+    p.set_defaults(fn=cmd_block)
+
+    # 参数复用 block_plus 的定义，避免两边漂移
+    import block_plus as _bp
+    p = sub.add_parser("blocksuggest", help="屏蔽增强：推断/拉黑/采纳")
+    _bp.add_cli_args(p, with_db=False)
+    p.set_defaults(fn=cmd_blocksuggest)
+
+    # 以下参数定义均复用各模块的 add_cli_args，避免 kb.py 与独立入口漂移
+    import discover as _disc
+    p = sub.add_parser("discover", help="搜索视频并采纳进知识库")
+    _disc.add_cli_args(p, with_db=False)
+    p.set_defaults(fn=cmd_discover)
+
+    p = sub.add_parser("refine", help="提炼流水线：cache → knowledge")
+    import refine as _rf
+    _rf.add_cli_args(p)          # 参数定义与 refine.py 共用，避免两处漂移
+    p.set_defaults(fn=cmd_refine)
+
+    p = sub.add_parser("derive", help="LLM 提炼：摘要/要点/观众视角/主题/洞察/五维打分")
+    p.add_argument("--uid", help="单个条目")
+    p.add_argument("--tier", help="按分级批量，如 knowledge / cache")
+    p.add_argument("--limit", type=int, default=5)
+    p.add_argument("--force", action="store_true", help="已存在也重跑")
+    p.add_argument("--show", metavar="UID", help="查看提炼结果")
+    p.add_argument("--incremental", action="store_true",
+                   help="增量提炼：素材增长后（弹幕评论变多）只提新增部分，"
+                        "不覆盖首次成果")
+    p.add_argument("--baseline", action="store_true",
+                   help="给已有提炼的条目建素材指纹基线（不调 LLM）")
+    p.set_defaults(fn=cmd_derive)
+
+    import synthesize as _syn
+    p = sub.add_parser("synth", help="反刍合成：综述/矛盾点/待验证问题/行动项")
+    _syn.add_cli_args(p, with_db=False)
+    p.set_defaults(fn=cmd_synth)
+
+    import source_weight as _sw
+    p = sub.add_parser("weights", help="源权重：反馈淘汰")
+    _sw.add_cli_args(p, with_db=False)
+    p.set_defaults(fn=cmd_weights)
+
+    import annotate as _an
+    p = sub.add_parser("annotate", help="我的思考：批注双向同步")
+    _an.add_cli_args(p, with_db=False)
+    p.set_defaults(fn=cmd_annotate)
+
+    p = sub.add_parser("retier", help="重新分级")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--expire", action="store_true", help="同时处理 TTL 与容量")
+    p.set_defaults(fn=cmd_retier)
+
+    p = sub.add_parser("note", help="输出 Obsidian 笔记")
+    p.add_argument("--vault")
+    p.add_argument("--subdir", default="B站")
+    p.add_argument("--uid", action="append")
+    p.add_argument("--all", action="store_true", help="输出所有 knowledge/raw 条目")
+    p.add_argument("--list", action="store_true", help="只列出待输出条目")
+    p.add_argument("--limit", type=int, default=30)
+    p.set_defaults(fn=cmd_note)
+
+    p = sub.add_parser("index", help="建/更新向量索引")
+    p.add_argument("--dtype", default="f32", choices=["f32", "f16", "i8"])
+    p.set_defaults(fn=cmd_index)
+
+    p = sub.add_parser("search", help="混合检索")
+    p.add_argument("query")
+    p.add_argument("--top-k", type=int, default=rc.DEFAULT_TOP_K)
+    p.add_argument("--auto-k", action="store_true", help="按问题复杂度自适应 top-k")
+    p.add_argument("--uid", help="限定单个条目")
+    p.add_argument("--kinds", help="限定内容块类型，逗号分隔")
+    p.add_argument("--since", help="起始时间：7d / 30d / last_week / 2026-01-01")
+    p.add_argument("--until", help="结束时间，省略表示到现在")
+    p.add_argument("--time-field", default="saved_at",
+                   choices=["saved_at", "published_at"])
+    p.add_argument("--recency", type=float, default=0.0,
+                   help="0~1 的近期加权强度，0 不启用")
+    p.add_argument("--no-rerank", action="store_true")
+    p.add_argument("--partitioned", action="store_true",
+                   help="分区检索：按块间独立度分组（段落/短句/字幕行），"
+                        "各自归一化后融合。推荐用于话题型查询")
+    p.add_argument("--granularity", "-g", default="block",
+                   choices=["block", "item", "topic"],
+                   help="结果粒度：block=哪句话（默认）/ item=哪个视频（自动聚合+附摘要）"
+                        "/ topic=按主题归组")
+    p.add_argument("--show-source", action="store_true", help="显示来源视频")
+    p.set_defaults(fn=cmd_search)
+
+    p = sub.add_parser("graph", help="知识图谱边（图扩展）")
+    p.add_argument("--build", action="store_true", help="建边")
+    p.add_argument("--vault", help="Obsidian vault 路径（读双链）")
+    p.add_argument("--subdir", default="B站")
+    p.add_argument("--expand", metavar="UID", help="从条目做多跳扩展")
+    p.add_argument("--hops", type=int, default=2)
+    p.add_argument("--stats", action="store_true")
+    p.set_defaults(fn=cmd_graph)
+
+    sub.add_parser("stats", help="统计").set_defaults(fn=cmd_stats)
+    sub.add_parser("adapter", help="列出平台适配器").set_defaults(fn=cmd_adapter)
+
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

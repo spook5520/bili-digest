@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+check_index —— 索引与数据的一致性检查
+
+为什么需要它：
+  数据变更不会自动触发索引重建，两者会静默不一致。
+  实际发生的实例：
+    seg_boundary 重建了 393 条 subtitle_seg（正确切分字幕的产物），
+    但没有重新编码入向量索引 —— 结果分区检索的 seg 分区完全是空的，
+    而没有任何地方报错或警告。排查了很久才通过手工比对发现。
+
+  「静默不一致」比「报错」危险得多：功能看着在跑，只是少了一部分数据。
+
+检查项：
+  ① 向量索引条目数 vs content_block 行数
+  ② 按 kind 分别比对（哪个类型漏了最有用）
+  ③ 文本变更检测（同 block_id 但 hash 不同 → 向量过期）
+  ④ FTS 索引行数 vs content_block 行数
+  ⑤ 孤立的向量条目（索引里有、库里没有）
+
+用法：
+  python check_index.py           检查并报告
+  python check_index.py --fix     检查后重建不一致的部分
+"""
+
+import hashlib
+import sqlite3
+import sys
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+
+from paths import DB, VEC, EMBED_MODEL  # noqa: E402
+
+
+def _vec_keys(con) -> set:
+    """取向量索引里实际有哪些 block_id
+
+    不读 usearch 的 idx.keys —— 实测该属性在此版本返回的不是全部键
+    （13313 条的索引只能读出 1 个值），会得出「索引几乎空」的错误结论。
+    vec_state 是 build_kb_index 写入的索引镜像，用它更可靠。
+    """
+    try:
+        return {r[0] for r in con.execute("SELECT block_id FROM vec_state")}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def gc_vec_state(verbose: bool = True) -> dict:
+    """清理孤立向量记录 —— 删条目后 vec_state 会留下指向已删块的记录
+
+    为什么不清理就没法靠「重建」修好：
+      build_kb_index 是按 vec_state 的镜像做增量编码的，孤立记录会一直
+      留在镜像里，所以「不一致 → 重建」这条路走不通，必须先 GC。
+
+    不清理的后果（实测）：
+      content_block 62346 vs vec_state 63377 → 1031 条孤立。
+      usearch 按【下标】存向量，孤立记录会让索引与库错位，
+      检索命中后取不到内容 —— 表现是「少了一部分结果」而不是报错。
+
+    不变量（本项目该显式持有的）：
+      ∀ r ∈ vec_state: r.block_id ∈ content_block.id
+    """
+    import paths
+    con = sqlite3.connect(str(paths.DB))
+    con.row_factory = sqlite3.Row
+    try:
+        orphans = [r["block_id"] for r in con.execute(
+            "SELECT block_id FROM vec_state "
+            "WHERE block_id NOT IN (SELECT id FROM content_block)")]
+        if not orphans:
+            if verbose:
+                print("  孤立向量记录        0  ✓")
+            return {"orphans": 0}
+        n = 0
+        for i in range(0, len(orphans), 500):
+            chunk = orphans[i:i + 500]
+            cur = con.execute(
+                f"DELETE FROM vec_state WHERE block_id IN ({','.join('?' * len(chunk))})",
+                chunk)
+            n += cur.rowcount
+        con.commit()
+        if verbose:
+            print(f"  清理孤立向量记录    {n} 条（指向已删除的块）")
+        return {"orphans": n}
+    finally:
+        con.close()
+
+
+def check_data_completeness(verbose: bool = True) -> dict:
+    """数据完整性抽查 —— 检出「静默降级」的后果
+
+    代码里有 28 处 `except: pass`，多数是合理的可选功能降级：
+      tags 抓取失败 → 置空（屏蔽库按 tag 过滤会失效）
+      二级评论抓取失败 → 跳过（评论树不完整）
+      已有向量索引加载失败 → 从空重建（结果正确但耗时）
+    它们不吞「数据丢失」，只吞「增强信息缺失」。
+    问题是**吞完没有痕迹，后果无人发现** —— 与其给 28 处加日志（噪音），
+    不如在这里把后果查出来。
+    """
+    con = sqlite3.connect(str(DB))
+    con.row_factory = sqlite3.Row
+
+    r = {}
+
+    # ① 有内容块但缺 meta（meta 抓失败会导致标题/时长/UP 缺失）
+    r["缺 meta 的条目"] = con.execute(
+        "SELECT COUNT(*) FROM item i WHERE EXISTS"
+        "(SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid) "
+        "AND NOT EXISTS(SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid AND cb.kind='meta')"
+    ).fetchone()[0]
+
+    # ② 有内容块但完全无评论（评论抓失败或确实没评论）
+    r["有内容但无评论的条目"] = con.execute(
+        "SELECT COUNT(*) FROM item i WHERE EXISTS"
+        "(SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid AND cb.kind IN ('subtitle','danmaku')) "
+        "AND NOT EXISTS(SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid AND cb.kind='comment')"
+    ).fetchone()[0]
+
+    # ③ 弹幕数异常低（可能抓取被截断；B站弹幕通常远多于 10 条）
+    r["弹幕<10 条的（可能截断）"] = con.execute(
+        "SELECT COUNT(*) FROM (SELECT item_uid, COUNT(*) n FROM content_block "
+        "WHERE kind='danmaku' GROUP BY item_uid HAVING n < 10)"
+    ).fetchone()[0]
+
+    # ④ 有字幕但没切出段落（seg_boundary 没跑，或跑失败）
+    r["有字幕但无段落的"] = con.execute(
+        "SELECT COUNT(*) FROM item i WHERE EXISTS"
+        "(SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid AND cb.kind='subtitle') "
+        "AND NOT EXISTS(SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid AND cb.kind='subtitle_seg')"
+    ).fetchone()[0]
+
+    # ⑤ 提炼失败痕迹（job_log 里的 fail）
+    try:
+        r["job_log 失败记录"] = con.execute(
+            "SELECT COUNT(*) FROM job_log WHERE status='fail'").fetchone()[0]
+    except sqlite3.OperationalError:
+        r["job_log 失败记录"] = None
+
+    # ⑥ 已进 knowledge 档但无提炼结果（分级与提炼脱节）
+    try:
+        r["knowledge 档但无提炼"] = con.execute(
+            "SELECT COUNT(*) FROM lifecycle l WHERE l.tier='knowledge' AND NOT EXISTS"
+            "(SELECT 1 FROM derived d WHERE d.item_uid=l.item_uid AND d.kind='summary')"
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        r["knowledge 档但无提炼"] = None
+
+    # ⑦ 字幕覆盖度不足（末行时间远早于视频时长）
+    #
+    # 为什么要查：B站的 AI 字幕常常只覆盖前一段（实测有 3 小时课程只抓到
+    # 前 8 分钟的字幕）。提炼用的是字幕，覆盖不全意味着提炼只见了局部，
+    # 但结果看起来「正常」—— 属于静默降级。
+    # 判据：末行 < 时长的一半，且时长 > 3 分钟（短视频不适用）。
+    try:
+        r["字幕覆盖不足一半"] = con.execute("""
+            SELECT COUNT(*) FROM (
+              SELECT i.uid, i.duration_sec d, MAX(cb.offset_sec) last
+              FROM item i JOIN content_block cb ON cb.item_uid=i.uid
+              WHERE cb.kind='subtitle' AND i.duration_sec > 180
+              GROUP BY i.uid HAVING COUNT(cb.id) > 5
+                AND MAX(cb.offset_sec) < i.duration_sec * 0.5
+            )""").fetchone()[0]
+    except sqlite3.OperationalError:
+        r["字幕覆盖不足一半"] = None
+
+    # ⑧ 字幕时间戳超出视频时长（元数据错误）
+    #
+    # 实测：某个视频的 API duration=130s，而字幕跨度到 1716s ——
+    # 是 B站元数据错了（videos=1，单分P）。这类条目「覆盖度」会算出 >100%，
+    # 不能用⑦的判据（它看的是 <50%），必须单独查。
+    try:
+        r["字幕超出视频时长"] = con.execute("""
+            SELECT COUNT(*) FROM (
+              SELECT i.uid, i.duration_sec d, MAX(cb.offset_sec) last
+              FROM item i JOIN content_block cb ON cb.item_uid=i.uid
+              WHERE cb.kind='subtitle' AND i.duration_sec > 0
+              GROUP BY i.uid HAVING MAX(cb.offset_sec) > i.duration_sec * 1.5
+            )""").fetchone()[0]
+    except sqlite3.OperationalError:
+        r["字幕超出视频时长"] = None
+
+    # ⑨ 字幕与其它来源的词重合 —— 已废弃，理由如下（保留记录以免重复尝试）
+    #
+    # 原本想用「字幕与弹幕/评论的词重合」判断字幕是否串了轨。
+    # 实测证明这个判据在中文上无效：
+    #   某视频的字幕是手机评测、弹幕却在讨论游戏交通标志，
+    #   两者词重合 90 个 —— 但全是通用词（一个/一些/一定/不会/不是/之后…）。
+    #   另一个视频同理，重合 237 个，也全是通用词。
+    #   即：任意两段中文都有大量重合 → 判据恒不报警，等于没做检查。
+    #
+    # 这与本项目既有的认知同源（README 记的「绝对相似度阈值不可用」：
+    # 归一化空间里任意两段中文余弦相似度都在 0.7~0.9）。要可靠判断主题一致性，
+    # 需要去停用词 + 相对排名，成本高于收益。
+    #
+    # 所以字幕串轨的检出靠两条：
+    #   ⑦⑧ 跨度矛盾（可靠，实测检出 11 条）
+    #   提炼时由 LLM 发现（prompt 已要求「若字幕与标题明显不符，以标题/弹幕为准」）
+
+    con.close()
+
+    if verbose:
+        print("  数据完整性抽查（检静默降级的后果）：")
+        for k, v in r.items():
+            mark = "✓" if v in (0, None) else "!"
+            print(f"    [{mark}] {k:<28} {v}")
+
+    return r
+
+
+def check(verbose: bool = True) -> dict:
+    con = sqlite3.connect(str(DB))
+    con.row_factory = sqlite3.Row
+
+    # 取 hash 列而不是自己算 —— core_schema 的算法是
+    # md5(f"{kind}|{offset_sec}|{seq}|{text}")，自己算 md5(text) 会全都不匹配
+    rows = con.execute("SELECT id, kind, text, hash FROM content_block").fetchall()
+    by_id = {r["id"]: (r["kind"], r["hash"]) for r in rows}
+    kinds = {}
+    for r in rows:
+        kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
+
+    keys = _vec_keys(con)
+
+    # ① 总体
+    missing = sorted(set(by_id) - keys)          # 库里有、索引没有
+    orphan = sorted(keys - set(by_id))           # 索引有、库里没有
+
+    # ② 按 kind 统计缺失
+    miss_by_kind = {}
+    for bid in missing:
+        k = by_id[bid][0]
+        miss_by_kind[k] = miss_by_kind.get(k, 0) + 1
+
+    # ③ 文本变更检测（向量过期）—— 比对库里的 hash 列
+    stale = []
+    try:
+        vs = {r["block_id"]: r["hash"] for r in
+              con.execute("SELECT block_id, hash FROM vec_state")}
+        for bid, (k, h) in by_id.items():
+            if bid in vs and vs[bid] and h and vs[bid] != h:
+                stale.append(bid)
+    except sqlite3.OperationalError:
+        pass
+
+    # ④ FTS
+    try:
+        fts_n = con.execute("SELECT COUNT(*) FROM block_fts").fetchone()[0]
+    except sqlite3.OperationalError:
+        fts_n = None
+
+    con.close()
+
+    report = {
+        "blocks": len(by_id), "kinds": kinds,
+        "vec": len(keys),
+        "missing": len(missing), "missing_by_kind": miss_by_kind,
+        "orphan": len(orphan), "stale": len(stale),
+        "fts": fts_n,
+        "consistent": not missing and not orphan and not stale,
+    }
+
+    if verbose:
+        print(f"  content_block   {report['blocks']}")
+        for k, n in sorted(kinds.items(), key=lambda x: -x[1]):
+            m = miss_by_kind.get(k, 0)
+            flag = f"  ✗ 缺 {m}" if m else "  ✓"
+            print(f"    {k:<16} {n:>6}{flag}")
+        print(f"  向量索引        {report['vec']}")
+        if missing:
+            print(f"    ✗ 库里有但索引没有：{len(missing)}"
+                  f"（按类型 {miss_by_kind}）")
+        if orphan:
+            print(f"    ✗ 索引有但库里没有：{len(orphan)}（应重建）")
+        if stale:
+            print(f"    ✗ 文本已变但向量未更新：{len(stale)}")
+        if fts_n is not None:
+            flag = "✓" if fts_n == report["blocks"] else "✗"
+            print(f"  FTS 索引        {fts_n}  [{flag}]")
+        print(f"\n  {'✓ 一致' if report['consistent'] else '✗ 不一致 —— 跑 build_kb_index.py 重建'}")
+
+    return report
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="索引一致性 + 数据完整性检查")
+    ap.add_argument("--fix", action="store_true", help="索引不一致时自动重建")
+    ap.add_argument("--gc", action="store_true", help="清理孤立向量记录（重建前置）")
+    ap.add_argument("--data", action="store_true", help="只看数据完整性")
+    a = ap.parse_args()
+
+    if a.gc:
+        print("  清理孤立向量记录：")
+        gc_vec_state()
+
+    if not a.data:
+        r = check()
+    else:
+        r = {"consistent": True}
+
+    print()
+    check_data_completeness()
+
+    if a.fix:
+        # 顺序不能反：先 GC 再重建。
+        # 孤立记录不清掉，重建也只是把它们照原样镜像一遍（见 gc_vec_state 说明）。
+        print("\n  先清理孤立向量记录…")
+        g = gc_vec_state()
+        if not r.get("consistent") or g.get("orphans"):
+            print("\n  重建索引…")
+            import subprocess
+            rc = subprocess.run([sys.executable, str(HERE / "build_kb_index.py")],
+                                cwd=str(HERE))
+            if rc.returncode == 0:
+                print("\n  重建后复检：")
+                r2 = check()
+                print(f"\n  {'✓ 已修复' if r2['consistent'] else '✗ 仍不一致'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

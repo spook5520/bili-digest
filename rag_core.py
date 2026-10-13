@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+rag_core —— 检索核心（混合检索：HNSW 向量 + jieba 全文）
+
+为什么这样分层：
+
+  向量路   usearch HNSW
+    暴力扫描是 O(n·d)。按实测锚点外推（2678 条 6.95ms），
+    200 万条会到 5 秒级 —— 不可用。
+    HNSW 是 O(log n·d·ef)：n 从 1 万涨到 200 万，log 只从 13.3 到 20.9，
+    延迟增幅约 1.6 倍。代价是近似召回（95~99%），靠 ef 调节。
+
+  关键词路  SQLite FTS5 + jieba 预分词
+    trigram 对 2 字中文词零召回（实测：枪械/造枪/鲁迅/原神 全为 0），
+    只能靠 LIKE 兜底，而 LIKE 是全表扫描。
+    jieba 预分词后 2 字词正常（0→10），4 字短语召回更好（3→5），
+    且走索引而非全表扫描。
+    不用 tantivy-py：它默认对中文不分词，且 Python 绑定未暴露
+    TokenizerManager，无法注册自定义分词器。
+
+  融合      RRF（Reciprocal Rank Fusion）
+    两路分数量纲不同（距离 vs BM25），RRF 只融合排名，无需校准。
+    叠加字面命中加权：纯语义会被泛化短句淹没（"各说各的"曾挤掉真正相关的）。
+
+  重排      交给 LLM（见 bili_rag.py 的 ask_llm_merged）
+    不下 bge-reranker-base：官方只有 FP32 ONNX（1060.9 MB），
+    且 cross-encoder 的 pair 输入在 CPU(AVX2) 上比 LLM 方案更慢。
+"""
+
+import math
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+sys.path.insert(0, str(Path(__file__).parent))
+from core_schema import (KIND_COMMENT, KIND_DANMAKU, KIND_META, KIND_SUBTITLE,
+                         connect, now_sec)
+from paths import EMBED_MODEL, EMBED_DIM
+
+# ── 检索参数 ──
+# ── 检索参数（已用 calibrate.py 在 9847 块 / 1809 查询上标定）──
+#
+# CANDIDATE_K  每路召回候选数。决定召回硬上界（RRF 只能重排已召回的）。
+#              实测 cand 32→128 使 R@1 +1.77pt，代价 +0.14ms/查询；
+#              128→256 只 +0.39pt 却 +0.26ms，性价比拐点在 128。
+#              对比：换 bge-base 编码慢 2 倍且 R@1 -3pt，故扩候选池远优于换模型。
+CANDIDATE_K = 128
+
+# RRF_K        RRF 平滑常数。实测 k=10/30/60 的 R@1 差异在 0.0006（噪声级），
+#              本场景不敏感，保留标准值 60。
+RRF_K = 60
+
+# LITERAL_BOOST 字面命中加权。实测 +4.97pt（1.0→1.5），是本项目最有效的单参数。
+#              注意它的作用是「硬性支配」而非「线性加权」：
+#                 RRF 双路 rank1 = 2/(60+1) = 0.03279
+#                 RRF 单路 rank1 = 1/(60+1) = 0.01639
+#                 支配阈值 = 2.00
+#              即 boost≥2.0 后，任何字面命中项必然排在非命中项之前，
+#              分数完全饱和（实测 2.0/3.0/4.0 的 R@1 恒为 0.9237，与推导吻合）。
+#              所以取 2.0：恰好达到支配，再大无意义。
+LITERAL_BOOST = 2.0
+
+# SHORT_CHARS / SHORT_PENALTY  短块降权。
+#
+# 为什么需要：弹幕里大量「666」「Too」「Yukikaze」这类无信息量的短块，
+#   而 LITERAL_BOOST 的作用是「让字面命中硬性支配排序」——
+#   于是这些短块只要碰上一个查询词就冒到前排（实测「我收藏里关于 RAG
+#   都讲了什么」的 top1 是弹幕「Too」）。
+#
+# 为什么不直接删：像「Frida」「RPC」「Hook」这类专有名词本身就很短，
+#   它们是【有效命中】。长度区分不了「噪声短块」与「有效短块」，
+#   所以只能降权 —— 有长块可选时短块排后面，没有长块时它仍能被看到。
+#   这是「硬约束难定，就用软约束」。
+SHORT_CHARS = 12
+SHORT_PENALTY = 0.55
+
+# 默认返回条数
+DEFAULT_TOP_K = 8
+
+# ── 向量模型 ──
+
+# ── FTS 停用词：虚词会让关键词路召回崩坏 ──
+STOPWORDS = set(
+    "的 了 吗 呢 吧 啊 哦 嗯 是 在 和 与 或 有 没 不 这 那 个 我 你 他 她 它 "
+    "什么 怎么 哪些 哪个 如何 为什么 关于 讨论 相关 一下 一些 这个 那个 "
+    "可以 是否 哪里 哪些 多少".split())
+
+
+# ─────────────────────── 依赖 ───────────────────────
+_cache = {}
+
+
+def deps(need_embed: bool = True):
+    """按需加载依赖；缺 usearch 时退到 numpy 暴力（小规模仍可用）"""
+    if not need_embed:
+        return _cache
+    if _cache.get("ready"):
+        return _cache
+    import os
+    os.environ.setdefault("HF_ENDPOINT", __import__("paths").HF_ENDPOINT)
+    import numpy as np
+    _cache["np"] = np
+    try:
+        from usearch.index import Index, MetricKind, ScalarKind
+        _cache["usearch"] = (Index, MetricKind, ScalarKind)
+        _cache["vec_mode"] = "hnsw"
+    except ImportError:
+        _cache["vec_mode"] = "numpy"     # 退路：内存暴力
+    try:
+        from fastembed import TextEmbedding
+        _cache["model"] = TextEmbedding(model_name=EMBED_MODEL,
+                                        cache_dir=str(Path(__file__).parent / "models"))
+    except ImportError as e:
+        raise SystemExit(
+            f"缺少嵌入依赖（{e}）。安装：\n"
+            "  pip install -i https://mirrors.aliyun.com/pypi/simple/ "
+            "--trusted-host mirrors.aliyun.com fastembed usearch"
+        )
+    _cache["ready"] = True
+    return _cache
+
+
+# ─────────────────────── 向量索引（usearch，独立文件）───────────────────────
+class VectorIndex:
+    """usearch HNSW 索引
+
+    与 SQLite 的分工：
+      SQLite   存内容与元数据，content_block.id 是权威主键
+      usearch  只存向量，key 直接用 content_block.id
+    两者靠 id 对齐，避免双写不一致。
+    """
+
+    def __init__(self, path: str | Path, dim: int = EMBED_DIM,
+                 dtype: str = "f32", rebuild: bool = False):
+        d = deps()
+        self.np = d["np"]
+        self.dim = dim
+        self.path = Path(path)
+        self.mode = d["vec_mode"]
+        self.dtype_name = dtype
+        self._fallback_vecs = None      # numpy 退路用
+
+        if self.mode == "hnsw":
+            Index, MetricKind, ScalarKind = d["usearch"]
+            self.sk = {"f32": ScalarKind.F32, "f16": ScalarKind.F16,
+                       "i8": ScalarKind.I8}.get(dtype, ScalarKind.F32)
+            if rebuild and self.path.exists():
+                self.path.unlink()
+            self.idx = Index(ndim=dim, metric=MetricKind.Cos, dtype=self.sk)
+            if self.path.exists():
+                self.idx.load(str(self.path))
+
+    @property
+    def size(self) -> int:
+        if self.mode == "hnsw":
+            return len(self.idx)
+        return 0 if self._fallback_vecs is None else len(self._fallback_vecs[0])
+
+    def add(self, keys, vecs) -> None:
+        np = self.np
+        arr = np.asarray(vecs, dtype=np.float32)
+        if self.mode == "hnsw":
+            self.idx.add(np.asarray(keys, dtype=np.uint64), arr)
+        else:
+            if self._fallback_vecs is None:
+                self._fallback_vecs = (np.asarray(keys, dtype=np.uint64), arr)
+            else:
+                self._fallback_vecs = (
+                    np.concatenate([self._fallback_vecs[0], np.asarray(keys, dtype=np.uint64)]),
+                    np.concatenate([self._fallback_vecs[1], arr]))
+
+    def add_many(self, keys, vecs, batch: int = 2000) -> int:
+        """分批加入（大批量时控制内存峰值）"""
+        keys, vecs = list(keys), list(vecs)
+        n = 0
+        for i in range(0, len(keys), batch):
+            self.add(keys[i:i + batch], vecs[i:i + batch])
+            n += len(keys[i:i + batch])
+        return n
+
+    def search(self, query_vec, k: int = 10) -> list[int]:
+        np = self.np
+        q = np.asarray(query_vec, dtype=np.float32).ravel()
+        if self.mode == "hnsw":
+            r = self.idx.search(q, k)
+            return r.keys.tolist()
+        if self._fallback_vecs is None:
+            return []
+        keys, m = self._fallback_vecs
+        # 退路：cosine 暴力（小规模可用，规模大时必须装 usearch）
+        sims = (m @ q) / (np.linalg.norm(m, axis=1) * (np.linalg.norm(q) + 1e-9) + 1e-9)
+        order = np.argsort(-sims)[:k]
+        return [int(keys[i]) for i in order]
+
+    def remove(self, keys) -> None:
+        """删除条目（屏蔽或重新采集时用）
+
+        usearch 的 remove 是标记删除，不会立即回收空间；
+        大量删除后建议重建索引（compact）。
+        """
+        if self.mode != "hnsw":
+            return
+        np = self.np
+        try:
+            self.idx.remove(np.asarray(keys, dtype=np.uint64))
+        except Exception:
+            pass
+
+    def save(self) -> None:
+        if self.mode == "hnsw":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.idx.save(str(self.path))
+
+    def compact(self) -> None:
+        """整理索引：回收删除留下的空位，减小体积"""
+        if self.mode == "hnsw":
+            try:
+                self.idx.compact()
+            except Exception:
+                pass
+
+    def memory_mb(self) -> float:
+        if self.mode == "hnsw":
+            return self.idx.memory_usage / 1024 / 1024
+        if self._fallback_vecs is None:
+            return 0.0
+        return self._fallback_vecs[1].nbytes / 1024 / 1024
+
+
+# ─────────────────────── 索引建立 ───────────────────────
+def _keys_path(vindex_path) -> "Path":
+    """key 镜像的路径：与索引同目录同名，后缀换成 .keys.json"""
+    from pathlib import Path as _P
+    return _P(vindex_path).with_suffix(".keys.json")
+
+
+def load_index_keys(vindex_path) -> "set | None":
+    """读 key 镜像（已进索引的 block id 集合）
+
+    为什么需要 key 镜像，而不是直接问索引：
+      实测本版本 usearch 对已 load 的索引，idx.keys 返回「长度正确但内容
+      全是同一个值」的数组（13749 条读出 13749 个 8097）。用它做增量判定
+      必然出错（要么 Duplicate keys，要么索引留洞）。
+      而 vec_state 表只是本地记录，与索引实际内容可能漂移
+      （手工删块后它不会知道）—— 所以它也不能作为判定依据。
+
+      镜像由写入方独占维护，是唯一可信来源。
+
+    返回 None 表示镜像不存在或损坏 —— 调用方应全量重建。
+    """
+    import json
+    p = _keys_path(vindex_path)
+    if not p.exists():
+        return None
+    try:
+        return {int(x) for x in json.loads(p.read_text(encoding="utf-8"))}
+    except (ValueError, TypeError, OSError):
+        return None
+
+
+def save_index_keys(vindex_path, keys) -> None:
+    """写 key 镜像（应在 idx.save() 之后调用）"""
+    import json
+    p = _keys_path(vindex_path)
+    try:
+        p.write_text(json.dumps(sorted(int(x) for x in keys)),
+                     encoding="utf-8")
+    except OSError:
+        pass
+
+
+def index_chunks(con: sqlite3.Connection, vindex: VectorIndex,
+                 only_item: str | None = None, batch: int = 64,
+                 verbose: bool = True, rebuild: bool = False) -> dict:
+    """把 content_block 编码进向量索引 —— **全项目唯一实现**
+
+    已索引判定用 key 镜像（见 load_index_keys 的说明），不用 vec_state 表。
+    此前有两套实现并存且判定来源不同：
+        build_kb_index.build_vec   用 key 镜像
+        rag_core.index_chunks      用 vec_state
+    两条调用路径（refine.step_index 走前者、kb.py index 走后者）混跑时，
+    会出现重复编码（浪费）或漏编码（检索不到新内容）。
+    现已统一到本函数，build_kb_index.build_vec 是它的薄封装。
+
+    rebuild=True 时清空重建（用于索引损坏 / 维度变更 / 回收孤儿向量）。
+    """
+    d = deps()
+    np, model = d["np"], d["model"]
+
+    con.executescript("""
+        CREATE TABLE IF NOT EXISTS vec_state (
+            block_id INTEGER PRIMARY KEY,
+            hash     TEXT,
+            indexed_at INTEGER
+        );
+    """)
+
+    sql = "SELECT id,text,hash FROM content_block WHERE 1=1"
+    args = []
+    if only_item:
+        sql += " AND item_uid=?"
+        args.append(only_item)
+    rows = con.execute(sql, args).fetchall()
+
+    have = load_index_keys(vindex.path)
+    if rebuild or have is None:
+        # 镜像不可用（首次 / 损坏）或显式全量：重建索引文件
+        if rebuild or have is None:
+            reason = "显式指定 --rebuild" if rebuild else "无 key 镜像"
+            if verbose:
+                print(f"  [!] {reason}，全量重建")
+            try:
+                from pathlib import Path as _P
+                _P(vindex.path).unlink()
+            except OSError:
+                pass
+            vindex.clear() if hasattr(vindex, "clear") else None
+            have = set()
+            todo = list(rows)
+        else:
+            todo = list(rows)
+    else:
+        todo = [r for r in rows if r["id"] not in have]
+
+    # vec_state 只作为「辅助记录」，不参与判定 —— 与镜像对齐（删掉多余项）
+    if not rebuild:
+        done_ids = {r[0] for r in con.execute("SELECT block_id FROM vec_state")}
+        miss = done_ids - have
+        if miss:
+            con.executemany("DELETE FROM vec_state WHERE block_id=?",
+                            [(i,) for i in miss])
+            con.commit()
+
+    if not todo:
+        return {"new": 0, "skipped": len(rows),
+                "total": len(have), "seconds": 0.0}
+
+    n = 0
+    t0 = time.time()
+    for i in range(0, len(todo), batch):
+        part = todo[i:i + batch]
+        vecs = np.array(list(model.embed([r["text"] for r in part])),
+                        dtype=np.float32)
+        ids = [r["id"] for r in part]
+        vindex.add_many(ids, vecs, batch=len(ids))
+        for r in part:
+            con.execute("INSERT OR REPLACE INTO vec_state(block_id,hash,indexed_at) "
+                        "VALUES(?,?,?)", (r["id"], r["hash"], now_sec()))
+        con.commit()
+        n += len(part)
+        have.update(ids)
+        if verbose:
+            print(f"    已索引 {n}/{len(todo)}  ({time.time()-t0:.1f}s)")
+    vindex.save()
+    # 镜像与索引同写 —— 它是唯一可信的增量判定来源
+    save_index_keys(vindex.path, have)
+    return {"new": n, "skipped": len(rows) - n, "total": len(have),
+            "seconds": round(time.time() - t0, 1)}
+
+
+# ─────────────────────── 全文检索 ───────────────────────
+def fts_tokens(query: str) -> list[str]:
+    """切查询词：jieba 分词 + 去虚词"""
+    from core_schema import has_jieba
+    if has_jieba():
+        import jieba
+        toks = [t.strip() for t in jieba.lcut(query)]
+    else:
+        import re
+        toks = re.findall(r"[A-Za-z0-9_\u4e00-\u9fa5]+", query)
+    return [t for t in toks
+            if t and t not in STOPWORDS and (len(t) > 1 or t.isdigit())]
+
+
+def fts_search(con: sqlite3.Connection, query: str, k: int,
+               item_filter: str | None = None) -> list[tuple[int, float]]:
+    """全文检索，返回 [(block_id, bm25)]
+
+    AND 连接（精确优先）；若命中共现字段则用列权重提升。
+    """
+    toks = fts_tokens(query)
+    if not toks:
+        return []
+    mode = con.execute("SELECT v FROM meta_kv WHERE k='fts_mode'").fetchone()
+    mode = mode["v"] if mode else "jieba"
+    expr = " AND ".join(toks)
+    try:
+        if item_filter:
+            rows = con.execute(
+                f"SELECT rowid, bm25(block_fts) FROM block_fts "
+                f"WHERE block_fts MATCH ? AND item_uid=? "
+                f"ORDER BY bm25(block_fts) LIMIT ?", (expr, item_filter, k)).fetchall()
+        else:
+            rows = con.execute(
+                f"SELECT rowid, bm25(block_fts) FROM block_fts "
+                f"WHERE block_fts MATCH ? ORDER BY bm25(block_fts) LIMIT ?",
+                (expr, k)).fetchall()
+        return [(r[0], r[1]) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+# ─────────────────────── 混合检索 ───────────────────────
+def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
+           top_k: int = DEFAULT_TOP_K, candidate_k: int = CANDIDATE_K,
+           item_filter: str | None = None,
+           kinds: list[str] | None = None,
+           since=None, until=None, time_field: str = "saved_at",
+           recency: float = 0.0, kw_weight: float = 0.0) -> list[dict]:
+    """向量 + 全文，RRF 融合
+
+    kw_weight  关键词二部图（keywords.py）的融合权重，0 = 不启用。
+               依据 KET-RAG (KDD 2025)：完整三元组图成本过高，而
+               text-keyword 二部图作为轻量替代能拿到大部分收益，
+               检索时用 θ 平衡「实体路」与「关键词路」。
+               这里用「是否纳入 RRF 融合」+ 权重来近似 θ。
+               默认 0 是因为它改变检索结果，该先对照评测再决定是否默认开。
+
+    RRF score = Σ 1/(RRF_K + rank)；两路分数量纲不同，只融合排名。
+
+    since/until  时间范围（"30d" / "2026-01-01" / "last_week"），按 time_field 过滤
+    recency      0~1，按半衰期给近期内容加权（0 = 不启用）
+                 注意这是 RRF 之后的后置加权，会打破 RRF 的尺度不变性；
+                 但实测 LITERAL_BOOST 同类做法收益明显，故保留并显式暴露成参数。
+    """
+    import temporal as _tp
+    d = deps()
+    np, model = d["np"], d["model"]
+
+    # 向量路
+    # 向量路用【净化后的查询】，FTS 路用【原查询】—— 两路的性质不同：
+    #   向量路：按语义相似召回，意图性通用词（收藏/视频/观众/哪些）会稀释语义，
+    #           实测「我收藏里关于 RAG 都讲了什么」不去噪时结果全在讲「收藏」。
+    #   FTS 路：按字面匹配，通用词也是字面线索，去掉反而减少命中。
+    # 这个修复原本只在 aggregate.py 里做（聚合场景），但实测 block/item 粒度的
+    # 「覆盖式查询」同样被噪声主导（top1 是「还真是好传统」这种），
+    # 所以下沉到这里 —— 一致性该建立在共用实现上，不是各模块各自复制。
+    q_vec = question
+    try:
+        import aggregate as _ag
+        _q2 = _ag._strip_generic(con, question)
+        if _q2 and _q2 != question:
+            q_vec = _q2
+    except Exception:
+        pass          # 词表未建时保持原查询（不影响功能）
+
+    qv = np.array(list(model.query_embed([q_vec]))[0], dtype=np.float32)
+    vec_ids = vindex.search(qv, candidate_k)
+
+    # 全文路
+    fts_hits = fts_search(con, question, candidate_k, item_filter)
+    fts_ids = [b for b, _ in fts_hits]
+
+    scores: dict[int, float] = {}
+    for rank, bid in enumerate(vec_ids):
+        scores[bid] = scores.get(bid, 0.0) + 1.0 / (RRF_K + rank + 1)
+    for rank, bid in enumerate(fts_ids):
+        scores[bid] = scores.get(bid, 0.0) + 1.0 / (RRF_K + rank + 1)
+
+    # 关键词二部图路（可选）—— KET-RAG 的 Keyword-RAG
+    # 与 FTS 的区别：FTS 返回「包含查询词的块」，二部图还能顺着
+    # 共现关系找到「与该词共同出现的其他词所关联的块」。
+    # 所以它补的是 FTS 拿不到的召回，而不是重复 FTS 的工作。
+    if kw_weight > 0:
+        try:
+            import keywords as _kw
+            kw_hits = _kw.search(con, question, k=candidate_k)
+            for rank, (bid, _s) in enumerate(kw_hits):
+                scores[bid] = scores.get(bid, 0.0) + kw_weight / (RRF_K + rank + 1)
+        except Exception:
+            pass          # 词表未建或出错时静默跳过，不影响主链路
+
+    if not scores:
+        return []
+
+    toks = fts_tokens(question)
+    ranked = sorted(scores.items(), key=lambda x: -x[1])[:candidate_k * 2]
+    has_time_filter = bool(_tp.time_range(since, until)[0] or _tp.time_range(since, until)[1])
+
+    # TAOCP 视角：原实现是「循环内单条 SQL」——
+    #   每个候选一次 SELECT（最多 256 次）
+    #   有时间过滤时更差：每个候选再查一次 filter_items（又 256 次）
+    # 实测这构成编排开销的 3.39ms 中的大部分。改成一次 IN 批量取回 +
+    # 一次批量时间判定，复杂度从 O(k) 次往返降为 O(1) 次。
+    ranked_ids = [bid for bid, _ in ranked]
+    if not ranked_ids:
+        return []
+    ph = ",".join("?" * len(ranked_ids))
+    rows_map = {}
+    for r in con.execute(
+            f"SELECT cb.id,cb.item_uid,cb.kind,cb.offset_sec,cb.text,cb.author,"
+            f"cb.weight,i.title,i.url,i.item_id,i.platform,i.author_name,"
+            f"i.saved_at,i.published_at "
+            f"FROM content_block cb JOIN item i ON i.uid=cb.item_uid "
+            f"WHERE cb.id IN ({ph})", ranked_ids):
+        rows_map[r["id"]] = r
+
+    # 时间过滤：对涉及的条目一次性判定（原实现逐条查库）
+    keep_uids = None
+    if has_time_filter:
+        uids = list({rows_map[b]["item_uid"] for b in rows_map})
+        keep_uids = set(_tp.filter_items(con, uids, since, until, time_field))
+
+    out, seen = [], set()
+    for bid, sc in ranked:
+        row = rows_map.get(bid)
+        if row is None:
+            continue
+        if kinds and row["kind"] not in kinds:
+            continue
+        if item_filter and row["item_uid"] != item_filter:
+            continue
+
+        # 时间过滤：按指定字段，缺值视为不命中（不能用 COALESCE(0) 否则旧内容会漏）
+        if keep_uids is not None and row["item_uid"] not in keep_uids:
+            continue
+        # 去重：同文本只留最高分（弹幕刷屏与重复评论极常见）
+        key = row["text"][:40]
+        if key in seen:
+            continue
+        seen.add(key)
+
+        boost = LITERAL_BOOST if (toks and any(t in row["text"] for t in toks)) else 1.0
+
+        # 短块降权（不是删除）—— 实测弹幕里大量「666」「Too」「Yukikaze」这类
+        # 无信息量的短块，因为 LITERAL_BOOST 的支配效果容易冒到前排；
+        # 但又不能按长度删：像「Frida」「RPC」这类专有名词本身就很短，
+        # 它们是有效命中。所以只能降权 —— 有长块可选时短块排后面，
+        # 没有长块时它仍能被看到。
+        text_len = len((row["text"] or "").strip())
+        sw = SHORT_PENALTY if text_len < SHORT_CHARS else 1.0
+
+        # 近期加权：recency=0 时完全不启用（保持 RRF 原始行为）
+        # recency>0 时按半衰期插值，0.5 表示新旧各占一半权重
+        rw = 1.0
+        if recency > 0:
+            rw = (1.0 - recency) + recency * _tp.recency_weight(ts)
+
+        out.append({
+            "block_id": row["id"], "item_uid": row["item_uid"],
+            "kind": row["kind"], "offset_sec": row["offset_sec"],
+            "text": row["text"], "author": row["author"], "weight": row["weight"],
+            "title": row["title"], "url": row["url"], "item_id": row["item_id"],
+            "platform": row["platform"], "uploader": row["author_name"],
+            "saved_at": row["saved_at"], "published_at": row["published_at"],
+            "score": sc * boost * rw * sw,
+        })
+    out.sort(key=lambda x: -x["score"])
+    return out[:top_k]
+
+
+def auto_top_k(question: str, base: int = DEFAULT_TOP_K) -> int:
+    """按问题复杂度动态定 top-k
+
+    固定值会漏掉关键长评（实测：一条讲透路线的长评曾因固定 top-8 被挤掉）。
+    """
+    import re
+    k = base
+    marks = len(re.findall(r"[、和及与]|还是|或者", question))
+    k += min(marks, 3) * 3
+    if re.search(r"为什么|原因|关系|区别|对比|分别|各自", question):
+        k += 4
+    if len(question) > 24:
+        k += 3
+    if len(question) > 40:
+        k += 3
+    return max(base, min(k, base * 3, 24))
+
+
+def heuristic_rerank(hits: list[dict], question: str) -> list[dict]:
+    """启发式重排（无 LLM 时用）
+
+    维度：字面重合 / 长度归一 / 赞数对数压缩 / 来源权重。
+    字幕与长评的内容密度高于短弹幕，给轻微加成。
+    """
+    toks = fts_tokens(question)
+    for h in hits:
+        t = h["text"]
+        lit = sum(1 for x in toks if x in t) / max(len(toks), 1)
+        n = len(t)
+        if n < 10:
+            ls = n / 10 * 0.5
+        elif n <= 200:
+            ls = 1.0
+        else:
+            ls = max(0.6, 1.0 - (n - 200) / 800)
+        likes = h["weight"] if h["kind"] == KIND_COMMENT else 0
+        social = min(math.log10(max(likes, 1) + 1) / 2.0, 1.0)
+        src = {KIND_SUBTITLE: 1.15, KIND_COMMENT: 1.05,
+               KIND_META: 1.10, KIND_DANMAKU: 1.0}.get(h["kind"], 1.0)
+        h["rerank"] = (lit * 1.0 + ls * 0.35 + social * 0.25 + 0.10) * src
+    hits.sort(key=lambda x: -x["rerank"])
+    return hits
+
+
+def fmt_hit(h: dict) -> str:
+    """格式化为带定位的一行"""
+    if h["kind"] in (KIND_SUBTITLE, KIND_DANMAKU) and h["offset_sec"] is not None:
+        m, s = divmod(int(h["offset_sec"]), 60)
+        tag = "字幕" if h["kind"] == KIND_SUBTITLE else "弹幕"
+        return f"[{tag} {m:02d}:{s:02d}] {h['text']}"
+    if h["kind"] == KIND_COMMENT:
+        return f"[评论 👍{int(h['weight'] or 0)} {h['author'] or '匿名'}] {h['text']}"
+    return f"[{h['kind']}] {h['text']}"
+
+
+def rebuild_all(con: sqlite3.Connection, vindex_path: str | Path,
+                dtype: str = "f32", verbose: bool = True) -> dict:
+    """全量重建：FTS + 向量索引
+
+    用于分词方案变更或索引损坏后的恢复。
+    """
+    from core_schema import ensure_fts, index_block
+    mode = ensure_fts(con, force=True)
+    if verbose:
+        print(f"  FTS 重建，方案 {mode}")
+
+    n = 0
+    for r in con.execute("SELECT id,text,item_uid,kind FROM content_block"):
+        index_block(con, r["id"], r["text"], r["item_uid"], r["kind"])
+        n += 1
+    con.commit()
+    if verbose:
+        print(f"  已重建全文索引 {n} 条")
+
+    vi = VectorIndex(vindex_path, dtype=dtype, rebuild=True)
+    st = index_chunks(con, vi, verbose=verbose)
+    return {"fts_mode": mode, "fts_blocks": n, **st}
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="检索核心工具")
+    ap.add_argument("db", nargs="?", default="knowledge.db")
+    ap.add_argument("--index", metavar="VEC_PATH", help="建/更新向量索引")
+    ap.add_argument("--rebuild", metavar="VEC_PATH", help="全量重建 FTS + 向量")
+    ap.add_argument("--dtype", default="f32", choices=["f32", "f16", "i8"])
+    ap.add_argument("--search", metavar="QUERY", help="试检索")
+    ap.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
+    a = ap.parse_args()
+
+    c = connect(a.db)
+    if a.rebuild:
+        r = rebuild_all(c, a.rebuild, dtype=a.dtype)
+        print(f"  完成 {r}")
+    elif a.index:
+        vi = VectorIndex(a.index, dtype=a.dtype)
+        print(f"  向量索引后端 {vi.mode}，当前 {vi.size} 条")
+        r = index_chunks(c, vi)
+        print(f"  完成 {r}  内存 {vi.memory_mb():.1f}MB")
+    elif a.search:
+        vi = VectorIndex("vectors.usearch")
+        if not vi.size:
+            raise SystemExit("向量索引为空，先跑 --index")
+        hits = hybrid(c, vi, a.search, top_k=a.top_k)
+        for i, h in enumerate(hits, 1):
+            print(f"  [{i}] {fmt_hit(h)}")
+    else:
+        print(__doc__)
+    c.close()

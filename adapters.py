@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+adapters —— 平台适配层
+
+为什么要有这一层：
+  采集逻辑天然平台相关（B站用 seg.so 取弹幕、用 wbi 搜索），
+  但存储与检索是平台无关的。把这层隔离出来，
+  接 YouTube / 知乎 时只需实现一个新的 Adapter，不动 schema 与检索。
+
+契约（Adapter 必须实现）：
+  platform              平台标识，进 uid 前缀
+  fetch_item(id)        取元数据 → dict（字段名对齐 core_schema.upsert_item）
+  fetch_blocks(id)      取内容块 → list[dict]（对齐 add_block）
+  search(query)         搜索 → list[dict]（元数据形态）
+  list_collections()    列收藏夹 → list[dict]
+  fetch_collection(id)  取收藏夹内容 → list[dict]
+
+已实现：BilibiliAdapter（复用 bili_digest.py / bili_shelf.py 的既有函数，
+        不重写采集逻辑，避免重复维护两套解析）
+未实现：YouTubeAdapter / ZhihuAdapter（占位，接口已定）
+
+导入器 import_digest()：把 bili_digest 的输出（raw.sqlite）导入通用知识库，
+过程中执行屏蔽过滤与生命周期分级 —— 被屏蔽的内容根本不入库。
+"""
+
+import sqlite3
+import sys
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+
+from classify import norm_tags
+from core_schema import (KIND_COMMENT, KIND_DANMAKU, KIND_META, KIND_SUBTITLE,
+                         add_block, add_tag, connect, is_blocked, load_blocklist,
+                         log_job, make_uid, upsert_item)
+from lifecycle import decide
+
+SUB_WINDOW_SEC = 30        # 字幕合并窗口：单条太碎，合并后语义完整
+
+
+class Adapter:
+    """平台适配器基类（契约）"""
+    platform = "generic"
+
+    def fetch_item(self, item_id: str) -> dict:
+        raise NotImplementedError
+
+    def fetch_blocks(self, item_id: str) -> list[dict]:
+        raise NotImplementedError
+
+    def search(self, query: str, page: int = 1) -> list[dict]:
+        raise NotImplementedError
+
+    def list_collections(self) -> list[dict]:
+        raise NotImplementedError
+
+    def fetch_collection(self, collection_id: str, page: int = 1) -> list[dict]:
+        raise NotImplementedError
+
+
+class BilibiliAdapter(Adapter):
+    """B站适配器
+
+    复用既有实现：
+      bili_digest.load_credential / fetch_meta / fetch_subtitle /
+                 fetch_danmaku / fetch_replies / fetch_ad_segments
+      bili_shelf.list_folders / search_video / Throttle
+    这样分P、WBI、seg.so 分段的处理只有一份实现。
+    """
+
+    platform = "bilibili"
+
+    def __init__(self, cred: dict | None = None):
+        import bili_digest as bd
+        import bili_shelf as bs
+        self.bd, self.bs = bd, bs
+        self.cred = cred or bd.load_credential()
+        self.cookie = bd.cookie_header(self.cred)
+        self.throttle = bs.Throttle()
+
+    def fetch_item(self, item_id: str) -> dict:
+        """取元数据。
+
+        注意字段来源：bili_digest.fetch_meta 返回的是**扁平**字段
+        （owner / owner_mid 都是字符串），不是 B站原始的嵌套 owner 对象。
+        早先这里按嵌套写（meta["owner"].get("mid")），因为从未有路径
+        走到这一支，错误一直藏着 —— 直到 chain 发现的新条目需要建 item 时暴露。
+        """
+        meta = self.bd.fetch_meta(item_id, self.cookie)
+        return {
+            "platform": self.platform,
+            "item_id": meta.get("bvid") or item_id,
+            "title": meta.get("title"),
+            "url": f"https://www.bilibili.com/video/{meta.get('bvid') or item_id}",
+            "author_uid": str(meta.get("owner_mid") or ""),
+            "author_name": meta.get("owner"),
+            "published_at": meta.get("pubdate"),
+            "duration_sec": meta.get("duration"),
+            "cover": meta.get("pic"),
+            "language": "zh",
+            "extras": {
+                "aid": meta.get("aid"),
+                "cid": meta.get("cid"),
+                "tname": meta.get("tname"),          # 分区名（屏蔽用）
+                "desc": meta.get("desc"),
+                "tags": norm_tags(meta.get("tags")),
+                "view": meta.get("stat_view") or meta.get("view"),
+                "danmaku": meta.get("stat_danmaku") or meta.get("danmaku"),
+                "reply": meta.get("stat_reply") or meta.get("reply"),
+                "favorite": meta.get("stat_favorite") or meta.get("favorite"),
+                # pages / cid 必须带进 extras：
+                #   1) subtitle_suspect 要用「分P时长」而不是总时长做覆盖率判据
+                #      （多P视频用总时长会系统性误判，见该函数的说明）
+                #   2) 抓取与分P定位需要 cid
+                "cid": meta.get("cid"),
+                "pages": meta.get("pages") or [],
+            },
+        }
+
+    def fetch_blocks(self, item_id: str) -> list[dict]:
+        bd = self.bd
+        meta = bd.fetch_meta(item_id, self.cookie)
+        bvid = meta.get("bvid") or item_id
+        out = []
+
+        # 1) meta 块：标题 + 简介合成。覆盖率 100%，作为第一层检索
+        desc = (meta.get("desc") or "").strip()
+        meta_text = f"{meta.get('title') or ''}\n{desc}".strip()
+        if meta_text:
+            out.append({"kind": KIND_META, "text": meta_text, "offset_sec": None,
+                        "seq": 0, "author": None,
+                        "weight": (meta.get("stat") or {}).get("view")})
+
+        # 2) 字幕：按时间窗口合并
+        try:
+            subs = bd.fetch_subtitle(bvid, meta.get("aid"), meta.get("cid"),
+                                     self.cookie) or []
+        except Exception:
+            subs = []
+        cur, buf = None, []
+        for t, txt in subs:
+            if txt is None:
+                continue
+            if cur is None:
+                cur = t
+            if t - cur > SUB_WINDOW_SEC and buf:
+                out.append({"kind": KIND_SUBTITLE, "text": "".join(buf),
+                            "offset_sec": float(cur), "seq": None,
+                            "author": None, "weight": None})
+                cur, buf = t, []
+            buf.append(txt)
+        if buf:
+            out.append({"kind": KIND_SUBTITLE, "text": "".join(buf),
+                        "offset_sec": float(cur), "seq": None,
+                        "author": None, "weight": None})
+
+        # 3) 弹幕
+        try:
+            dms = bd.fetch_danmaku(bvid, meta.get("cid"), self.cookie) or []
+        except Exception:
+            dms = []
+        for d in dms:
+            t = d.get("progress") or d.get("t_ms") or 0
+            txt = (d.get("content") or d.get("text") or "").strip()
+            if txt:
+                out.append({"kind": KIND_DANMAKU, "text": txt,
+                            "offset_sec": t / 1000.0, "seq": None,
+                            "author": d.get("midHash"), "weight": None})
+
+        # 4) 评论（含楼中楼）
+        try:
+            reps = bd.fetch_replies(meta.get("aid"), self.cookie) or []
+        except Exception:
+            reps = []
+        for i, r in enumerate(reps):
+            txt = (r.get("text") or "").strip()
+            if txt:
+                out.append({"kind": KIND_COMMENT, "text": txt, "offset_sec": None,
+                            "seq": i, "author": r.get("user"),
+                            "weight": r.get("likes")})
+        return out
+
+    def search(self, query: str, page: int = 1) -> list[dict]:
+        rs = self.bs.search_video(self.cred, query, page, self.throttle)
+        out = []
+        for v in rs:
+            out.append({
+                "platform": self.platform,
+                "item_id": v.get("bvid"),
+                "title": v.get("title"),
+                "url": f"https://www.bilibili.com/video/{v.get('bvid')}",
+                "author_uid": str(v.get("mid") or ""),
+                "author_name": v.get("author"),
+                "published_at": v.get("pubdate"),
+                "duration_sec": self.bs.dur_to_sec(v.get("duration")),
+                "extras": {"play": v.get("play"), "danmaku": v.get("danmaku"),
+                           "description": v.get("description"),
+                           "search_tag": v.get("tag")},
+            })
+        return out
+
+    def list_collections(self) -> list[dict]:
+        folders = self.bs.list_folders(self.cred, self.throttle)
+        return [{"platform": self.platform,
+                 "id": make_uid(self.platform, str(f["id"])),
+                 "item_id": str(f["id"]),
+                 "name": f["title"], "total": f.get("media_count", 0),
+                 "extras": {"attr": f.get("attr"), "fav_time": f.get("fav_time")}}
+                for f in folders]
+
+    def fetch_collection(self, collection_id: str, page: int = 1) -> list[dict]:
+        fid = collection_id.split(":")[-1]
+        url = (f"https://api.bilibili.com/x/v3/fav/resource/list"
+               f"?media_id={fid}&pn={page}&ps=20&platform=web&order=mtime")
+        d = self.bs.request_json(url, self.cred, throttle=self.throttle)
+        out = []
+        for m in (d.get("data") or {}).get("medias") or []:
+            if not m.get("bvid") or m.get("title") == "已失效视频":
+                continue
+            up = m.get("upper") or {}
+            ci = m.get("cnt_info") or {}
+            out.append({
+                "platform": self.platform,
+                "item_id": m["bvid"],
+                "title": m.get("title"),
+                "url": f"https://www.bilibili.com/video/{m['bvid']}",
+                "author_uid": str(up.get("mid") or ""),
+                "author_name": up.get("name"),
+                "published_at": m.get("pubtime"),
+                "saved_at": m.get("fav_time"),
+                "duration_sec": m.get("duration"),
+                "cover": m.get("cover"),
+                "extras": {"intro": m.get("intro"), "attr": m.get("attr"),
+                           "type": m.get("type"),
+                           "play": ci.get("play"), "danmaku": ci.get("danmaku")},
+            })
+        return out
+
+
+# ─────────────────────── 占位适配器（接口已定，实现待补）───────────────────────
+class YouTubeAdapter(Adapter):
+    """YouTube：item_id = videoId
+
+    差异点（接的时候注意）：
+      · 字幕走 timedtext 或 yt-dlp，无弹幕
+      · 无「收藏夹」概念，用 playlist 映射到 collection
+      · language 字段需要从 API 取，不能假定 zh
+    """
+    platform = "youtube"
+
+    def fetch_item(self, item_id):
+        raise NotImplementedError("YouTube 适配器待实现")
+
+    def fetch_blocks(self, item_id):
+        raise NotImplementedError
+
+    def search(self, query, page=1):
+        raise NotImplementedError
+
+    def list_collections(self):
+        return []
+
+    def fetch_collection(self, collection_id, page=1):
+        raise NotImplementedError
+
+
+class ZhihuAdapter(Adapter):
+    """知乎：item_id = answer_id / article_id
+
+    差异点：
+      · 内容主体是正文（KIND_BODY），无时间轴
+      · 评论层级深，需要递归展开
+    """
+    platform = "zhihu"
+
+    def fetch_item(self, item_id):
+        raise NotImplementedError("知乎适配器待实现")
+
+    def fetch_blocks(self, item_id):
+        raise NotImplementedError
+
+    def search(self, query, page=1):
+        raise NotImplementedError
+
+    def list_collections(self):
+        return []
+
+    def fetch_collection(self, collection_id, page=1):
+        raise NotImplementedError
+
+
+ADAPTERS = {
+    "bilibili": BilibiliAdapter,
+    "youtube": YouTubeAdapter,
+    "zhihu": ZhihuAdapter,
+}
+
+
+def get_adapter(platform: str, cred: dict | None = None) -> Adapter:
+    cls = ADAPTERS.get(platform)
+    if not cls:
+        raise SystemExit(f"未知平台 {platform}，已注册 {list(ADAPTERS)}")
+    return cls(cred)
+
+
+# ─────────────────────── 导入器 ───────────────────────
+def import_item(con: sqlite3.Connection, adapter: Adapter, item_id: str,
+                rules: dict | None = None, fetch_content: bool = True) -> dict:
+    """采集单个条目并入库（含屏蔽过滤与分级）
+
+    流程：取元数据 → 屏蔽检查 → 写 item → 取内容块 → 逐块入库 → 分级
+    屏蔽在写库之前生效：被屏蔽的内容不占存储、不进索引。
+    """
+    rules = rules or load_blocklist(con)
+    meta = adapter.fetch_item(item_id)
+
+    tags = (meta.get("extras") or {}).get("tags") or []
+    partition = (meta.get("extras") or {}).get("tname")
+
+    blocked, why = is_blocked(rules, item_id=meta["item_id"],
+                              author_uid=meta.get("author_uid"),
+                              partition=partition, tags=tags,
+                              text=meta.get("title"))
+    if blocked:
+        log_job(con, f"{adapter.platform}:{item_id}", "import", "skip", why)
+        return {"skipped": True, "reason": why}
+
+    uid = upsert_item(
+        con, platform=meta["platform"], item_id=meta["item_id"],
+        title=meta.get("title"), url=meta.get("url"),
+        author_uid=meta.get("author_uid"), author_name=meta.get("author_name"),
+        published_at=meta.get("published_at"), saved_at=meta.get("saved_at"),
+        duration_sec=meta.get("duration_sec"), language=meta.get("language"),
+        cover=meta.get("cover"), extras=meta.get("extras"))
+    for t in tags:
+        add_tag(con, uid, t, kind="system", source=adapter.platform)
+
+    n_blocks = 0
+    if fetch_content:
+        for b in adapter.fetch_blocks(meta["item_id"]):
+            if is_blocked(rules, text=b.get("text"))[0]:
+                continue
+            if add_block(con, uid, b["kind"], b["text"],
+                         offset_sec=b.get("offset_sec"), seq=b.get("seq"),
+                         author=b.get("author"), weight=b.get("weight")):
+                n_blocks += 1
+
+    d = decide(con, uid, rules, apply=True,
+               has_raw=any(True for _ in con.execute(
+                   "SELECT 1 FROM content_block WHERE item_uid=? AND kind=? LIMIT 1",
+                   (uid, KIND_SUBTITLE))))
+    con.commit()
+    log_job(con, f"{adapter.platform}:{item_id}", "import", "ok",
+            f"blocks={n_blocks} tier={d.get('tier')}")
+    return {"uid": uid, "blocks": n_blocks, "tier": d.get("tier"),
+            "score": d.get("score")}
+
+
+def import_digest(con: sqlite3.Connection, raw_db: Path,
+                  item_meta: dict | None = None,
+                  rules: dict | None = None) -> dict:
+    """把 bili_digest 的输出（raw.sqlite）导入通用知识库
+
+    适用场景：已有抓取结果，不想重新联网抓一遍。
+    比重新采集快得多，且不触发风控。
+    """
+    rules = rules or load_blocklist(con)
+    raw = sqlite3.connect(str(raw_db))
+    raw.row_factory = sqlite3.Row
+
+    # bili_digest 的 meta 是键值对表（k,v），不是宽表
+    md = {r["k"]: r["v"] for r in raw.execute("SELECT k,v FROM meta")}
+    if not md:
+        raw.close()
+        return {"error": "raw.sqlite 无 meta 记录"}
+
+    bvid = md.get("bvid")
+    if not bvid:
+        raw.close()
+        return {"error": "meta 缺 bvid"}
+
+    # 已知键：bvid aid cid title owner duration desc view like reply danmaku
+    # 注意 owner 是 UP 名（不含 mid）；老数据无 pubdate/tname/owner_mid，
+    # 新抓的数据（fetch_meta 已补齐）才有，用 .get 容忍缺失。
+    def _i(k):
+        try:
+            return int(float(md.get(k) or 0))
+        except (TypeError, ValueError):
+            return None
+
+    blocked, why = is_blocked(rules, item_id=bvid,
+                              author_uid=md.get("owner_mid"),
+                              tags=(md.get("tags") or "").split(",") if md.get("tags") else None,
+                              partition=md.get("tname"),
+                              text=md.get("title"))
+    if blocked:
+        raw.close()
+        return {"skipped": True, "reason": why}
+
+    uid = upsert_item(
+        con, platform="bilibili", item_id=bvid,
+        title=md.get("title"),
+        url=f"https://www.bilibili.com/video/{bvid}",
+        author_uid=md.get("owner_mid"),
+        author_name=md.get("owner"),
+        published_at=_i("pubdate"), duration_sec=_i("duration"),
+        language="zh",
+        extras={"aid": _i("aid"), "cid": _i("cid"),
+                "tname": md.get("tname"), "desc": md.get("desc"),
+                "view": _i("view"), "like": _i("like"),
+                "reply_count": _i("reply"), "danmaku_count": _i("danmaku")})
+
+    # meta 块（标题+简介）：覆盖率 100%，作为第一层检索
+    # meta 表全部存为字符串，weight 需要转数值
+    mt = f"{md.get('title') or ''}\n{(md.get('desc') or '').strip()}".strip()
+    n_meta = 1 if add_block(con, uid, KIND_META, mt, seq=0,
+                            weight=_i("view")) else 0
+
+    counts = {"meta": n_meta, "subtitle": 0, "danmaku": 0, "comment": 0}
+
+    # 字幕 (t_from REAL, t_to REAL, text TEXT)
+    for r in raw.execute("SELECT t_from,text FROM subtitle ORDER BY t_from"):
+        if add_block(con, uid, KIND_SUBTITLE, r["text"] or "",
+                     offset_sec=float(r["t_from"] or 0)):
+            counts["subtitle"] += 1
+
+    # 弹幕 (t_ms INTEGER, text TEXT, mode INTEGER, uid TEXT)
+    for r in raw.execute("SELECT t_ms,text,uid FROM danmaku"):
+        if add_block(con, uid, KIND_DANMAKU, r["text"] or "",
+                     offset_sec=(r["t_ms"] or 0) / 1000.0, author=r["uid"]):
+            counts["danmaku"] += 1
+
+    # 评论 (rpid, user, text, likes, rcount)
+    for r in raw.execute("SELECT user,text,likes FROM reply"):
+        if add_block(con, uid, KIND_COMMENT, r["text"] or "",
+                     author=r["user"], weight=r["likes"]):
+            counts["comment"] += 1
+    # 楼中楼 (root_rpid, user, text, likes)
+    try:
+        for r in raw.execute("SELECT user,text,likes FROM reply_sub"):
+            if add_block(con, uid, KIND_COMMENT, r["text"] or "",
+                         author=r["user"], weight=r["likes"]):
+                counts["comment"] += 1
+    except sqlite3.OperationalError:
+        pass
+
+    raw.close()
+    has_raw = counts["subtitle"] > 0
+    d = decide(con, uid, rules, apply=True, has_raw=has_raw)
+    con.commit()
+    return {"uid": uid, "blocks": counts, "tier": d.get("tier"),
+            "score": d.get("score"), "coverage": d.get("freshness_kind")}
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="平台适配与导入")
+    ap.add_argument("db", nargs="?", default="knowledge.db")
+    ap.add_argument("--import-digest", metavar="RAW_SQLITE",
+                    help="导入 bili_digest 的 raw.sqlite")
+    ap.add_argument("--import-all", metavar="DIGEST_DIR",
+                    help="批量导入目录下所有 raw.sqlite")
+    ap.add_argument("--platforms", action="store_true", help="列出已注册平台")
+    a = ap.parse_args()
+
+    if a.platforms:
+        for k, v in ADAPTERS.items():
+            state = "已实现" if v.__module__ else ""
+            try:
+                get_adapter(k)
+                state = "已实现"
+            except Exception:
+                state = "占位"
+            print(f"  {k:<10} {v.__name__:<20} {state}")
+        raise SystemExit
+
+    c = connect(a.db)
+    if a.import_digest:
+        print(import_digest(c, Path(a.import_digest)))
+    elif a.import_all:
+        base = Path(a.import_all)
+        tot = {}
+        for d in sorted(base.iterdir()):
+            raw = d / "raw.sqlite"
+            if raw.exists():
+                r = import_digest(c, raw)
+                print(f"  {d.name}: {r}")
+        print(f"  汇总: {tot}")
+    else:
+        print(__doc__)
+    c.close()
