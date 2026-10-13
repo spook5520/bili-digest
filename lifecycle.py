@@ -337,44 +337,15 @@ def score_item(con: sqlite3.Connection, item_uid: str,
 
     # 5.5) 源权重（该 UP 的历史表现）
     #
-    # ★ 这一项此前【缺失】，而 W["source"]=0.14 一直存在 ——
-    #   也就是说分数【少了 0.14 × src】这一块，而 decide 的 reason 模板里
-    #   还写着 `src=...`（条件永远不成立，因为 s 里从来没有 source）。
-    #
-    #   它是怎么被发现的：排查「同一天两次算分不一致」时逐维度对比
-    #   score_item 与 score_from_prefetch，发现两者对 40/40 条都差 0.07 ——
-    #   而 score_from_prefetch 用的是 score.py 的统一抽象（含 source 因子、
-    #   实测 314 条 0 差异），score_item 是手写公式（漏了 source）。
-    #   差额 0.07 与 0.14 × 默认 src(0.5) 吻合。
-    #
-    #   数据来源与 score_from_prefetch 的预取逻辑【同一个查询】，只是逐条执行：
-    #   source_weight 里按 UP 名匹配的 weight（上一轮快照 —— 不实时重算，
-    #   因为 keep_ratio 依赖 tier，实时算会成环；见 _source_factor 的说明）。
-    src = None
+    # 走 source_weight.up_factor —— 缺数据时取什么由它决定（中位数），
+    # 这里不再自己算一遍：同一个「无数据」在别处算成 0.5、在这里算成中位数，
+    # 会让同一批条目得到两种结果。
+    src = 0.5
     try:
-        from paths import source_key_prefix
-        _r = con.execute(
-            "SELECT sw.weight FROM source_weight sw JOIN item i "
-            "ON sw.source_key = ? || i.author_uid "
-            "WHERE sw.kind='up' AND i.uid=?",
-            (source_key_prefix("up"), item_uid)).fetchone()
-        if _r is not None:
-            src = max(0.0, min(1.0, float(_r[0])))
+        from source_weight import up_factor as _up_factor
+        src = _up_factor(con, d.get("author_uid"))
     except (sqlite3.OperationalError, TypeError, ValueError):
-        pass          # 表不存在或值异常
-    if src is None:
-        # 缺数据 → 用【有数据者的中位数】（与 _source_factor 一致）。
-        # 不用 0.5：那会让缺数据的条目比多数有数据的得分还高。
-        try:
-            from paths import source_key_prefix as _skp
-            ws = [r[0] for r in con.execute(
-                "SELECT sw.weight FROM source_weight sw JOIN item i "
-                "ON sw.source_key = ? || i.author_uid WHERE sw.kind='up'",
-                (_skp("up"),))]
-            ws = sorted(float(x) for x in ws if x is not None)
-            src = ws[len(ws) // 2] if ws else 0.0
-        except Exception:
-            src = 0.0
+        pass          # 表不存在或值异常 → 保持兜底值
 
     # 6) 扣分：命中屏蔽库
     penalty = 0.0
@@ -750,9 +721,13 @@ def _prefetch(con: sqlite3.Connection) -> Prefetch:
         pass          # source_weight 表还不存在 → 中位数保持 0
     # 中位数：给「缺 src 数据」的条目用一个与总体一致的值。
     # 不用固定 0.5 —— 那会让缺数据的比多数有数据的还高（实测中位只有 0.34）。
-    _vs = sorted(pf["src"].values())
-    if _vs:
-        pf.src_median = _vs[len(_vs) // 2]
+    # 缺数据时的取值：由 source_weight 决定（全表中位数），不在这里另算一份。
+    try:
+        from source_weight import median_weight as _mw
+        pf.src_median = _mw(con)
+    except Exception:
+        _vs = sorted(pf["src"].values())
+        pf.src_median = _vs[len(_vs) // 2] if _vs else 0.0
     # 冗余度（相似图连接权重和）—— discarded 的 competence-preserving 判据要它
     try:
         for r in con.execute("SELECT src,dst,weight FROM edge"):

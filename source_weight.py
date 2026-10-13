@@ -172,12 +172,36 @@ def rebuild(con, verbose=True) -> dict:
 
 
 def up_weight(con, author_uid: str) -> float | None:
-    """取某 UP 的权重（给 lifecycle 用）"""
+    """取某 UP 的权重（给 lifecycle 用）；无数据返回 None"""
     if not author_uid:
         return None
     r = con.execute("SELECT weight FROM source_weight WHERE source_key=?",
                     (source_key("up", author_uid),)).fetchone()
     return float(r["weight"]) if r else None
+
+
+def median_weight(con) -> float:
+    """有数据者的中位数 —— 决定「缺数据时取什么」的唯一依据
+
+    不取 0.5：实测有数据的多为 0.34，固定 0.5 会让缺数据的条目
+    比多数有数据的得分还高。中位数让缺数据的与「同类里的典型」持平。
+    """
+    vs = sorted((r[0] or 0.0) for r in
+                con.execute("SELECT weight FROM source_weight WHERE kind='up'"))
+    return float(vs[len(vs) // 2]) if vs else 0.0
+
+
+def up_factor(con, author_uid: str) -> float:
+    """总是返回 0~1 的源权重因子 —— 缺数据时用中位数
+
+    调用方用这个，不要自己决定缺省值：缺省该只有一处定义，
+    否则同一个「无数据」在不同模块会得到不同答案
+    （实测 lifecycle 用中位数、别处用 0.5，同一批条目两种结果）。
+    """
+    v = up_weight(con, author_uid)
+    if v is None:
+        return median_weight(con)
+    return max(0.0, min(1.0, float(v)))
 
 
 def bump_usage(con, item_uids: list[str]) -> int:
