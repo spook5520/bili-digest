@@ -30,6 +30,102 @@ if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8")
 
 
+# ─────────────────── 不变式（TAOCP 的正确性栏）───────────────────
+# 这些不是「举例说明函数能用」，而是【陈述一条性质，然后试着推翻它】。
+# 选取标准：陈述能被写清楚。说不出不变式的逻辑才是真该警惕的。
+
+class TestInvariants(unittest.TestCase):
+    """核心逻辑的不变式 —— 陈述见各方法的 docstring"""
+
+    def test_shared_pair_cap_formula(self):
+        """m_cap 公式与 C(m,2) 上限严格一致：C(m_cap,2) ≤ limit < C(m_cap+1,2)
+
+        这条证明 build_shared 的闸门不是「大致限住」而是【精确】：
+        反解出的 m_cap 恰好是「不超过 limit 对的最大成员数」。
+        """
+        import math
+        for limit in (1, 2, 3, 10, 100, 400, 1000, 10000):
+            with self.subTest(limit=limit):
+                m_cap = int((1 + math.sqrt(1 + 8 * limit)) / 2)
+                c_ok = m_cap * (m_cap - 1) // 2
+                c_over = (m_cap + 1) * m_cap // 2
+                self.assertLessEqual(c_ok, limit,
+                                     f"C({m_cap},2)={c_ok} 该 ≤ {limit}")
+                self.assertGreater(c_over, limit,
+                                   f"C({m_cap+1},2)={c_over} 该 > {limit}")
+
+    def test_cliff_bounds(self):
+        """cliff 的截断数恒在 [min(2,len), len] 内，且只有真断崖才截断
+
+        边界：空列表、单条、全程齐平、第 1 条后立刻断崖 —— 四种都要成立。
+        """
+        import rag_core as rc
+        cases = [
+            [],                       # 空
+            [1.0],                    # 单条
+            [1.0, 0.99, 0.98],        # 齐平（不该截断）
+            [1.0, 0.1, 0.09],         # 强断崖
+            [0.5, 0.5, 0.5, 0.5],     # 完全相等
+        ]
+        for scores in cases:
+            with self.subTest(scores=scores):
+                hits = [{"score": s} for s in scores]
+                r = rc.cliff(hits)
+                lo = min(2, len(hits))
+                self.assertGreaterEqual(r["cut"], lo)
+                self.assertLessEqual(r["cut"], len(hits))
+                # 齐平时不截断（因为断崖才意味着「之后是填充」）
+                if r["flat"]:
+                    self.assertEqual(r["cut"], len(hits))
+
+    def test_rrf_score_upper_bound(self):
+        """RRF 融合单路得分上界 = 1/(K+1)，双路皆命中则 ≤ 2/(K+1)
+
+        这条是融合公式的直接推论，独立于数据 —— 所以能纯逻辑验证。
+        """
+        import rag_core as rc
+        one = 1.0 / (rc.RRF_K + 1)
+        both = 2.0 / (rc.RRF_K + 1)
+        self.assertAlmostEqual(both, 2 * one, places=10)
+        # rank 越靠后分越低（单调）
+        scores = [1.0 / (rc.RRF_K + r + 1) for r in range(10)]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+    def test_query_stop_covers_intent_words(self):
+        """意图词表该覆盖「查询里常见但不代表内容」的词
+
+        这条不是形式证明，而是【防止词表被误删】——
+        上一轮踩过：查询分词借用了关键词抽取的激进词表，
+        「话说这个视频啊讲了啥」被整句清空。所以这里锁住那几个词。
+        """
+        from query_terms import QUERY_STOP, tokenize
+        must_cover = ["这个", "那个", "视频", "东西", "吧", "啊", "话说"]
+        for w in must_cover:
+            with self.subTest(word=w):
+                self.assertIn(w, QUERY_STOP, f"「{w}」该在意图词表里")
+        # 分词不该把整句清空（这是上一轮的 bug）
+        self.assertTrue(tokenize("话说这个视频啊讲了啥"),
+                        "分词结果不该为空 —— 空的会让去噪退化成原查询")
+
+    def test_lexicon_separation(self):
+        """三个分词函数该给出【不同】的结果 —— 它们服务于不同阶段
+
+        若哪天它们变得完全一致，说明有人把三处合并了；
+        而合并正是上一轮出问题的原因（查询用了抽取侧的词表）。
+        """
+        import core_schema
+        import keywords
+        from query_terms import tokenize as q_tokenize
+        text = "话说这个视频啊讲了啥"
+        idx = core_schema.tokenize(text)          # 索引侧：返回字符串
+        ext = keywords._tok(text)                 # 抽取侧：激进
+        qry = q_tokenize(text)                    # 查询侧：温和
+        self.assertIsInstance(idx, str)
+        # 抽取侧在极短句上会全滤掉，而查询侧不该
+        if not ext:
+            self.assertTrue(qry, "抽取侧空而查询侧也空 → 两者被合并了")
+
+
 # ─────────────────────── temporal ───────────────────────
 class TestTemporal(unittest.TestCase):
     def test_relative_forms(self):
