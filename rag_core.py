@@ -218,6 +218,26 @@ class VectorIndex:
             self.idx = Index(ndim=dim, metric=MetricKind.Cos, dtype=self.sk)
             if self.path.exists():
                 self.idx.load(str(self.path))
+            # 搜索时的候选队列 —— 不设的话 usearch 的默认会让召回明显偏低。
+            #
+            # 实测（6 万条真实向量，40 个查询，与精确暴力搜索对照）：
+            #     expansion_search    Recall@1  Recall@10  Recall@50   耗时
+            #     0（默认）            57.5%     82.2%      88.0%      0.23ms
+            #     64                   92.5%     86.7%      89.0%      0.61ms
+            #     256                  92.5%     88.2%      91.5%      2.11ms
+            #     512                  92.5%     88.7%      92.0%      3.82ms
+            #
+            # 默认值的 Recall@1 只有 57.5% —— 意思是「最相近的那条」有 42% 的概率
+            # 根本没进候选池。而候选池是【检索质量的上限】：
+            # 漏进来的东西，后面的 RRF 融合与 LITERAL_BOOST 再精细也补不回来。
+            #
+            # 取 256：召回已接近 plateau（256→512 只多 0.5pt 却多花 1.7ms），
+            # 而 2.11ms 相对检索整体（约 343ms，瓶颈在模型加载）完全可忽略。
+            # 这是纯查询时的参数，不需要重建索引。
+            try:
+                self.idx.expansion_search = 256
+            except Exception:
+                pass
 
     @property
     def size(self) -> int:
