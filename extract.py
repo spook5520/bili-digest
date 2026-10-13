@@ -884,7 +884,19 @@ def extract_item(con, uid: str, force: bool = False,
         # 它作为可复用函数应该安静，打印由调用方决定
         added = sync_derived(con, uid, verbose=False)
         if added and verbose:
-            print(f"    派生物入检索: {added}（调用方随后会增量索引）")
+            print(f"    派生物入检索: {added}")
+        # ★ 立刻索引，不留给调用方。
+        #   此前这里写的是「调用方随后会增量索引」—— 那是约定，
+        #   而约定会被忘：实测一次 427 个派生物块全部没进索引
+        #   （症状是「提炼了但搜不到」，而自检看着正常，
+        #    因为 derived 与 content_block 里都有，只是索引里没有）。
+        if added:
+            try:
+                import build_kb_index as _bi
+                _bi.index_item(con, uid, verbose=False)
+            except Exception as e:
+                if verbose:
+                    print(f"    [!] 索引失败（不影响提取结果）：{type(e).__name__}")
     except Exception as e:
         if verbose:
             print(f"    [!] 派生物入检索失败：{type(e).__name__}: {str(e)[:50]}")

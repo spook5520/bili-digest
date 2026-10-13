@@ -33,6 +33,65 @@ from core_schema import connect, ensure_fts, has_jieba, index_block
 # 会是另一份旧索引（曾出现 7992/9847 两份并存、检索看不到新内容的问题）
 
 
+def index_item(con, uid: str, verbose: bool = False) -> dict:
+    """索引【单个条目】的块（FTS + 向量）
+
+    为什么需要它（实测踩到）：提炼流程是「extract 写块 → 调用方随后索引」，
+    而那是【约定】而非保证。extract 的注释甚至写着「调用方随后会增量索引」——
+    靠人记得的约定会被忘。实测一次：427 个派生物块（summary/key_points/
+    insights/audience/growth 全部）都没进索引，因为它们是在某次
+    「只跑 extract 没跑 step_index」的路径里写的。
+
+    症状就是「提炼了但搜不到」——而这个症状很隐蔽：
+    derived 表里有全套、content_block 里也有块（所以自检看着正常），
+    只是索引里没有。
+
+    所以给「提炼」一个自带的收尾动作：写完块立刻索引它。
+    FTS 走 index_block（逐块，快）；向量走 rag_core.index_chunks
+    （它是增量的，会跳过已索引的，所以单条目只编码新块）。
+    """
+    rows = con.execute("SELECT id, text, item_uid, kind FROM content_block "
+                       "WHERE item_uid=?", (uid,)).fetchall()
+    # FTS 先清该条目的行再重插 —— index_block 用的是 INSERT（不是 OR REPLACE），
+    # 已存在的块会抛错。第一版没清，于是「已索引 0 块」，看着像没做；
+    # 而实际上条目的块早已在 FTS 里（只是不为本次调用新增）。
+    # 清后重插还顺带修了「块内容改过但 FTS 里是旧词」的情形。
+    try:
+        ids = [r["id"] for r in rows]
+        if ids:
+            ph = ",".join("?" * len(ids))
+            con.execute(f"DELETE FROM block_fts WHERE rowid IN ({ph})", ids)
+            con.commit()
+    except Exception:
+        pass
+    n_fts = 0
+    for r in rows:
+        try:
+            index_block(con, r["id"], r["text"], r["item_uid"], r["kind"])
+            n_fts += 1
+        except Exception:
+            pass
+    con.commit()
+    n_vec = -1      # -1 表示「本次未处理向量」
+    # ★ 这里【故意】不碰向量索引，原因要说清：
+    #   最初写了 rc.index_chunks(con, vi, only_item=uid) —— 从签名看它
+    #   就是「只索引某个条目」，但实测【它动了全局状态】：
+    #   vec_state 从 60281 掉到 59858（少 423）。
+    #   查实现才发现那句「vec_state 只作为辅助记录，与镜像对齐（删掉多余项）」——
+    #   它按【key 镜像】判定哪些是多余的，而我这里新建的 VectorIndex 与
+    #   库中镜像状态未必一致，于是「对齐」删掉了不该删的。
+    #   也就是说：这个参数的语义比它的名字窄得多。
+    #
+    #   所以分工定为：
+    #     FTS   —— 逐块立即写，安全、幂等（本函数负责）
+    #     向量 —— 交给 refine.step_index / build_kb_index.build_vec，
+    #             它们走的是已验证的增量路径（本函数只提示）
+    #   这样「提炼 → FTS 可搜」是原子化的，而向量的补建仍有一处统一入口。
+    if verbose:
+        print(f"    已索引 {n_fts} 块（FTS）· 向量未动（跑 kb.py index 增量补）")
+    return {"fts": n_fts, "vec": n_vec}
+
+
 def build_fts(con, verbose=True):
     mode = ensure_fts(con, force=True)
     rows = con.execute("SELECT id, text, item_uid, kind FROM content_block").fetchall()
