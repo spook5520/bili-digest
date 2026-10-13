@@ -630,8 +630,24 @@ def cmd_search(a):
         tip = [f"有用就回一句：kb.py pick <编号>"]
         if same > 1:
             tip.append(f"这个问题你问过 {same} 次")
-        if 0 < rows_n < 10:
-            tip.append(f"已攒 {rows_n} 条采纳，到 10 条就能看出排序问题在哪")
+        # 「5 条」是有依据的：《Introduction to Information Retrieval》(Manning
+        # et al., Cambridge 2008) 讲相关反馈的评估时明确说 ——
+        #   「Successful use of relevance feedback requires enough judged
+        #     documents, otherwise the process is unstable in that it may
+        #     drift away from the user's information need. Accordingly,
+        #     having at least five judged documents is recommended.」
+        # 也就是说：少于 5 条时，用它去改排序反而会【漂移离开用户的需求】。
+        # 而这里原本写的是「到 10 条」—— 那是我拍的数字，没有依据。
+        #
+        # 顺带记两条同一节里的结论（以后真要做反馈学习时会用到）：
+        #   · 「one round of feedback is often very useful. Two rounds is
+        #      sometimes marginally more useful」→ 一轮就够，别做多轮
+        #   · 评估反馈有个陷阱：在【全部文档】上评会作弊（已判相关的本来
+        #     就排高了），而在【残余集合】上评又可能比原查询还差 ——
+        #     所以最靠谱的评估是用户视角（用户多快找到相关文档）。
+        #     本项目 pick 记录的正是「用户采纳了哪条」，属于用户视角的信号。
+        if 0 < rows_n < 5:
+            tip.append(f"已攒 {rows_n} 条采纳（满 5 条才够用，见下方注释）")
         print(f"  · {' · '.join(tip)}")
         # 「感受」这条线索的入口提示。
         # 按 INTERACT 2025 那篇 Obsidian 案例核对「用户会怎么问」与

@@ -125,6 +125,58 @@ class TestInvariants(unittest.TestCase):
         if not ext:
             self.assertTrue(qry, "抽取侧空而查询侧也空 → 两者被合并了")
 
+    def test_lifecycle_saved_semantics(self):
+        """saved 的三值语义 —— 锁住「程度 vs 有无」这个已经出事三次的地方
+
+        背景：saved 原本是布尔（在收藏 = 1 / 不在 = 0），后来改成三值：
+            1.0  在收藏夹
+            0.3  手动入库（不在收藏夹）
+        而「消费者」三次没跟上：
+            ① factor_bool 把 0.3 读成 1.0（两个算分实现差 0.14）
+            ② 0 块条目的 has_raw 判据两处不同
+            ③ `if s["saved"]:` 在 0.3 之后恒为真 → discarded 分支永不进入
+               连带它后面的 competence-preserving 判据也永不生效
+
+        三次都是「不报错、只静默失效」—— 直接跑数据永远走不到那里
+        （库里最低分 0.206 > DISCARD 0.18 阈值），只能靠构造情形发现。
+        所以这条测试【构造】s 而不依赖库：
+          ① saved=1.0（明确在收藏）+ 低分 → 留 cache（不丢）
+          ② saved=0.3 + 低分 + 【高冗余】 → discarded（有替代才丢）
+          ③ saved=0.3 + 低分 + 【低冗余】 → cache（独特，保住）
+        第 ③ 条对应 Smyth & Keane (IJCAI 1995) 的 competence-preserving：
+        删案例的条件是「覆盖能力被取代」，而不是「分数低」。
+        """
+        import lifecycle as lc
+
+        def s_of(score, saved):
+            return {"score": score, "saved": saved, "marked": 0.0,
+                    "density": 0.0, "quality": 0.0, "freshness": 0.0,
+                    "source": 0.0, "blocked": False, "block_reason": "",
+                    "freshness_kind": "normal", "ttl": None}
+
+        low = 0.15      # < DISCARD_THRESHOLD
+        # ① 在收藏 → 不丢
+        t, r = lc._decide_tier(s_of(low, 1.0), None, True, "x",
+                               redundancy=50.0, red_threshold=6.0)
+        self.assertEqual(t, lc.TIER_CACHE, f"在收藏的不该被丢：{t} {r}")
+        # ② 手动入库 + 高冗余 → 丢
+        t, r = lc._decide_tier(s_of(low, 0.3), None, True, "x",
+                               redundancy=50.0, red_threshold=6.0)
+        self.assertEqual(t, lc.TIER_DISCARDED, f"有替代的低分该丢：{t} {r}")
+        self.assertIn("redundant", r)
+        # ③ 手动入库 + 低冗余 → 留（这是 competence-preserving 保下来的）
+        t, r = lc._decide_tier(s_of(low, 0.3), None, True, "x",
+                               redundancy=0.0, red_threshold=6.0)
+        self.assertEqual(t, lc.TIER_CACHE, f"独特的不该被丢：{t} {r}")
+        self.assertIn("unique", r)
+        # ④ 回归：saved=0.3 必须【不等于】「有意图」——
+        #    这条正是第三次事故的守卫：若谁把判据改回 `if s["saved"]`，
+        #    ② 会变回 cache，这条测试立刻红。
+        t2, _ = lc._decide_tier(s_of(low, 0.3), None, True, "x",
+                                redundancy=99.0, red_threshold=1.0)
+        self.assertNotEqual(t2, lc.TIER_CACHE,
+                            "saved=0.3 被当成了「有意图」→ 判据退回了 `if s['saved']`")
+
     def test_louvain_aggregate_preserves_modularity(self):
         """聚合（阶段二）不该改变模块度 —— Louvain 阶段二正确的必要条件
 
