@@ -113,12 +113,24 @@ def build_vec(con, verbose=True, batch=64, dtype="f32", rebuild=False):
     会出现重复编码或漏编码。现在统一到 index_chunks。
 
     rebuild=False（默认）：增量，只编码不在 key 镜像里的块。
-      为什么默认增量：全量编码耗时与总块数成正比（实测 38058 块 257 秒），
+      为什么默认增量：全量编码耗时与总块数成正比（实测 60281 块 647 秒），
       而日常新增往往只有几百到几千块。曾因为默认值写在函数签名上
       （rebuild=True）而误以为「增量逻辑不生效」—— 代码在，但从没执行。
-    被删除的块会在索引里留下孤儿向量，但检索时按 block_id 回查库、
-    查不到就跳过（见 rag_core.hybrid），所以无害，只占些空间；
-    rebuild=True 可回收。
+
+    ★ 孤儿向量【不是「无害」】—— 这里原本写的是「检索时按 block_id 回查库、
+      查不到就跳过，所以无害，只占些空间」。功能上确实不会返回错误结果，
+      但实测它对【召回】有实质影响：
+
+          索引 66409 条（孤儿 6128，占 9.2%）→ 清空重建为 60281 条
+            Recall@1   87.5% → 90.0%   (+2.5pt)
+            Recall@10  87.7% → 90.8%   (+3.0pt)
+            Recall@50  90.7% → 97.1%   (+6.5pt)
+
+      原因：usearch 是图索引，孤儿向量仍参与建图 ——
+      它们占据了邻居位、把搜索引向不存在的 key，等于在图上多了死路。
+      所以孤儿该定期回收：`kb.py index --rebuild`（清空重建，6 万块约 11 分钟）。
+      check_index --fix 【不做这件事】（它只重建 FTS 与对齐 vec_state），
+      所以必须有一个显式入口 —— 这也是加 --rebuild 的原因。
     """
     import rag_core as rc
     vi = rc.VectorIndex(VEC, dtype=dtype, rebuild=rebuild)

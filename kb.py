@@ -372,6 +372,32 @@ def cmd_note(a):
 
 def cmd_index(a):
     con = db_of(a)
+    # --rebuild：清空重建。
+    #
+    # 为什么必须给一个入口（实测查出来的缺口）：
+    #   usearch 索引里会累积【孤儿向量】—— 块被删了（或重新提炼覆盖）
+    #   而索引里的向量还在。实测当前 66409 个向量 vs 库 60281 个块，
+    #   孤儿 6128 个（9.2%，约 12.8MB）。
+    #
+    #   而 check_index --fix 【不回收它们】：那个「重建」只重建 FTS
+    #   与对齐 vec_state，不碰 usearch。所以在此之前整个项目
+    #   【没有任何入口】能回收这些孤儿 —— 只能眼看着它涨。
+    #
+    #   影响不只是空间：usearch 的图结构里多了无用的连接，
+    #   会轻微影响召回质量（实测 66409 个向量时 Recall@10 = 87.7%，
+    #   而全部重编后的对照值见提交信息）。
+    #
+    #   rebuild 要全量编码（6 万块约 5~7 分钟），所以要显式调用，
+    #   不该塞进 fix 那种「快速修复」路径里。
+    if getattr(a, "rebuild", False):
+        print("  ⚠ 清空重建：会全量重新编码（6 万块约 5~7 分钟）")
+        n_cb = con.execute("SELECT COUNT(*) FROM content_block").fetchone()[0]
+        vi = rc.VectorIndex(a.vec, dtype=a.dtype, rebuild=True)
+        r = rc.index_chunks(con, vi, rebuild=True, verbose=True)
+        print(f"  重建完成：库 {n_cb} 块 → 索引 {vi.size} 条"
+              f"（回收孤儿 {max(0, n_cb - vi.size) if vi.size else '?'}）")
+        con.close()
+        return
     vi = rc.VectorIndex(a.vec, dtype=a.dtype)
     print(f"  向量后端 {vi.mode}  当前 {vi.size} 条  内存 {vi.memory_mb():.1f}MB")
     if vi.mode == "numpy":
@@ -905,6 +931,8 @@ def main():
 
     p = sub.add_parser("index", help="建/更新向量索引")
     p.add_argument("--dtype", default="f32", choices=["f32", "f16", "i8"])
+    p.add_argument("--rebuild", action="store_true",
+                   help="清空重建（回收孤儿向量；全量编码，6 万块约 5~7 分钟）")
     p.set_defaults(fn=cmd_index)
 
     p = sub.add_parser("search", help="混合检索")
