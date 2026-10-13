@@ -682,8 +682,17 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
 
         # 近期加权：recency=0 时完全不启用（保持 RRF 原始行为）
         # recency>0 时按半衰期插值，0.5 表示新旧各占一半权重
+        #
+        # ★ 这里原本写的是 `_tp.recency_weight(ts)`，而 ts 【从未定义】——
+        #   也就是说 recency 这条路一走就 NameError。它此前没被触发过，
+        #   因为默认 recency=0.0（短路掉了），而没人试过传正值。
+        #   我是在写评估工具、想用 recency 扰动做「多路入池」时才撞上的。
+        #   修：从行里取时间戳，按 time_field 选字段（与 since/until 的
+        #   过滤字段保持一致，否则「按发布时间过滤、按收藏时间加权」会自相矛盾）。
         rw = 1.0
         if recency > 0:
+            ts = (row["saved_at"] if time_field == "saved_at"
+                  else row["published_at"])
             rw = (1.0 - recency) + recency * _tp.recency_weight(ts)
 
         out.append({

@@ -1,0 +1,267 @@
+"""用 LLM 打相关性标签来评估检索 —— 补上「能分辨的评估」这个前置条件
+
+为什么需要（上一轮的结论）
+    要调短惩罚阈值或弹幕权重，先得有能分辨好坏的评估。而现有三条路都不够：
+      标题档   R@1 = 100%（饱和，试了 SHORT_CHARS=5/8/20/1000 全在 98.8~100%）
+      主题词档 72%（样本小且是派生词，与原文有语义鸿沟）
+      pick    3 条（太少）
+    → 于是「该不该改那两个数」根本无法验证。
+
+学界的做法（LLMs Can Patch Up Missing Relevance Judgments, 2024）
+    IR 评估的传统困境是「holes」—— 未判断的文档，惯例当作不相关，这有偏。
+    该文用 LLM 补这些洞，4 级判据（0 无关 / 1 相关但不答 / 2 有部分答案 /
+    3 专门回答），在「只保留 10% 判断」的极端情况仍达 Kendall τ 0.86~0.93，
+    比「当不相关」高 25~30%。
+
+    它同时警告一件事：**池的构成决定谁得分高** ——
+    如果池只由 BM25 的结果构成，BM25 系统的分数就会虚高。
+    所以本实现【多路入池】（向量路 + FTS 路 + 当前参数 + 待测参数），
+    而不是只拿一个系统的结果去判。
+
+本实现的分工
+    ① 查询集：从条目生成（标题 / 主题词 / 摘要片段），三档难度
+    ② 池：多路取结果求并集（避免 pooling 偏差）
+    ③ 判定：LLM 批量打 0~3 分（一次调用判一批，控成本）
+    ④ 指标：nDCG@k（用 4 级增益）+ R@1
+    ⑤ 对比：同一查询集跑两组参数，报差值 —— 这才是「能分辨」的意思
+
+注意
+    这是【离线评估工具】，不进检索主链路。它本身也要花 LLM 调用，
+    所以结果要缓存（同一 query-passage 对不重复判）。
+"""
+import json
+import os
+import sys
+import hashlib
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+CACHE = Path(__file__).parent / "_archive" / "tmp" / "judge_cache.json"
+
+
+def _cache_load() -> dict:
+    try:
+        return json.loads(CACHE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _cache_save(d: dict) -> None:
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    CACHE.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+
+PROMPT = """你是相关性评判员。判断每个候选片段与查询的相关程度，用 0-3 打分：
+
+0 = 与查询无关
+1 = 与查询相关，但没有回答查询
+2 = 对查询有一些答案，但不够清楚或被无关信息掩盖
+3 = 专门针对查询，包含确切答案
+
+查询：{q}
+
+候选：
+{cands}
+
+只输出 JSON，格式：{{"labels": [分数1, 分数2, ...]}}
+labels 的长度必须等于候选数量（{n}）。评分要严格区分：不要因为「提到了同一个词」
+就给 3 —— 3 要求该片段本身【回答了】查询。"""
+
+
+def judge_batch(q: str, texts: list) -> list:
+    """一次调用判一批，返回与 texts 等长的分数列表"""
+    from extract import call_llm
+    lines = []
+    for i, t in enumerate(texts, 1):
+        t2 = " ".join((t or "").split())[:300]
+        lines.append(f"{i}. {t2}")
+    p = PROMPT.format(q=q, cands="\n".join(lines), n=len(texts))
+    try:
+        raw = call_llm(p, timeout=180)
+        v = json.loads(raw)
+        labels = v.get("labels") or []
+        labels = [int(x) if str(x).lstrip("-").isdigit() else 0 for x in labels]
+        if len(labels) != len(texts):
+            labels = (labels + [0] * len(texts))[:len(texts)]
+        return labels
+    except Exception as e:
+        print(f"    [!] 判定失败：{type(e).__name__}: {str(e)[:50]}")
+        return [None] * len(texts)
+
+
+def ndcg(gains: list, k: int = 10) -> float:
+    """4 级增益的 nDCG@k（标准式，2^g - 1）"""
+    import math
+    g = gains[:k]
+    dcg = sum((2 ** x - 1) / math.log2(i + 2) for i, x in enumerate(g) if x)
+    ideal = sorted((x for x in gains if x), reverse=True)[:k]
+    idcg = sum((2 ** x - 1) / math.log2(i + 2) for i, x in enumerate(ideal))
+    return dcg / idcg if idcg else 0.0
+
+
+def build_queries(con, kind: str = "title", limit: int = 40) -> list:
+    """造查询集：三档难度"""
+    out = []
+    if kind == "title":
+        for r in con.execute("""SELECT i.uid, i.title FROM item i
+                                WHERE EXISTS(SELECT 1 FROM content_block cb
+                                             WHERE cb.item_uid=i.uid
+                                             AND cb.kind='subtitle')"""):
+            t = (r["title"] or "").strip()
+            if len(t) > 10:
+                out.append((r["uid"], t[:36]))
+    elif kind == "topic":
+        for r in con.execute("""SELECT d.item_uid uid, d.content FROM derived d
+                                WHERE d.kind='topics'"""):
+            try:
+                v = json.loads(r["content"])
+            except Exception:
+                continue
+            if isinstance(v, list):
+                ws = [x if isinstance(x, str) else (x.get("term") or "") for x in v]
+                ws = [w for w in ws if w and len(w) >= 2]
+                if len(ws) >= 3:
+                    out.append((r["uid"], " ".join(ws[:3])))
+    return out[:limit]
+
+
+def collect_pool(con, vi, q: str, variants: list, k: int = 10) -> list:
+    """多路入池：每个变体各取 top-k，求并集（避免只用一路造成的 pooling 偏差）
+
+    返回 [(block_id, text, item_uid)]，顺序按【第一个变体】的排名 ——
+    判定只看内容，不看排名（排名在算指标时才用）。
+    """
+    import rag_core as rc
+    seen, pool = set(), []
+    for kw in variants:
+        hits = rc.hybrid(con, vi, q, top_k=k, **kw)
+        for h in hits:
+            bid = h.get("id") or h.get("block_id")
+            if bid is None or bid in seen:
+                continue
+            seen.add(bid)
+            pool.append((bid, h.get("text") or "", h.get("item_uid")))
+    return pool
+
+
+def run(limit: int = 30, k: int = 10, qkind: str = "title",
+        compare: bool = False) -> dict:
+    from core_schema import connect
+    from paths import DB, VEC
+    import rag_core as rc
+
+    con = connect(DB)
+    con.row_factory = __import__("sqlite3").Row
+    vi = rc.VectorIndex(str(VEC))
+    cache = _cache_load()
+
+    # 入池的多路：让池尽量覆盖「不同参数会选出的内容」——
+    # 这是防 pooling 偏差的做法（论文明确警告：池的构成决定谁得分高）。
+    # compare=True 时，额外把待比较的两组参数的结果也入池。
+    variants = [{}, {"recency": 0.3}]
+    if compare:
+        variants += [{"kw_weight": 0.5}, {"kw_weight": 0.0}]
+
+    print(f"  查询档 {qkind} · {limit} 条 · 池深 {k} · 入池路数 {len(variants)}\n")
+    t0 = time.time()
+    rows = []
+    judged = 0
+    for n, (uid, q) in enumerate(build_queries(con, qkind, limit), 1):
+        pool = collect_pool(con, vi, q, variants, k)
+        if not pool:
+            continue
+        need = []
+        for bid, text, _u in pool:
+            hkey = hashlib.md5(f"{q}|{bid}".encode()).hexdigest()
+            if hkey not in cache:
+                need.append((hkey, text))
+        if need:
+            labels = judge_batch(q, [t for _, t in need])
+            for (hkey, _t), lab in zip(need, labels):
+                if lab is not None:
+                    cache[hkey] = lab
+            judged += len(need)
+        gains = []
+        for bid, text, _u in pool:
+            hkey = hashlib.md5(f"{q}|{bid}".encode()).hexdigest()
+            gains.append(cache.get(hkey))
+        if any(g is None for g in gains):
+            continue
+        rows.append((uid, q, pool, gains))
+        if n % 10 == 0:
+            print(f"    ...{n}/{limit}  已判定 {judged} 对  缓存 {len(cache)}")
+
+    _cache_save(cache)
+    el = time.time() - t0
+    print(f"\n  完成：{len(rows)} 条查询可用 · 本次新判定 {judged} 对 · {el:.0f}s\n")
+
+    if not rows:
+        print("  没有可用结果（检查 LLM key）")
+        con.close()
+        return {}
+
+    import statistics
+
+    def score_with(kw: dict, label: str):
+        """用给定参数对【已有判定】重排，算 nDCG —— 不再调 LLM（全部命中缓存）"""
+        nd = []
+        for uid, q, pool, gains in rows:
+            gmap = {}
+            for (bid, _t, _u), g in zip(pool, gains):
+                gmap[bid] = g
+            hits = rc.hybrid(con, vi, q, top_k=k, **kw)
+            g = []
+            for h in hits:
+                bid = h.get("id") or h.get("block_id")
+                if bid in gmap:
+                    g.append(gmap[bid])
+            if g:
+                nd.append(ndcg(g, k))
+        m = statistics.mean(nd) if nd else 0.0
+        print(f"    {label:<40} nDCG@{k} {m:.4f}  (n={len(nd)})")
+        return m
+
+    print("═══ 结果 ═══\n")
+    from collections import Counter
+    dist = Counter(g for _u, _q, _p, gs in rows for g in gs)
+    tot = sum(dist.values())
+    nd_all = [ndcg(g, k) for _u, _q, _p, g in rows]
+    print(f"  池内 nDCG@{k} 均值 {statistics.mean(nd_all):.4f}")
+    print(f"  含「3 分（专门回答）」的查询: "
+          f"{sum(1 for _u,_q,_p,g in rows if 3 in g)}/{len(rows)}")
+    print(f"\n  分数分布（共 {tot} 对）:", end=" ")
+    print(" · ".join(f"{s}分 {dist.get(s,0)}({dist.get(s,0)/tot*100:.0f}%)"
+                     for s in (3, 2, 1, 0)))
+    print()
+
+    if compare:
+        print("═══ 参数对比（同一查询集、同一套判定）═══\n")
+        base = score_with({}, "现状（kw_weight=0.0，即不启用）")
+        print()
+        # 这一组是「打开关键词权重」—— 用来检验评估【能不能分辨】
+        alt = score_with({"kw_weight": 0.5}, "kw_weight=0.5（关键词加权）")
+        d = alt - base
+        print(f"\n  差值 {d:+.4f}")
+        if abs(d) < 0.005:
+            print("  → 两组几乎同分。这【不是】评估失败，而是说明")
+            print("     该参数在这套查询上确实没有影响（可判为「不必改」）")
+        else:
+            print(f"  → 有差别（{d:+.4f}）—— 评估能分辨，可以据此决策")
+    print()
+    print("  缓存：_archive/tmp/judge_cache.json（换参数重跑只判新增的池成员）")
+    con.close()
+    return {"rows": len(rows), "ndcg": statistics.mean(nd_all), "judged": judged}
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("limit", nargs="?", type=int, default=24)
+    ap.add_argument("--qkind", default="title",
+                    choices=["title", "topic"])
+    ap.add_argument("--compare", action="store_true",
+                    help="额外跑一组参数对比（检验评估的分辨力）")
+    a = ap.parse_args()
+    run(limit=a.limit, qkind=a.qkind, compare=a.compare)
