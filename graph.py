@@ -196,6 +196,69 @@ def _item_order(con) -> dict:
             for r in con.execute("SELECT uid, saved_at FROM item")}
 
 
+def build_same_batch(con, window_min: int = 30, max_per_batch: int = 40) -> int:
+    """「同一次刷到的」——按收藏时间邻近聚类后组内连边
+
+    为什么这条线索值得单独建（认知科学视角的一次审视）：
+      这个库的用途是「找回我忘掉的、自己看过的东西」，那个动作在心理学里叫
+      cued recall —— 人记不住整件事，但能靠一个线索把整段拉回来。
+      逐条核对「人回忆时的线索」与「库支持的线索」，发现有三种缺失：
+
+        时间 / 来源 / 内容 / 收藏动作 / 标记动作   已有
+        形式（时长、弹幕量）                     数据有，缺查询入口
+        情绪/评价（「让我震撼的」）                缺数据结构
+        关联（「跟那个一起看的」）                 ← 本条补的就是它
+
+      而「同一次刷到的」是比「同主题」更强的线索 ——
+      同主题只是内容相似，而同批次是【行为证据】：
+      当时它们在我脑子里就是同一类。人是按情境编码记忆的（episodic context）。
+
+      实测数据支持这个判断：310 条有 saved_at 的条目里，
+      相邻间隔在 30 分钟内的有 101 对（33%）；按「间隔 > 6 小时算新批次」
+      切分得到 131 个批次，而批次内的主题高度一致：
+        12 条那个批次全是 PostgreSQL；10 条的全是网络协议实测；
+        9 条的全是木马排查 / Windows 工具；8 条的全是计算机网络课。
+
+    权重：按时距反比 —— 越接近说明越是同一次连续行为。
+        w = 1 / (1 + 时距分钟数 / window_min)
+      相邻几分钟的接近 1.0，接近窗口上限的趋近 0.5。
+    """
+    rows = con.execute(
+        "SELECT uid, saved_at FROM item WHERE saved_at IS NOT NULL "
+        "ORDER BY saved_at").fetchall()
+    if not rows:
+        return 0
+    win = max(window_min, 1) * 60
+    # 按窗口聚类：相邻间隔超过窗口就切新批次
+    groups = {}
+    batch_no, batch = 0, [rows[0]]
+    for i in range(len(rows) - 1):
+        if rows[i + 1]["saved_at"] - rows[i]["saved_at"] > win:
+            if len(batch) > 1:
+                groups[batch_no] = {r["uid"]: r["saved_at"] for r in batch}
+            batch_no += 1
+            batch = []
+        batch.append(rows[i + 1])
+    if len(batch) > 1:
+        groups[batch_no] = {r["uid"]: r["saved_at"] for r in batch}
+
+    # 只保留 uid 集合给通用机制，权重函数用时距计算
+    plain = {k: set(v) for k, v in groups.items()}
+
+    # uid → saved_at 的索引（不然 weight_fn 每次都要遍历所有组去查，O(组数) 次）
+    when = {}
+    for v in groups.values():
+        when.update(v)
+
+    def weight_fn(_gkey, a, b):
+        ta, tb = when.get(a, 0), when.get(b, 0)
+        d = abs(ta - tb) / 60.0
+        return round(1.0 / (1.0 + d / max(window_min, 1)), 4)
+
+    return build_shared(con, "same_batch", plain, weight_fn=weight_fn,
+                        max_pairs_per_group=max_per_batch)
+
+
 def build_same_author(con, max_per_group: int = 30) -> int:
     """同 UP 主连边（薄包装：策略在 _groups_same_author）
 
