@@ -203,13 +203,61 @@ class Chain:
             total_new += n
         return total_new
 
+    def _priority(self, bv: str) -> float:
+        """展开优先级 —— 越可能带来新线索的越高
+
+        为什么需要它（这是从「盲目搜索」改成「最佳优先」的那一步）：
+          expand_unexpanded 原本取 todo[:limit]，而 todo 的顺序是
+          self.seen 的【插入顺序】（= 发现顺序）——
+          即「先发现的先展开」，与「谁更可能带来新东西」无关。
+
+          为什么这会有损失：展开的预算是有限的（受 --budget 约束）。
+          如果 5 个候选都来自【同一个已知作者】，展开它们只是把同一作者的
+          视频再列一遍，不会抽出新线索；而如果其中有 1 个来自未知作者，
+          展开它能带出一条全新的线索链。盲目顺序无法区分这两种情况。
+
+        怎么估（全部用本地已有状态，不额外出网）
+          作者是新的  +10  展开它能抽出新作者线索 —— 这是链式发现的燃料
+          无作者字段  +5   连署名都没抽到，展开才知道是谁
+          标题句式命中 +3  它属于目标选题（与种子同类）
+          来源数         +n  被多个渠道提到 → 越核心（同一次搜索里重复出现也算）
+
+        ★「作者是新的」的判据要看【该作者下的候选条数】——
+          不能用 `a not in self.authors`：add() 里就会
+          `self.authors[author].add(bvid)`，所以 authors 里必然已有它，
+          那个条件永远为 False（实测：一个全新的作者得分与已知作者一样，
+          +10 从未生效）。
+          改用 len(self.authors[a]) <= 1：该作者只对应这一条 →
+          说明是本次刚发现的新作者；>1 说明已有多条，属已知。
+        """
+        rec = self.seen.get(bv) or {}
+        score = 0.0
+        a = rec.get("author")
+        if a:
+            if len(self.authors.get(a, ())) <= 1:
+                score += 10.0        # 仅此一条 → 新作者
+            else:
+                score += 0.0         # 已有多条 → 已知作者，展开收益低
+        else:
+            score += 5.0
+        if rec.get("title_hit"):
+            score += 3.0
+        score += float(len(rec.get("sources") or ()))
+        return score
+
     def expand_unexpanded(self, limit: int = 5):
         """给「标题命中选题句式」的候选补元数据 —— 从中抽新的原作者线索
 
         这一步是「触类旁通」的关键：候选自己也可能带着新作者的署名。
+
+        ★ 顺序：按 _priority 降序（最佳优先），不再按发现顺序。
+          实测价值见 _priority 的说明 —— 在预算受限时，
+          优先展开「可能带来新线索」的候选比「先到先得」更有产出。
+          排除了已展开的与【展开过又没带出新作者】的（后者重排到头里也是浪费）。
         """
         todo = [bv for bv, r in self.seen.items()
                 if bv not in self.expanded and r["title_hit"]]
+        todo.sort(key=lambda bv: -self._priority(bv))
         for bv in todo[:limit]:
             if self.calls >= self.budget:
                 break
