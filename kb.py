@@ -451,6 +451,24 @@ def cmd_search(a):
 
     gran = getattr(a, "granularity", "block")
 
+    # ── 段级：把召回限定在【语义段】上 ──
+    #
+    # 为什么加这一档（依据 Visual Agentic Memory, arXiv 2605.16481）：
+    #   它的核心论点是「Embeddings alone are insufficient for episodic
+    #   retrieval over long timelines」，解法是把记忆分成两条通路 ——
+    #   事件摘要走【情境检索】，原始观测走【检视】，两者共享时间元数据。
+    #
+    #   对照本项目：我有「条目级摘要」（summary，太粗）与「块」（seg 原文、
+    #   字幕行、弹幕，太细），中间那层【段】虽然在库里有（729 条 subtitle_seg），
+    #   也能作为普通块被召回，但【没有段级的检索入口】——
+    #   于是用户问「哪一段讲了 X」时，返回的是零散的字幕行与弹幕，
+    #   而不是那一段本身。这正是 VAM 说的「时间通路」缺失。
+    #
+    #   实现上它不需要新链路：段就是块，只是把 kinds 限定住。
+    seg_mode = (gran == "seg")
+    if seg_mode:
+        gran = "block"
+
     # ── 条目级 / 主题级：走统一检索入口（retrieve.py）──
     # 概念上粒度不是「另一种检索器」，而是「召回后如何聚合」；
     # 这里把两种链路的块级召回结果交给 retrieve 做聚合。
@@ -535,8 +553,13 @@ def cmd_search(a):
     if not vi.size:
         raise SystemExit("向量索引为空，先跑 `kb.py index`")
     k = rc.auto_top_k(a.query, a.top_k) if a.auto_k else a.top_k
+    # 段级（-g seg）：只召回语义段。用 kinds 限定即可 ——
+    # 段就是块，只是要把「字幕行 / 弹幕 / 评论」排除在外，
+    # 这样返回的才是「那一段」，而不是围绕它的零散碎片。
+    _kinds = ["subtitle_seg"] if seg_mode else (
+        a.kinds.split(",") if a.kinds else None)
     hits = rc.hybrid(con, vi, a.query, top_k=k,
-                     item_filter=a.uid, kinds=a.kinds.split(",") if a.kinds else None,
+                     item_filter=a.uid, kinds=_kinds,
                      since=a.since, until=a.until,
                      time_field=a.time_field, recency=a.recency,
                      min_duration=a.min_duration, max_duration=a.max_duration,
@@ -1003,7 +1026,7 @@ def main():
                    help="分区检索：按块间独立度分组（段落/短句/字幕行），"
                         "各自归一化后融合。推荐用于话题型查询")
     p.add_argument("--granularity", "-g", default="block",
-                   choices=["block", "item", "topic"],
+                   choices=["block", "seg", "item", "topic"],
                    help="结果粒度：block=哪句话（默认）/ item=哪个视频（自动聚合+附摘要）"
                         "/ topic=按主题归组")
     p.add_argument("--show-source", action="store_true", help="显示来源视频")
