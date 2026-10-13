@@ -83,6 +83,27 @@ LITERAL_BOOST = 2.0
 SHORT_CHARS = 12
 SHORT_PENALTY = 0.55
 
+# KIND_WEIGHT  按来源给内容分层权重。
+#
+# 实测依据（对照实验：现状 / 弹幕降权 / 排除弹幕，6 条查询）：
+#   content_block 的分布是 danmaku 42821(71%) / comment 13836(23%) /
+#   subtitle+subtitle_seg 3035(5%) —— 弹幕在数量上占绝对多数。
+#   但 5/6 的查询三种模式结果完全一致，只有一条变了：
+#     「光刻机的光源是怎么造出来的」现状 top1 = 弹幕「出息了，我来学造光刻机了」，
+#     降权后 top1 = audience「有观众认为光刻机与空间站一样…」（相关）。
+#   也就是说，弹幕干扰不是普遍问题，而是【在字幕稀缺的条目上】才发作：
+#   那期字幕少，弹幕的数量优势就压过了内容的密度优势。
+#
+# 所以这不是「删掉弹幕」（弹幕有它不可替代的信息 —— 如「15分20秒」这种
+# 定位、以及观众反应本身），而是【按来源的证明力分层】：
+#   内容（字幕/提炼产物）> 评论 > 弹幕
+# 弹幕是「观众对内容的反应」，评论是「观众较完整的表达」，
+# 两者都不该与内容本身平权。
+KIND_WEIGHT = {
+    "danmaku": 0.45,
+    "comment": 0.85,
+}
+
 # 默认返回条数
 DEFAULT_TOP_K = 8
 
@@ -539,6 +560,9 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
         text_len = len((row["text"] or "").strip())
         sw = SHORT_PENALTY if text_len < SHORT_CHARS else 1.0
 
+        # 来源分层权重（弹幕 < 评论 < 内容）—— 见 KIND_WEIGHT 的说明
+        kw = KIND_WEIGHT.get(row["kind"], 1.0)
+
         # 近期加权：recency=0 时完全不启用（保持 RRF 原始行为）
         # recency>0 时按半衰期插值，0.5 表示新旧各占一半权重
         rw = 1.0
@@ -552,7 +576,7 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
             "title": row["title"], "url": row["url"], "item_id": row["item_id"],
             "platform": row["platform"], "uploader": row["author_name"],
             "saved_at": row["saved_at"], "published_at": row["published_at"],
-            "score": sc * boost * rw * sw,
+            "score": sc * boost * rw * sw * kw,
         })
     out.sort(key=lambda x: -x["score"])
     return out[:top_k]
