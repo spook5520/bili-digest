@@ -104,6 +104,45 @@ KIND_WEIGHT = {
     "comment": 0.85,
 }
 
+
+def cliff(hits: list, min_ratio: float = 0.6, min_keep: int = 2) -> dict:
+    """相关度断崖：找分数排序里的「骤降点」
+
+    为什么用【相邻比值】而不是绝对分数差（一次失败的经验）：
+      assess.py 曾想做「检索质量自评估」，用分数落差 / 覆盖度 / 来源集中度
+      三个信号，实测全线失效。根因是它依赖【绝对相似度】——
+      而中文任意两段文本的余弦相似度都在 0.7~0.9，绝对值没有判别力。
+      相邻比值是【尺度无关】的：不管整体分数高还是低，
+      「第 1 条比第 2 条高一倍」这件事本身就有意义。
+      同一个目标换个可比量，就成了。
+
+    实测 8 条查询的断崖分布：
+      强断崖（比值 0.35~0.48）落在第 2 条后 —— 有【一条突出的结果】
+      弱断崖（比值 0.86~0.87）落在第 3/6 条后 —— 分数齐平
+    → 断崖同时是【两个信号】：
+
+      ① 截断依据  强断崖之后的结果基本是填充，多给一条就是多收一次注意力费
+                  （固定返 8 条是价格不敏感的：不管结果多好都让你扫 8 条）
+      ② 不确定提示  没有断崖（全齐平）说明【库里可能没有真正相关的】——
+                  这是 assess 想做的事，用比值做到了
+
+    返回 {"cut": 建议保留条数, "ratio": 断崖比值, "flat": 是否齐平}
+    """
+    if len(hits) < 2:
+        return {"cut": len(hits), "ratio": None, "flat": True}
+    ss = [(h.get("score") or 0) for h in hits]
+    ratios = []
+    for i in range(len(ss) - 1):
+        ratios.append((ss[i + 1] / ss[i]) if ss[i] else 1.0)
+    mi = min(range(len(ratios)), key=lambda i: ratios[i])
+    r = ratios[mi]
+    # 齐平：最小的相邻比值都不低 → 没有突出的，也没有断层
+    flat = r >= 0.85
+    cut = len(hits)
+    if r < min_ratio:
+        cut = max(mi + 1, min_keep)          # 断崖处截断（保底 min_keep 条）
+    return {"cut": cut, "ratio": round(r, 3), "flat": flat}
+
 # 默认返回条数
 DEFAULT_TOP_K = 8
 

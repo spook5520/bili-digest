@@ -393,7 +393,8 @@ def cmd_search(a):
             kw["time_field"] = a.time_field
         hits = rv.retrieve(con, vi, a.query, granularity=gran, top_k=a.top_k,
                            mode=mode, model=model, **kw)
-        print(f"  {gran} 粒度 命中 {len(hits)} 条（链路 {mode}）\n")
+        print(f"  {gran} 粒度 命中 {len(hits)} 条（链路 {mode}）")
+        print()
         _log_search(con, a, hits, mode, gran, _t0,
                     top_uid=(hits[0].get("item_uid") if hits else None))
         for i, h in enumerate(hits, 1):
@@ -463,7 +464,24 @@ def cmd_search(a):
     if a.recency:
         tinfo += f"  近期加权 {a.recency}"
     print(f"  混合检索 命中 {len(hits)} 条（top-k={k}"
-          f"{'，自适应' if a.auto_k else ''}）{tinfo}\n")
+          f"{'，自适应' if a.auto_k else ''}）{tinfo}")
+    # 断崖提示 —— 把「注意力成本」与「结果分布」说清楚。
+    #
+    # ★ 措辞必须只描述分布、不断言结论（这是实测踩出来的）：
+    #   「齐平」有两种成因，而只看比值【分不清】：
+    #     多条都相关（如「Frida hook 怎么用」——3 条字幕都讲这件事，分数自然接近）
+    #     都不相关（分数也接近，但那是噪声齐平）
+    #   最初我把齐平直接写成「库里可能没有真正相关的」—— 实测立刻误报：
+    #   Frida 那条明明命中 3 条高度相关的字幕，却被判「可能没有」。
+    #   所以我只说「没有明显优劣，需要你自己判断」，把结论留给看得见内容的人。
+    _cl = rc.cliff(hits)
+    if _cl["flat"]:
+        print(f"  · 结果分数齐平（最小相邻比值 {_cl['ratio']}）——"
+              f"没有哪条明显突出，请自己看内容判断")
+    elif _cl["cut"] < len(hits):
+        print(f"  ↓ 第 {_cl['cut']} 条之后有断层（比值 {_cl['ratio']}）——"
+              f"再往后的 {len(hits) - _cl['cut']} 条多半是填充")
+    print()
     _log_search(con, a, hits, "hybrid", "block", _t0,
                 top_uid=(hits[0].get("item_uid") if hits else None))
     for i, h in enumerate(hits, 1):
