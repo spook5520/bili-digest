@@ -244,6 +244,37 @@ def synthesize(con, kind: str = "report", tier: str = "knowledge",
         VALUES(?,?,?,?,?,?)
     """, (kind, scope, json.dumps(j, ensure_ascii=False),
           json.dumps(sorted(used)), info.split("|", 1)[1], now_sec()))
+
+    # 「待验证问题」额外落进 open_question 表 —— 实现 annotate.py 里那句注释
+    # 承诺的路径（「由 synthesize --questions 产出，人可标记已解决」）。
+    #
+    # 此前那条路径没接上：synthesize 只写 synthesis 表，open_question 一直是空的。
+    # 两张表的职责其实不同，都该留：
+    #   synthesis     某一次综述的【快照】（kind/scope/created_at，看历史用）
+    #   open_question 【问题池】—— 带 status(open/answered/dropped)，
+    #                  能追踪「这个问题后来解决了没有」，而这恰恰是它存在的理由：
+    #                  一次综述产出的问题，价值在于之后能被一条条划掉。
+    # 若只留快照，问题会散在各次综述的 JSON 里，无法聚合也无法追踪。
+    if kind == "questions":
+        items = j if isinstance(j, list) else (j.get("questions") or [])
+        try:
+            import annotate
+            annotate.ensure_table(con)
+        except Exception:
+            pass
+        n_new = 0
+        for it in items:
+            q = (it.get("question") if isinstance(it, dict) else str(it) or "").strip()
+            if not q:
+                continue
+            how = it.get("why") if isinstance(it, dict) else None
+            # UNIQUE(question)：同一个问题重复出现时不重复入库（幂等）
+            cur = con.execute(
+                "INSERT OR IGNORE INTO open_question(item_uid,question,how,status,"
+                "created_at) VALUES(?,?,?,?,?)", (None, q, how, "open", now_sec()))
+            n_new += cur.rowcount
+        if n_new:
+            j["_new_questions"] = n_new
     con.commit()
     j["_sources"] = sorted(used)
     return j

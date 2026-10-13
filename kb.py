@@ -147,6 +147,52 @@ def cmd_retier(a):
     con.close()
 
 
+def cmd_question(a):
+    """待验证问题的池子 —— 由 `kb.py synth --questions` 产出，人来标记已解决
+
+    为什么该有独立入口（一次博弈论审视的结论）：
+      审视「哪些机制输入为零」时发现 open_question 一直是空的。
+      查原因：annotate.py 的注释写着「由 synthesize --questions 产出」，
+      但 synthesize 实际只写 synthesis 表 —— 承诺的路径没接上，成了死表。
+      三种「零输入」的原因不同，解法也不同：
+        open_question  【没有入口】→ 补入口（本条）
+        blocklist      有入口但没用 → 那是选择，不是缺陷
+        mark           刚建 → 等积累
+    """
+    con = db_of(a)
+    import annotate
+    annotate.ensure_table(con)
+
+    if a.resolve or a.drop:
+        qid = a.resolve or a.drop
+        st = "answered" if a.resolve else "dropped"
+        cur = con.execute("UPDATE open_question SET status=? WHERE id=?", (st, qid))
+        con.commit()
+        if cur.rowcount:
+            print(f"  ✓ 问题 #{qid} → {st}")
+        else:
+            print(f"  没有 #{qid}")
+        con.close()
+        return
+
+    rows = con.execute("""SELECT id,question,how,status,created_at FROM open_question
+                          ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, id""").fetchall()
+    if not rows:
+        print("  问题池是空的。先跑 kb.py synth --questions 产出一批待验证问题。")
+        con.close()
+        return
+    open_n = sum(1 for r in rows if r["status"] == "open")
+    print(f"  待验证问题 {len(rows)} 个（未解决 {open_n}）\n")
+    for r in rows:
+        mark = {"open": "·", "answered": "✓", "dropped": "×"}.get(r["status"], "?")
+        print(f"  {mark} #{r['id']:<4} {r['question'][:76]}")
+        if a.verbose and r["how"]:
+            print(f"        为什么现有材料答不了: {r['how'][:70]}")
+    print(f"\n  标记已解决: kb.py question --resolve <id>")
+    print(f"  放弃:       kb.py question --drop <id>")
+    con.close()
+
+
 def cmd_mark(a):
     """给条目打/去「重要」标记 —— marked 维度（权重 0.20）的写入路径"""
     import lifecycle as lc
@@ -732,6 +778,12 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="建库").set_defaults(fn=cmd_init)
+
+    p = sub.add_parser("question", help="待验证问题的池子（由 synth --questions 产出）")
+    p.add_argument("--resolve", type=int, help="标记某问题已解决")
+    p.add_argument("--drop", type=int, help="放弃某问题")
+    p.add_argument("-v", "--verbose", action="store_true", help="显示「为什么答不了」")
+    p.set_defaults(fn=cmd_question)
 
     p = sub.add_parser("pick", help="记一次「采纳」—— 检索后哪条真的有用（唯一的真实反馈）")
     p.add_argument("rank", nargs="?", type=int, help="第几条（对最近一次 search）")
