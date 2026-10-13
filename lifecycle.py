@@ -340,12 +340,19 @@ def score_item(con: sqlite3.Connection, item_uid: str,
     # 走 source_weight.up_factor —— 缺数据时取什么由它决定（中位数），
     # 这里不再自己算一遍：同一个「无数据」在别处算成 0.5、在这里算成中位数，
     # 会让同一批条目得到两种结果。
-    src = 0.5
+    src = None
     try:
         from source_weight import up_factor as _up_factor
         src = _up_factor(con, d.get("author_uid"))
     except (sqlite3.OperationalError, TypeError, ValueError):
-        pass          # 表不存在或值异常 → 保持兜底值
+        pass          # 表不存在或值异常 → 下面兜底
+    if src is None:
+        # 兜底也用中位数口径，不用 0.5：缺省值只该有一个来源（见 source_weight）
+        try:
+            from source_weight import median_weight as _mw
+            src = _mw(con)
+        except Exception:
+            src = 0.0
 
     # 6) 扣分：命中屏蔽库
     penalty = 0.0
