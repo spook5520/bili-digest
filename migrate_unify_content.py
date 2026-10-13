@@ -257,9 +257,29 @@ def sync_derived(con, uid: str = None, verbose: bool = False) -> dict:
             #
             # 注意只对提炼产物这么做：annotation 是【追加】语义（人的批注只会变多），
             # 所以下面的 annotation 分支不删。
-            old_ids = [x[0] for x in con.execute(
-                "SELECT id FROM content_block WHERE item_uid=? AND kind=?",
-                (r["item_uid"], ck))]
+            # ★ 先判「内容是否真的变了」—— 没变就整个跳过。
+            #
+            # 这一步是「幂等」的真实含义。原实现无条件「删旧块 → 插新块」：
+            # 内容一字未变时也会重建，而重建意味着
+            #   ① 块 id 变了（旧 id 删、新 id 插）
+            #   ② 索引镜像被删（vec_state / block_fts）
+            #   ③ 于是每次调用都留下「块在索引不在」的缺口，
+            #      并且 usearch 里累积一批指向已删块的孤儿
+            # 实测：反复调 sync 让 FTS/向量缺口反复出现（我修了三次），
+            # 而 usearch 累积到 66409 条（库只有 60281）——
+            # 那 6128 个孤儿里很大一部分就是这里的旧 id。
+            #
+            # 判据用 hash（内容指纹），不用「有没有块」——
+            # 有块但内容变了（重新提炼）才该重建。
+            existing = con.execute(
+                "SELECT id, hash FROM content_block WHERE item_uid=? AND kind=?",
+                (r["item_uid"], ck)).fetchall()
+            if any(e["hash"] == h for e in existing):
+                # 内容未变 → 什么都不动（块、FTS、向量都保持现状）
+                n += 1
+                continue
+
+            old_ids = [e["id"] for e in existing]
             for bid in old_ids:
                 con.execute("DELETE FROM content_block WHERE id=?", (bid,))
                 # 索引镜像要同步，否则留下孤儿向量（此前专门写 GC 清过一次）
@@ -272,15 +292,35 @@ def sync_derived(con, uid: str = None, verbose: bool = False) -> dict:
                 except sqlite3.OperationalError:
                     pass
 
-            con.execute(
+            cur = con.execute(
                 "INSERT INTO content_block(item_uid,kind,offset_sec,seq,text,"
                 "author,weight,extras,hash,created_at,origin,producer) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (r["item_uid"], ck, None, None, t, None, None, None,
                  h, r["created_at"] or ts, "derived", "extract"))
             n += 1
-        if n:
-            out[ck] = n
+            # ★ 插入即建 FTS 索引 —— 本函数反复产生缺口的原因，必须在这里堵。
+            #
+            # 缺口怎么来的：上面删旧块时连带删了 vec_state 与 block_fts，
+            # 而插入新块【只写 content_block】—— 于是每次调用都会留下
+            # 「块在、索引不在」的状态。而本函数是【幂等、可反复调用】的
+            # （提炼后调、step_index 时也调），所以缺口反复出现：
+            # 实测我修了三次「427 个派生物块缺索引」（summary/key_points/
+            # insights/audience/growth 合计），每次靠事后重建补上。
+            # 「靠调用方随后索引」这个约定已经被证明记不住。
+            #
+            # 分工：FTS 在这里立即建（逐块、毫秒级、幂等）；
+            # 向量【不在这里建】—— 编码一条要几十毫秒，本函数可能一次处理
+            # 几百个块，放这里会把提炼流程拖住。向量由 index_item / step_index
+            # 的批量路径补，那两处都有单一入口。
+            # 代价：此后会短暂存在「FTS 有、向量缺」的窗口 ——
+            # 但它是【可被检测】的（check_index 会报「库里有多少块没进向量」），
+            # 而不像原来那样沉默。
+            try:
+                from core_schema import index_block as _ib
+                _ib(con, cur.lastrowid, t, r["item_uid"], ck)
+            except Exception:
+                pass
 
     # 人的批注（也是内容，也该能检索到）
     n_ann = 0
