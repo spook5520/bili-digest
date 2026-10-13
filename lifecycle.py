@@ -58,6 +58,35 @@ W = {
 KEEP_THRESHOLD = 0.55      # ≥ 此分进 knowledge
 DISCARD_THRESHOLD = 0.18   # < 此分且无收藏 → discarded
 
+# ★ 已知问题：分数会随输入漂移，但没有重算机制（排查到一半，如实记录）
+#
+#   现象：kb.py retier 的 dry 显示分档变化很大
+#       cache 268→299 · knowledge 45→38 · discarded 6→14 · raw 34→2
+#   抽样对比「lifecycle 表里存的分」与「现在 score_item 算的分」：
+#       0.635→0.588 · 0.372→0.325 · 0.395→0.347 · 0.365→0.317
+#       → 统一偏低约 0.047
+#
+#   先排除了「时间流逝」这个解释：查 decided_at，最早与最近都是【今天】，
+#   分数是刚算过的。
+#
+#   定位到的来源：freshness 维度。classify_freshness 的输入含【tags】，
+#   而 tags 决定 kind（evergreen 半衰 3 年 / normal 180 天 / ephemeral 14 天），
+#   进而决定衰减速度 —— 所以【标签一变，同一份数据算出的 freshness 就变】。
+#   0.047 与 freshness 权重 0.08 × 约 0.6 的量级吻合。
+#
+#   为什么没修完：
+#     · 需要逐项对齐「写入时」与「现在」的输入快照，而 lifecyle 表里
+#       只存了 score 与一段 reason 文本，没有存各维度的原值 —— 所以
+#       无法直接回放。要修得先【把维度快照写进表里】（否则每次都要靠反推）。
+#     · 这是边界清楚的一次独立审计，不该草率塞在长会话末尾。
+#
+#   为什么这个缺口重要：分档决定用户看到什么（哪些进 knowledge）。
+#   而「同一份数据在不同时刻算出不同分档，且不会自己更新」意味着
+#   分档结果【依赖它上次被算的时间点与当时的标签】—— 这是个隐蔽的时间耦合。
+#
+#   相关的另一条：判据用 published_at（发布时间），而项目也存了 saved_at
+#   （用户收藏时间）。两者对「新鲜度」的语义不同 —— 这是设计选择，未定论。
+
 # 用户标记「这条重要」用的标签名（存 tag 表，kind='custom'）。
 # 见 score_item 的 marked 维度说明 —— 不存 reason 是因为 reason 会被重算覆盖。
 MARK_TAGS = ("important", "manual", "star")
