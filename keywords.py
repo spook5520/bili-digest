@@ -95,7 +95,7 @@ def build(con, kinds=("subtitle", "subtitle_seg", "danmaku", "comment", "meta"),
           min_df: int = 2, max_df_ratio: float = 0.5, verbose: bool = True) -> dict:
     """从 content_block 抽关键词并建二部图
 
-    min_df        只保留出现在 ≥N 个块里的词（单次词不成结构，同 topics 的教训）
+    min_df        只保留出现在 ≥N 个块里的词（单次词不成结构，同 topics 的口径）
     max_df_ratio  出现在超过该比例的块里的词视为无判别力，丢弃
                   （对应 TF-IDF 的 IDF 退化：几乎所有块都有的词信息量为零）
     """

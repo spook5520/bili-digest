@@ -223,10 +223,8 @@ def run(a, con=None) -> dict:
     # 放在这里而不是每个子命令里：discover 是「主动找新内容」的入口
     # （搜索 → 候选 → 采纳），也就是收藏癖最容易发作的地方。
     #
-    # ★ 我一度把它同时接到四个入口（discover/chain/pursue/import），
-    #   结果两个文件写坏、pursue 语法错。回退后只留这一处 ——
-    #   那本身就是这篇方法论说的另一个反模式（over-engineering：
-    #   用更多的机制去表达一个简单意图）。一个入口，够了。
+    # 只接这一个入口。同时接多个入口（chain/pursue/import）属于
+    # over-engineering —— 用更多机制表达同一个简单意图。
     try:
         from core_schema import backlog_gate, connect as _cs_connect
         from paths import DB as _DB

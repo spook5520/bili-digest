@@ -128,7 +128,7 @@ def run(batch: int, cooldown: int, max_total: int = 0) -> None:
         save_state(state)
 
         # 风控感知：批失败率高或触发中止 → 冷却翻倍（上限 15 分钟）
-        # 实测教训：固定 30s 冷却在 meta,sub,reply（4~5 请求/视频）下不够 ——
+        # 实测：固定 30s 冷却在 meta,sub,reply（4~5 请求/视频）下不够 ——
         # 第 1 批 4 个就 412，冷却 30s 后第 2 批仍全失败。
         if aborted or (failed and failed >= len(chunk) / 2):
             cur_cooldown = min(cur_cooldown * 2, 900)

@@ -160,7 +160,7 @@ def build_vec(con, verbose=True, batch=64, dtype="f32", rebuild=False):
 def hybrid(con, q, topk=8, cand=None):
     """混合检索 —— 委托给 rag_core，本模块不再自己实现
 
-    教训：这里曾有一份独立实现（cand=32、无 LITERAL_BOOST、无同文本去重、
+    这里曾有一份独立实现（cand=32、无 LITERAL_BOOST、无同文本去重、
     FTS 不按 bm25 排序、boost 乘法时机不同），结果同一个查询从两个入口
     得到不同答案（一个全是字幕，一个是字幕+评论混合）。
     检索逻辑只允许有一份，参数也只允许有一个来源。
