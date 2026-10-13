@@ -8,7 +8,7 @@
 
 <img src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
 <img src="https://img.shields.io/badge/Deps-4-2ea043?style=for-the-badge" alt="Deps" />
-<img src="https://img.shields.io/badge/Tests-105%20passing-success?style=for-the-badge" alt="Tests" />
+<img src="https://img.shields.io/badge/Tests-114%20passing-success?style=for-the-badge" alt="Tests" />
 <img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="License" />
 
 </div>
@@ -26,19 +26,19 @@ python kb.py derive --limit 20                # 5. 提炼
 python kb.py search "你的问题"                 # 6. 搜
 ```
 
-> 首次检索或提炼会自动下载嵌入模型（约 90MB），之后检索离线可用。
+首次检索或提炼会自动下载嵌入模型（约 90MB），之后检索离线可用。
 
 ## 配置
 
-`python doctor.py` 会逐项检查依赖、数据目录、嵌入模型、索引、B站凭据、LLM 连通性，**每项失败都给修法**。也可以 `cp .env.example .env` 把配置写进文件。
+`python doctor.py` 逐项检查依赖、数据目录、嵌入模型、索引、B站凭据、LLM 连通性。也可 `cp .env.example .env` 写入文件。
 
 **B站凭据**（抓收藏夹 / 弹幕 / 评论需要）
 
-> 取法：浏览器登录 B站 → `F12` → `Application` → `Cookies` → `SESSDATA` 的值
+取法：浏览器登录 B站 → `F12` → `Application` → `Cookies` → `SESSDATA`
 
 ```bash
-export KB_BILI_SESSDATA=<你的 SESSDATA>       # 推荐
-export KB_BILI_HIVE=/path/to/account.hive     # 或：客户端的登录态文件
+export KB_BILI_SESSDATA=<值>                   # 推荐
+export KB_BILI_HIVE=/path/to/account.hive     # 或：客户端登录态文件
 python kb.py fetch --sessdata <值>             # 或：命令行临时用
 ```
 
@@ -47,7 +47,7 @@ python kb.py fetch --sessdata <值>             # 或：命令行临时用
 ```bash
 KB_LLM_BASE=https://api.deepseek.com/v1
 KB_LLM_MODEL=deepseek-chat
-KB_LLM_KEY=<你的 key>
+KB_LLM_KEY=<key>
 ```
 
 指向本地服务可让内容不出网：
@@ -91,6 +91,8 @@ python refetch_blocks.py --check       # 找出抓过但漏了弹幕/评论的�
 python batch_refine.py                 # 批量全流程（断点续跑 + 自适应冷却）
 ```
 
+依赖项：`meta` · `sub`（字幕）· `dm`（弹幕）· `reply`（评论）。触发风控时返回 HTTP 412，`batch_refine.py` 会按失败率自适应冷却。
+
 ### 提炼
 
 ```bash
@@ -102,126 +104,93 @@ kb.py synth --report                          # 跨条目综述
 
 产出字段：`摘要` `要点` `观众视角` `主题词` `洞察` `五维评分`。每条洞察带 `block_id`，可回查原文。
 
-### 例行维护：素材增长
+### 维护素材增长
 
-视频发布后弹幕评论会持续增长，这时想知道的不是「重新总结一遍」，而是**多了哪些观点**。
-但增量提炼要先有人重抓 —— 而没人重抓时，库里的素材指纹不会变，于是永远「不需要增量」。
-
-`grow.py` 补的就是这一步：
+`grow.py` 检测弹幕/评论的计数变化，决定是否重抓并按增量提炼。
 
 ```bash
-python grow.py                 # 只探测（一次 view 接口调用）列出哪些条目长了
-python grow.py --apply         # 增长真的够了才重抓 + 增量提炼
-python grow.py --min-growth 50 # 自定义增长门槛（默认 30 条）
+python grow.py                 # 只探测（一次 view 接口调用），列出有增长的条目
+python grow.py --apply         # 增长超过门槛才重抓 + 增量提炼
+python grow.py --min-growth 50 # 门槛（默认 30 条）
 ```
 
-它用**声明的计数变化**（`danmaku_count` / `reply_count`）判断，而不是「块数与计数的差距」——
-后者会把抓取上限误判成漏抓（实测落库比例 4%~87% 不等，因为弹幕分段、评论分页都有上限）。
-所以 `kb.py derive --incremental` 管「重抓之后怎么提炼」，`grow.py` 管「该不该重抓」。
-
-增量产出存在 `growth` 字段里（`new_points` / `new_audience` / `new_insights` / `revisions`），
-其中 `revisions` 是**对既有结论的修正** —— 这是「知识演进」的载体，
-而不是把每个版本都堆在检索面上。
+判据用 `danmaku_count` / `reply_count` 的声明值，不用「块数与计数的差距」——后者会把抓取上限误判成漏抓。增量结果写入 `growth` 字段：`new_points` / `new_audience` / `new_insights` / `revisions`。
 
 ### 检索
 
-**检索质量基线**（用条目自身信息造查询、期望命中自己，142 条样本）
-
-```
-档          仅向量      仅FTS       融合(RRF)
-标题        88%/0.91   90%/0.90    95%/0.97
-主题词      58%/0.66    5%/0.05     58%/0.66
-摘要片段    70%/0.72    0%/0.00     70%/0.72
-```
-
-前一个是 R@1、后一个是 MRR。读法：
-- **FTS 只在字面查询上有价值**（标题档 90%），语义查询完全靠向量。融合在字面档上比单路高 5~7pt。
-- **主题词档的 58% 是诚实的上限**：对照组「标题词」（原文词）达 98%，说明检索没问题；
-  而主题词与原文的字面重合度只有 19%（81% 是 LLM 的抽象概括，原文里没这些词），
-  剩下的差距来自抽象概括与具体表述之间的语义距离，调不上去。
-- `RRF_K=60` 照搬 Cormack 2009，这里实测扫过 K=1~200：**K≥10 的结果完全一致**，
-  故保留 60（查了、没必要改、就不改）。
-
-
 ```bash
 kb.py search "..."                # 块级（默认）：定位到哪句话
+kb.py search "..." -g seg         # 段级
 kb.py search "..." -g item        # 条目级：哪个视频
 kb.py search "..." -g topic       # 主题级：按主题归组
 kb.py search "..." --since 7d     # 时间过滤
 kb.py search "..." --partitioned  # 分区链路
+kb.py search "..." --min-duration 300 --max-blocks 500   # 形式过滤
 ```
 
-**检索完请顺手记一句「哪条有用」**：
+**质量基线**（用条目自身信息造查询、期望命中自己，142 条样本）
+
+| 档 | 仅向量 | 仅 FTS | 融合 RRF |
+| :--- | :--- | :--- | :--- |
+| 标题 | 88% / 0.91 | 90% / 0.90 | 95% / 0.97 |
+| 主题词 | 58% / 0.66 | 5% / 0.05 | 58% / 0.66 |
+| 摘要片段 | 70% / 0.72 | 0% / 0.00 | 70% / 0.72 |
+
+（前为 R@1，后为 MRR。对照组「标题词」98%，为主题词档的上限。）
+
+融合参数：`RRF_K=60`（Cormack 2009），实测 K=1~200 中 K≥10 结果一致。
+
+### 反馈
 
 ```bash
 kb.py pick 3                  # 采纳最近一次搜索的第 3 条
-kb.py pick 3 --note "步骤清楚"  # 带一句为什么
-kb.py pick --uid BVxxxx       # 直接指定条目
-kb.py pick --list             # 看采纳记录与排名分布
-python obs.py --report        # 含采纳分析：排序准不准、评分准不准
+kb.py pick 3 --note "步骤清楚"  # 带理由
+kb.py pick --uid BVxxxx       # 指定条目
+kb.py pick --list             # 采纳记录与排名分布
+python obs.py --report        # 采纳分析：排序准度、评分与实际有用的相关性
 ```
 
-这是整个项目**唯一的真实反馈信号**。它同时说明两件事：
-「这条确实对」与「它排在第几名」。有了它，两个此前只能靠主观判断的问题
-才有据可依 ——
-
-```
-排名分布   top1 占比低 → 召回够但排序差，该调融合权重而不是加召回
-评分对照   被采纳条目的均分 vs 全库均分
-           → 正相关说明五维评分与实际有用的方向一致
-           → 无差别说明评分与「有没有用」无关，那时它更该只做提示
-```
+`pick` 是项目唯一的真实反馈信号，同时记录「对」与「排第几名」。样本数低于 5 时排序调整不稳定，故提示门槛为 5。
 
 ### 分级与屏蔽
 
 ```bash
 kb.py retier         # 重算分级（cache / knowledge / raw / discarded）
-kb.py mark BVxxxx    # 标记「这条重要」（影响评分 0.20 的维度）—— 需再跑 retier 生效
+kb.py mark BVxxxx    # 标记「这条重要」（评分 marked 维度，权重 0.20）—— 需再跑 retier
 kb.py blocksuggest   # 从已淘汰条目里建议屏蔽规则
 ```
 
-**评分的定位：它是提示，不是门槛。**
-五维评分（收藏 0.28 / 标记 0.20 / 密度 0.18 / 来源 0.14 / 质量 0.12 / 新鲜度 0.08）
-给出一个保留价值分。**提炼不看档位、检索不看档位** ——
-全库都能搜到、都能被提炼，不因为档位低而被排除在外。
+六维评分（收藏 0.28 / 标记 0.20 / 密度 0.18 / 来源 0.14 / 质量 0.12 / 新鲜度 0.08）产出保留价值分，写入 `lifecycle.score`，各维度明细在 `lifecycle.reason`。
 
-唯一按档位收敛的是 Obsidian 导出：默认只导 `knowledge` + `raw`（79 条），
-因为 vault 是「给人看的视图」，一次铺 353 篇会失焦。
-想连冷门的也导出来看，用 `--tier cache` 或 `--all-tiers`：
+档位影响范围：
+
+| 环节 | 是否看档位 |
+| :--- | :--- |
+| 检索 | 否 —— 全库可搜 |
+| 提炼 | 否 —— 全库可提炼 |
+| Obsidian 导出 | 是 —— 默认只导 `knowledge` + `raw` |
+
+导出可放宽：
 
 ```bash
-kb.py note --all --vault <路径> --all-tiers   # 导出全部 353 条
+kb.py note --all --vault <路径> --all-tiers   # 全部
 kb.py note --all --vault <路径> --tier cache  # 只导 cache
 ```
 
-这样定是有意的：评分**不可验证**（没有标签能说「这个分是对的」），
-而本地存储便宜 —— 用不可靠的判据做不可逆的决定（比如「永久不导出」）不划算。
-所以宁可保留一切，让检索与时间来决定价值。
-
-评分理由会写进 `lifecycle.reason`（含各维度明细），
-可以直接查「这条为什么低分」。
+丢失条件（三者满足其一）：命中屏蔽库 · 分数低于 0.18 且存在可替代条目 · TTL 到期。`discarded` 只写标记，内容与向量不被删除；重算时按当前分数重新判定。
 
 ### 性能与规模
 
-算法复杂度都实测过（不是估计），结论是**当前规模与 10 倍规模下都没有隐患**：
+实测数据（6 万块 / 353 条目）：
 
-```
-操作            复杂度                        实测（6 万块 / 353 条目）
-检索            O(k log k)，k=candidate_k=128  343ms（瓶颈是模型加载，不是检索）
-                —— 与库大小无关，只有索引查找 O(log n)
-建边            Σ C(k,2)，有 max_pairs=400 闸门   5ms 建 440 条边
-社区发现        O(m log n)                     261ms（90 节点）
-素材指纹        每条 O(该条目块数)               0.35ms/条
-```
+| 操作 | 复杂度 | 实测 |
+| :--- | :--- | :--- |
+| 检索 | O(k log k)，k = candidate_k = 128 | 343ms（含模型加载） |
+| 建边 | Σ C(k,2)，有 max_pairs=400 闸门 | 5ms 建 440 条边 |
+| 社区发现 | O(m log n) | 261ms（90 节点） |
+| 素材指纹 | 每条 O(该条目块数) | 0.35ms/条（最大条目 3562 块时 0.97ms） |
 
-最坏情况也稳：最大条目 3562 块时指纹计算 0.97ms。
-
-**索引**：`content_block` 上最频繁的是组合查询（`item_uid + kind`，指纹/冗余度/分段都用），
-由 `idx_cb_chars ON (item_uid, kind, LENGTH(text))` 覆盖 —— 它本来就是复合索引。
-（另有一个单列 `idx_cb_item`、一个唯一索引 `idx_cb_hash` 用于去重。）
-
-**10 倍规模**（60 万块 / 3530 条目）外推：检索仍常数级、建边被闸门限、
-社区约 10~15 倍、其余线性 —— 都可接受。
+索引：`idx_cb_chars ON (item_uid, kind, LENGTH(text))` 覆盖指纹/冗余度/分段的组合查询；另有 `idx_cb_item`（单列）与 `idx_cb_hash`（唯一，去重）。
 
 ### 输出
 
@@ -254,19 +223,21 @@ python build_context_index.py --apply  # 提示词片段（供宿主自动加载
 ```bash
 python doctor.py           # 配置自检
 python check_index.py      # 索引一致性 + 数据完整性抽查
-python obs_selfrecall.py   # 检索鲁棒性观测
+python check_index.py --fix
+python obs_selfrecall.py   # 检索鲁棒性（四档查询）
+python audit.py            # 端到端审计
 ```
 
 ## 数据边界
 
-| 环节 | 在 哪 | 说 明 |
+| 环节 | 在哪 | 说明 |
 | :--- | :--- | :--- |
 | 抓取 | 出网 | B站 API |
 | 存储 | **本地** | 单文件 SQLite + usearch 索引 |
 | 检索 | **本地** | 本地 ONNX 嵌入模型，无网络调用 |
 | 提炼 | 出网 | 条目原文（约 2000 字）发给 `KB_LLM_BASE` |
 
-不想出网 → 把 `KB_LLM_BASE` 指向本地推理服务，或跳过提炼。
+想让提炼也不出网：把 `KB_LLM_BASE` 指向本地推理服务，或跳过提炼。
 
 ## 架构
 
@@ -275,7 +246,7 @@ python obs_selfrecall.py   # 检索鲁棒性观测
 | **内容** | 原文与派生物统一进 `content_block` | `core_schema` `sources` `bili_digest` `seg_boundary` |
 | **加工** | 判定、提炼、增量、合成 | `classify` `evidence` `extract` `synthesize` |
 | **评分** | 六维评分 + 生命周期分级 | `score` `lifecycle` `source_weight` |
-| **检索** | 混合检索 + 三种粒度聚合 | `rag_core` `partitioned_search` `retrieve` `temporal` |
+| **检索** | 混合检索 + 四种粒度聚合 | `rag_core` `partitioned_search` `retrieve` `temporal` |
 
 配置集中在 `paths.py` · 来源注册表在 `sources.py` · 平台适配在 `adapters.py`
 
@@ -284,10 +255,11 @@ python obs_selfrecall.py   # 检索鲁棒性观测
 | 限制 | 现状 |
 | :--- | :--- |
 | 数据密度 | 条目里约 1/4 有内容、1/6 有提炼 |
-| 短文本相似度 | 中文任意两段余弦相似度都在 0.7~0.9，故用相对排名 + sigmoid 门控 |
-| B站 AI 字幕会串轨 | 偶尔返回与本视频无关的字幕；已加跨度校验拦截 |
+| 文本相似度区分度 | 中文任意两段余弦相似度都在 0.7~0.9，故用相对排名 + sigmoid 门控 |
+| B站 AI 字幕会串轨 | 偶尔返回与本视频无关的字幕；已加跨度校验拦截（只拦长度不符的，时长相近的会放行） |
 | 字幕层 R@1 低于弹幕层 | 分区检索已缓解，未根治 |
 | 评测集用合成查询 | 偏向字面匹配 |
+| 半角/全角与拼音 | 未做归一化匹配（向量检索覆盖了大部分同音近形错误） |
 | 平台仅 B站 | `adapters.py` 未在第二平台验证 |
 
 ## 依赖与借鉴
