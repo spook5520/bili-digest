@@ -205,6 +205,32 @@ def add_note(con, item_uid: str, text: str, kind: str = "note") -> bool:
         return False
 
 
+def add_conclusion(con, text: str, sources: list[str]) -> tuple[bool, str]:
+    """记一条【跨条目的结论】—— 把检索得到的答案写回库
+
+    为什么需要：PKM 挑战矩阵（ECIS 2026）里有一个缺口是 apply × 认知 ——
+    库只被「读」用于回答，没有把新结论写回的路径。于是「问过一个问题、
+    得到答案」这件事不留痕，下次还得重问。
+    （annotate 只能给单个条目写批注，装不下跨条目的结论。）
+
+    设计：用现有 annotation 表 + kind='conclusion'，不新建表。
+    · item_uid 必填（NOT NULL），挂到【第一个来源】
+    · 正文里列出全部来源，形如「结论（来源 a, b, c）」
+      —— 这样它经 migrate 同步进 content_block 后可被检索到，
+      而那些来源 id 也进了索引，将来能顺着它找回原文。
+    """
+    if not text.strip():
+        return False, "结论为空"
+    src = [s for s in (sources or []) if s]
+    if not src:
+        return False, "需要至少一个来源条目"
+    body = text.strip()
+    if src:
+        body = f"{body}（来源 {'、'.join(src[:6])}）"
+    ok = add_note(con, src[0], body, kind="conclusion")
+    return ok, ("已记下" if ok else "该结论已存在（同条目+同文本）")
+
+
 def list_notes(con, limit: int = 20):
     ensure_table(con)
     rows = con.execute("""
@@ -225,7 +251,12 @@ def add_cli_args(p, *, with_db: bool = True):
     if with_db:
         p.add_argument("--db", default=str(DB))
     p.add_argument("--add", nargs=2, metavar=("UID", "TEXT"), help="加一条批注")
-    p.add_argument("--kind", default="note", choices=["note", "question", "todo"])
+    p.add_argument("--kind", default="note",
+                   choices=["note", "question", "todo", "conclusion"])
+    p.add_argument("--conclusion", metavar="TEXT",
+                   help="记一条跨条目的结论（把检索得到的答案写回库）")
+    p.add_argument("--sources", metavar="UIDS",
+                   help="结论的来源条目，逗号分隔（与 --conclusion 同用）")
     p.add_argument("--sync", action="store_true", help="从 vault 回读批注")
     p.add_argument("--vault")
     p.add_argument("--subdir", default="B站")
@@ -236,6 +267,11 @@ def add_cli_args(p, *, with_db: bool = True):
 
 def run(a, con) -> dict:
     """业务逻辑（kb.py 与独立入口共用）"""
+    if getattr(a, "conclusion", None):
+        srcs = [x.strip() for x in (a.sources or "").split(",") if x.strip()]
+        ok, msg = add_conclusion(con, a.conclusion, srcs)
+        print(f"  {msg}")
+        return {"conclusion": ok}
     if a.add:
         uid, text = a.add
         ok = add_note(con, uid, text, a.kind)
@@ -253,7 +289,8 @@ def run(a, con) -> dict:
     if a.show:
         print(render_section(con, a.show))
         return {"shown": a.show}
-    print("  用法：--add UID TEXT | --sync --vault PATH | --list | --show UID")
+    print("  用法：--add UID TEXT | --conclusion TEXT --sources UIDS |"
+          " --sync --vault PATH | --list | --show UID")
     return {}
 
 
