@@ -251,6 +251,16 @@ def select_evidence(con, uid: str, sub_samples: int = 12,
                 (uid,)):
             picked.append((r["id"], "meta", "标题简介", r["text"]))
 
+    # 人写下的结论也进素材 —— 让「写回 → 再提炼」这条链闭合。
+    # 依据：PKM 挑战矩阵（ECIS 2026）里 apply × 认知 那一格指的是
+    # 「库只被读用于回答，结论不留痕」。只把结论同步进检索层解决了一半
+    # （能被搜到），而它不参与再提炼时，系统对这条目的理解不会变。
+    # 与 growth 的做法一致：那里也会把既有的 insights 交给模型参考。
+    for r in con.execute(
+            "SELECT id,text FROM content_block WHERE item_uid=? "
+            "AND kind IN ('annotation','conclusion') ORDER BY id", (uid,)):
+        picked.append((r["id"], "annotation", "我的判断", r["text"]))
+
     # 字幕被排除后素材可能只剩标题 —— 那时提炼产出的只会是废话。
     # 判据：真正的「内容块」（非 meta）少于 3 条。宁可不出摘要，
     # 也不要为一条只有标题的条目花一次 LLM 调用、并写下一段编造的内容。
