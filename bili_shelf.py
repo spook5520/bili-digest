@@ -79,7 +79,6 @@ RETRY_BASE_MS = 2_000          # 瞬时重试基数
 RETRY_MAX_MS = 300_000         # 瞬时重试封顶 5min
 RISK_BASE_MS = 15 * 60_000     # 风控退避基数 15min
 RISK_MAX_MS = 2 * 60 * 60_000  # 风控退避封顶 2h
-REVIEW_FOLDER_KEY = "__review__"
 
 
 def dbg(msg: str) -> None:

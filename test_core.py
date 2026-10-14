@@ -1421,11 +1421,11 @@ class TestIndexUnification(unittest.TestCase):
         from paths import DB, VEC
         con = connect(DB)
         try:
-            n_blocks = con.execute("SELECT COUNT(*) FROM content_block").fetchone()[0]
+            n_blocks = rc.indexable_count(con)
             keys = rc.load_index_keys(VEC)
             self.assertIsNotNone(keys, "key 镜像应存在")
             self.assertEqual(len(keys), n_blocks,
-                             f"镜像 {len(keys)} 条 vs 库 {n_blocks} 条 —— 增量判定会出错")
+                             f"镜像 {len(keys)} 条 vs 可索引 {n_blocks} 条 —— 增量判定会出错")
         finally:
             con.close()
 

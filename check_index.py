@@ -220,6 +220,13 @@ def check(verbose: bool = True) -> dict:
     # 取 hash 列而不是自己算 —— core_schema 的算法是
     # md5(f"{kind}|{offset_sec}|{seq}|{text}")，自己算 md5(text) 会全都不匹配
     rows = con.execute("SELECT id, kind, text, hash FROM content_block").fetchall()
+    # 排除无信息块：它们本来就不进索引（见 rag_core.MIN_INFO_CHARS），
+    # 不排除的话这里会把「正确的不在索引里」报成缺失。
+    try:
+        from rag_core import info_len, MIN_INFO_CHARS
+        rows = [r for r in rows if info_len(r["text"]) >= MIN_INFO_CHARS]
+    except Exception:
+        pass
     # 同时留一份 text —— 「向量是否过期」的判据要落在文本层（见下面 ③），
     # 而 text 是那一步唯一可靠的输入。
     by_id = {r["id"]: (r["kind"], r["hash"], r["text"]) for r in rows}

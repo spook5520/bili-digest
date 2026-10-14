@@ -45,6 +45,8 @@ if sys.platform == "win32":
 sys.path.insert(0, str(Path(__file__).parent))
 from core_schema import (KIND_COMMENT, KIND_DANMAKU, KIND_META, KIND_SUBTITLE,
                          connect, now_sec)
+# 无信息块的判据定义在 core_schema（FTS 写入、检查工具都要用同一口径）
+from core_schema import MIN_INFO_CHARS, info_len  # noqa: E402
 from paths import EMBED_MODEL, EMBED_DIM
 
 # ── 检索参数 ──
@@ -84,19 +86,11 @@ LITERAL_BOOST = 2.0
 SHORT_CHARS = 12
 
 # 最小信息量：去掉空白与符号后剩下的实义字符数（汉字/字母/数字）下限。
-# 低于此值的块（emoji、单字、纯标点）不参与索引与检索 ——
+# 低于此值的块（emoji、单字、纯标点）不参与索引与 FTS ——
 # 它们的向量没有区分度（与任何查询都相近），会在候选池里挤掉真正相关的内容。
 # 实测全库 60289 块里有 2537 块（4.2%）低于 2；而某些查询的 top-10 里
 # 这类块能占到 8/10（查「Obsidian 双链」命中一堆 emoji 评论）。
-MIN_INFO_CHARS = 2
-
-
-def info_len(text: str) -> int:
-    """实义字符数 —— 去掉空白、标点、emoji 等非语义符号后计数"""
-    return len(_INFO_RE.findall(text or ""))
-
-
-_INFO_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+# 定义在 core_schema（FTS 写入与检查工具也要用同一口径）。
 
 # ★ 短惩罚的方向有依据，而它的数值【不敏感】—— 两项都是实测出来的
 #
@@ -483,6 +477,16 @@ def save_index_keys(vindex_path, keys) -> None:
         pass
 
 
+def indexable_count(con: sqlite3.Connection) -> int:
+    """可索引的块数 —— 索引与「是否索引完」的判定都用这个口径
+
+    库里的块数与索引条数【不相等】：无信息块（info_len < MIN_INFO_CHARS）
+    不进索引。判「索引是否完整」必须用可索引块数，否则会永远认为没索引完。
+    """
+    rows = con.execute("SELECT text FROM content_block").fetchall()
+    return sum(1 for r in rows if info_len(r[0]) >= MIN_INFO_CHARS)
+
+
 def index_chunks(con: sqlite3.Connection, vindex: VectorIndex,
                  only_item: str | None = None, batch: int = 64,
                  verbose: bool = True, rebuild: bool = False) -> dict:
@@ -540,14 +544,18 @@ def index_chunks(con: sqlite3.Connection, vindex: VectorIndex,
     else:
         todo = [r for r in rows if r["id"] not in have]
 
-    # vec_state 只作为「辅助记录」，不参与判定 —— 与镜像对齐（删掉多余项）
-    if not rebuild:
-        done_ids = {r[0] for r in con.execute("SELECT block_id FROM vec_state")}
-        miss = done_ids - have
-        if miss:
-            con.executemany("DELETE FROM vec_state WHERE block_id=?",
-                            [(i,) for i in miss])
-            con.commit()
+    # vec_state 只作为「辅助记录」，不参与判定 —— 与镜像对齐（删掉多余项）。
+    # rebuild 时要先清空：否则它会留着上一轮的记录（实测重建后 vec_state
+    # 仍是 60289 而实际索引 57752，因为无信息块这次没进索引）。
+    if rebuild:
+        con.execute("DELETE FROM vec_state")
+        con.commit()
+    done_ids = {r[0] for r in con.execute("SELECT block_id FROM vec_state")}
+    miss = done_ids - have
+    if miss:
+        con.executemany("DELETE FROM vec_state WHERE block_id=?",
+                        [(i,) for i in miss])
+        con.commit()
 
     if not todo:
         return {"new": 0, "skipped": len(rows),

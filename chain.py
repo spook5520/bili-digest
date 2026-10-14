@@ -95,9 +95,6 @@ def _clean_author(s: str) -> str | None:
     return s
 
 
-# 搬运痕迹
-CARRIER = re.compile(r"熟肉|中字|中配|双语|汉化|搬运|烤制|字幕组|渣翻|精翻", re.I)
-
 # 选题句式（可扩展：这些是「用现实规则审视游戏世界」类内容的常见问法）
 TOPIC_PATTERNS = [
     r"到底(?:在|是)?哪(?:里|儿)?",

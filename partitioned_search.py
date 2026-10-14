@@ -97,9 +97,6 @@ def _partitions() -> dict:
 def _weight(name: str) -> float:
     return float(_CFG["partitions"].get(name, {}).get("weight", 1.0))
 
-# 兼容旧引用（模块级常量）
-PARTITIONS = _partitions()
-PARTITION_WEIGHT = {k: v["weight"] for k, v in _CFG["partitions"].items()}
 
 def _norm_scores(scores: list[float]) -> list[float]:
     """分区内归一化（保留绝对尺度信息）

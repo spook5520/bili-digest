@@ -49,7 +49,6 @@ MODELS_DIR = DATA_DIR / "models"
 # 不想让内容出网就指向本地推理服务（如 vLLM / Ollama 的 OpenAI 兼容端点）。
 LLM_BASE = os.environ.get("KB_LLM_BASE") or "https://api.deepseek.com/v1"
 LLM_MODEL = os.environ.get("KB_LLM_MODEL") or "deepseek-chat"
-LLM_KEY = os.environ.get("KB_LLM_KEY") or ""      # 留空则从凭据文件找
 
 # ── 第三方服务（可配置 / 可关）──
 # 模型下载镜像（默认国内镜像；海外环境可设成官方 https://huggingface.co）
@@ -61,7 +60,6 @@ if AD_SERVER is None:
 
 # ── 平台（内部约定：加平台时在这里与 sources.py 各加一处）──
 PLATFORM = "bilibili"
-PLATFORM_NAME = "B站"
 
 # 条目 URL 模板（拼 URL 只从这里取，不要在各模块写 f"https://..."）
 URL_TEMPLATES = {

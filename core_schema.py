@@ -289,9 +289,25 @@ def tokenize(text: str) -> str:
     return text
 
 
+MIN_INFO_CHARS = 2
+_INFO_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+
+
+def info_len(text: str) -> int:
+    """实义字符数 —— 去掉空白、标点、emoji 等非语义符号后计数
+
+    低于 MIN_INFO_CHARS 的块视为「无信息」：它们的向量没有区分度
+    （与任何查询都相近），进索引会占掉候选池。所以索引与 FTS 都不收，
+    检查工具也用同一口径（否则会把「正确的不在索引里」报成缺失）。
+    """
+    return len(_INFO_RE.findall(text or ""))
+
+
 def index_block(con: sqlite3.Connection, block_id: int, text: str,
                 item_uid: str, kind: str) -> None:
     """把一条内容块写进 FTS"""
+    if info_len(text) < MIN_INFO_CHARS:
+        return          # 无信息块不进 FTS（与向量索引口径一致）
     mode = ensure_fts(con)
     if mode == "jieba":
         con.execute("INSERT INTO block_fts(rowid, tok, item_uid, kind) VALUES(?,?,?,?)",
