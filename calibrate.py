@@ -1,32 +1,36 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""把「首条语义贴近度」标定成 P(库里确实有相关内容)
+
+为什么需要：分区检索用 min_sim 判断「这个分区有没有相关内容」，而实测
+「有内容」与「无内容」两组的第一名相似度【重叠】（0.636~0.846 vs
+0.517~0.756），没有任何阈值能完全分开。此前的处置是「不改阈值，只当
+它是粗筛」。
+
+而 Know Before You Fetch（arXiv 2606.29959）给的思路更对：**原始信号
+排序可以不错，但概率质量很差（ECE 0.275~0.711），而逻辑回归标定之后
+ECE 降到 0.009~0.062、AUROC 基本不变**。也就是说：别拿原始相似度直接
+比阈值，而要先把它标定成「概率」，再在概率上决策。
+
+本文件做同一件事：拟合 p = σ(α·s + β)，s 是首条贴近度，标签是
+「该查询在库里确有相关内容」。
+
+标签怎么来（这是本实现的边界）：
+    项目现在没有足够的人工相关性标注（pick 只有个位数）。所以用【构造
+    样本】拟合：正样本用库内条目的真实文本当查询（该命中任何相关内容），
+    负样本用与库无关的话题。构造样本的分布不等于真实查询分布 ——
+    因此这里产出的是「可用的初始标定」，而不是「已验证的部署阈值」。
+    等 pick 攒够（门槛 5 条，见 kb.py 的提示），应改用真实标注重拟合。
+
+用法：
+    python calibrate.py            # 拟合并报告 ECE / AUROC 对比
+    python calibrate.py --apply    # 把参数写进 partitions.json（谨慎）
 """
-calibrate —— 检索参数标定（网格搜索）
-
-动机：代码里四个关键参数全是拍的，没有一个有实测依据
-  CANDIDATE_K   = 32     每路候选数 → 决定召回硬上界
-  RRF_K         = 60     融合平滑度（抄自 Cormack 2009，未针对本场景标定）
-  LITERAL_BOOST = 2.5    字面命中加权（拍脑袋，且破坏 RRF 尺度不变性）
-  DEFAULT_TOP_K = 8      返回条数
-
-方法：
-  1. 语料 = content_block 全量，向量只编码一次
-  2. 查询 = 合成查询（从真实块生成，正例就是原块）
-  3. 对每个参数组合算 R@1/R@5/R@10/MRR
-  4. 关键优化：向量与 FTS 都只检索到 max(cand)，其余组合靠截断，
-     所以检索次数与网格点数无关
-
-输出：参数敏感性表 + 最优组合
-"""
-
+import argparse
 import json
-import sqlite3
+import math
 import sys
-import time
-from itertools import product
 from pathlib import Path
-
-import paths as _P
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8")
@@ -34,222 +38,180 @@ if sys.platform == "win32":
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 
-DB = _P.DB
-VEC = _P.VEC
-MODEL = _P.EMBED_MODEL
-DIM = 512
+from core_schema import connect          # noqa: E402
+from paths import DB                     # noqa: E402
 
-# 网格
-CAND_GRID = [32, 64, 128, 256, 512]
-K_GRID = [10, 30, 60]
-BOOST_GRID = [1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0]
+# 与库无关的话题（负样本）。刻意覆盖多个领域，避免「全部偏技术」这类偏差。
+NEGATIVE_QUERIES = [
+    "量子纠缠退相干时间的测量方法", "塞尔维亚语名词变格表", "火山岩薄片偏光鉴定",
+    "宋朝盐铁专营制度的演变", "北极燕鸥的迁徙路线", "罗马混凝土的火山灰配方",
+    "鸟类羽毛的微观结构", "敦煌壁画颜料成分分析", "亚马逊雨林冠层物种调查",
+    "古埃及象形文字破译史", "深海热液喷口的化能合成", "日语敬语的二重敬语规范",
+]
+
+POSITIVE_QUERIES_MIN = 12      # 至少取这么多条库内查询
 
 
-# ─────────── 复用 bench2 的合成查询 ───────────
-def build_cases(con, per_item=6, seed=7):
+def score_query(con, vi, model, q: str) -> float:
+    import numpy as np
+    import rag_core as rc
+    v = np.array(list(model.query_embed([q]))[0], dtype=np.float32)
+    v = v / (np.linalg.norm(v) + 1e-9)
+    r = vi.search(v, 1, with_dist=True)
+    return 1.0 - float(r[0][1]) if r else 0.0
+
+
+def collect_samples(con, vi, model):
+    """返回 (pos, neg)
+
+    ★ 正样本不能用「条目标题查它自己」—— 实测那样贴近度直接到 1.000、
+      AUROC 虚高到 0.979，根本没有标定空间，ECE 反而「没改善」。
+      论文里的正样本是真实查询，有难有易；所以要造接近真实难度的：
+        ① 用条目的要点/主题词（不是完整标题）—— 真实用户不会背标题
+        ② 用摘要里抽的一段话 —— 语义对得上但字面不同
+    """
     import random
-    from bench2 import extract_terms, make_queries
-    rng = random.Random(seed)
-    rows = con.execute(
-        "SELECT id, text FROM content_block WHERE LENGTH(text) BETWEEN 25 AND 400"
-    ).fetchall()
-    cases = []
-    for r in rows:
-        block = {"id": r["id"], "text": r["text"]}
-        for level, q in make_queries(block, rng):
-            cases.append({"q": q, "gold": r["id"], "level": level})
-    rng.shuffle(cases)
-    return cases
+    q = con.execute
+    rnd = random.Random(11)
 
+    items = q("""SELECT i.uid, i.title FROM item i
+        WHERE EXISTS(SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid
+            AND cb.kind IN ('subtitle','subtitle_seg','danmaku','comment'))""").fetchall()
+    rnd.shuffle(items)
 
-def encode(con, verbose=True):
-    """编码语料与查询（只做一次）"""
-    import os
-    os.environ.setdefault("HF_ENDPOINT", __import__("paths").HF_ENDPOINT)
-    import numpy as np
-    import jieba
-    jieba.setLogLevel(60)
-    from fastembed import TextEmbedding
-
-    rows = con.execute("SELECT id, text FROM content_block").fetchall()
-    ids = [r["id"] for r in rows]
-    texts = [r["text"] for r in rows]
-
-    model = TextEmbedding(model_name=MODEL, cache_dir=str(HERE / "models"))
-    t0 = time.time()
-    D = np.array(list(model.embed(texts)), dtype=np.float32)
-    if verbose:
-        print(f"  语料 {len(ids)} 条编码 {time.time()-t0:.1f}s")
-    D /= (np.linalg.norm(D, axis=1, keepdims=True) + 1e-9)
-
-    cases = build_cases(con)
-    qs = [c["q"] for c in cases]
-    Q = np.array(list(model.query_embed(qs)), dtype=np.float32)
-    Q /= (np.linalg.norm(Q, axis=1, keepdims=True) + 1e-9)
-    if verbose:
-        print(f"  查询 {len(cases)} 条编码完成")
-    return ids, D, cases, Q, model
-
-
-def vec_topk(D, Q, k, batch=64):
-    """向量路：每查询取 top-k"""
-    import numpy as np
-    out = []
-    for i in range(0, len(Q), batch):
-        s = Q[i:i + batch] @ D.T
-        out.extend(np.argsort(-s, axis=1)[:, :k].tolist())
-    return out
-
-
-def fts_topk(con, cases, k):
-    """FTS 路：每查询取 top-k"""
-    import jieba
-    jieba.setLogLevel(60)
-    out = []
-    for c in cases:
-        toks = [t for t in jieba.lcut(c["q"]) if t.strip() and len(t) > 1]
-        if not toks:
-            out.append([])
+    pos, used = [], 0
+    for r in items:
+        if used >= 40:
+            break
+        # ① 主题词（库里 derive 出的 topics）—— 只有标签没有完整表述
+        tp = q("""SELECT content FROM derived WHERE item_uid=? AND kind='topics'
+            LIMIT 1""", (r["uid"],)).fetchone()
+        # ② 摘要的一段（去掉开头的「这是一段…」套话）
+        sm = q("""SELECT content FROM derived WHERE item_uid=? AND kind='summary'
+            LIMIT 1""", (r["uid"],)).fetchone()
+        cands = []
+        if tp and tp["content"]:
+            try:
+                t = json.loads(tp["content"])
+                if isinstance(t, list) and len(t) >= 2:
+                    cands.append(" ".join(str(x) for x in t[:3]))
+            except Exception:
+                pass
+        if sm and sm["content"]:
+            txt = str(sm["content"])
+            try:
+                txt = json.loads(txt)
+            except Exception:
+                pass
+            txt = str(txt)
+            if len(txt) >= 24:
+                cands.append(txt[8:48])
+        if not cands:
             continue
-        try:
-            r = con.execute(
-                "SELECT rowid FROM block_fts WHERE block_fts MATCH ? LIMIT ?",
-                (" AND ".join(toks), k)).fetchall()
-            out.append([x[0] for x in r])
-        except sqlite3.OperationalError:
-            out.append([])
-    return out
-
-
-def evaluate_grid(ids, cases, vec_rows, fts_rows, texts_by_id):
-    """网格搜索：所有组合共用同一份 top-max(cand) 结果，靠截断模拟"""
-    import numpy as np
-    id2row = {bid: i for i, bid in enumerate(ids)}
-    gold_rows = np.array([id2row.get(c["gold"], -1) for c in cases])
-
-    # 预先把「行号」转成「块 id」，避免重复查表
-    vec_ids = [[ids[j] for j in r] for r in vec_rows]
-    results = []
-
-    for cand, rrf_k, boost in product(CAND_GRID, K_GRID, BOOST_GRID):
-        if cand > len(vec_rows[0]):
+        qy = rnd.choice(cands)
+        if len(qy.strip()) < 4:
             continue
-        agg = {"n": 0, "r1": 0, "r5": 0, "r10": 0, "mrr": 0.0}
-        by_lv = {}
-        for i, c in enumerate(cases):
-            v = vec_ids[i][:cand]
-            f = fts_rows[i][:cand]
-            sc = {}
-            for rank, bid in enumerate(v):
-                sc[bid] = sc.get(bid, 0.0) + 1.0 / (rrf_k + rank + 1)
-            for rank, bid in enumerate(f):
-                sc[bid] = sc.get(bid, 0.0) + 1.0 / (rrf_k + rank + 1)
-            if not sc:
-                continue
-            # 字面加权（模拟 rag_core 的 LITERAL_BOOST）
-            if boost != 1.0:
-                toks = [t for t in c["q"] if False]  # 占位：下面用简单子串
-                qt = c["q"]
-                for bid in list(sc):
-                    t = texts_by_id.get(bid, "")
-                    if any(len(x) > 1 and x in t for x in (qt[:6],)):
-                        sc[bid] *= boost
-            ranked = sorted(sc.items(), key=lambda x: -x[1])[:10]
-            gold = c["gold"]
-            rank = None
-            for r, (bid, _s) in enumerate(ranked):
-                if bid == gold:
-                    rank = r + 1
-                    break
-            lv = by_lv.setdefault(c["level"], {"n": 0, "r1": 0, "r5": 0, "r10": 0, "mrr": 0.0})
-            for d in (agg, lv):
-                d["n"] += 1
-                if rank:
-                    if rank <= 1: d["r1"] += 1
-                    if rank <= 5: d["r5"] += 1
-                    if rank <= 10: d["r10"] += 1
-                    d["mrr"] += 1.0 / rank
-        if agg["n"]:
-            results.append({
-                "cand": cand, "rrf_k": rrf_k, "boost": boost,
-                "R@1": agg["r1"]/agg["n"], "R@5": agg["r5"]/agg["n"],
-                "R@10": agg["r10"]/agg["n"], "MRR": agg["mrr"]/agg["n"],
-                "n": agg["n"],
-            })
-    return results
+        pos.append((score_query(con, vi, model, qy), 1))
+        used += 1
+    neg = [(score_query(con, vi, model, t), 0) for t in NEGATIVE_QUERIES]
+    return pos, neg
 
 
-def main():
-    import argparse
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--per-item", type=int, default=6)
+def fit_logistic(samples, iters: int = 400, lr: float = 0.5):
+    """一维逻辑回归（梯度下降）—— 特征只有首条贴近度
+
+    不引 sklearn：一维参数用几十行就够，与项目的轻依赖取向一致。
+    """
+    a, b = 0.0, 0.0
+    n = len(samples)
+    for _ in range(iters):
+        ga = gb = 0.0
+        for s, y in samples:
+            p = 1.0 / (1.0 + math.exp(-(a * s + b)))
+            ga += (p - y) * s
+            gb += (p - y)
+        a -= lr * ga / n
+        b -= lr * gb / n
+    return a, b
+
+
+def predict(a, b, s: float) -> float:
+    return 1.0 / (1.0 + math.exp(-(a * s + b)))
+
+
+def ece(pairs, bins: int = 8) -> float:
+    """Expected Calibration Error —— 论文里用来量化「概率质量」的指标"""
+    buckets = [[] for _ in range(bins)]
+    for p, y in pairs:
+        buckets[min(int(p * bins), bins - 1)].append((p, y))
+    e = 0.0
+    n = len(pairs) or 1
+    for bk in buckets:
+        if not bk:
+            continue
+        avg_p = sum(x[0] for x in bk) / len(bk)
+        avg_y = sum(x[1] for x in bk) / len(bk)
+        e += len(bk) / n * abs(avg_p - avg_y)
+    return e
+
+
+def auroc(pairs) -> float:
+    """排序质量（标定不该损害它）"""
+    pos = [p for p, y in pairs if y == 1]
+    neg = [p for p, y in pairs if y == 0]
+    if not pos or not neg:
+        return float("nan")
+    win = sum(1 for a in pos for b in neg if a > b) + \
+        0.5 * sum(1 for a in pos for b in neg if a == b)
+    return win / (len(pos) * len(neg))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="标定「库里有没有」的概率")
+    ap.add_argument("--apply", action="store_true", help="把参数写进 partitions.json")
     a = ap.parse_args()
 
-    con = sqlite3.connect(str(DB))
-    con.row_factory = sqlite3.Row
+    import rag_core as rc
+    from paths import VEC
+    con = connect(DB)
+    con.row_factory = __import__("sqlite3").Row
+    vi = rc.VectorIndex(str(VEC))
+    model = rc.deps()["model"]
 
-    ids, D, cases, Q, model = encode(con)
-    print()
+    pos, neg = collect_samples(con, vi, model)
+    samples = pos + neg
+    print(f"  构造样本：正 {len(pos)} · 负 {len(neg)}")
+    ps = [s for s, _ in pos]
+    ns = [s for s, _ in neg]
+    print(f"    正样本贴近度 {min(ps):.3f}~{max(ps):.3f}")
+    print(f"    负样本贴近度 {min(ns):.3f}~{max(ns):.3f}")
 
-    max_cand = max(CAND_GRID)
-    t0 = time.time()
-    vec_rows = vec_topk(D, Q, max_cand)
-    print(f"  向量检索到 {max_cand} 条/查询  {time.time()-t0:.1f}s")
-    t0 = time.time()
-    fts_rows = fts_topk(con, cases, max_cand)
-    hit_any = sum(1 for r in fts_rows if r)
-    print(f"  FTS 检索到 {max_cand} 条/查询  {time.time()-t0:.1f}s"
-          f"  （有命中的查询 {hit_any}/{len(cases)}）")
+    alpha, beta = fit_logistic(samples)
+    print(f"\n  拟合 p = σ({alpha:.3f}·s + {beta:.3f})")
 
-    texts_by_id = {r["id"]: r["text"] for r in
-                   con.execute("SELECT id, text FROM content_block")}
+    raw_pairs = [(s, y) for s, y in samples]
+    cal_pairs = [(predict(alpha, beta, s), y) for s, y in samples]
+    print(f"\n  概率质量：")
+    print(f"    原始相似度 ECE {ece(raw_pairs):.3f} · AUROC {auroc(raw_pairs):.3f}")
+    print(f"    标定后     ECE {ece(cal_pairs):.3f} · AUROC {auroc(cal_pairs):.3f}")
 
-    print(f"\n  网格 {len(CAND_GRID)}×{len(K_GRID)}×{len(BOOST_GRID)}"
-          f" = {len(CAND_GRID)*len(K_GRID)*len(BOOST_GRID)} 组合…")
-    res = evaluate_grid(ids, cases, vec_rows, fts_rows, texts_by_id)
+    # 用标定后的概率给出可读的判断线
+    print(f"\n  标定后的解释（p = 库里确有相关的概率）：")
+    for s in (0.55, 0.65, 0.72, 0.80, 0.85):
+        print(f"    贴近度 {s:.2f} → p = {predict(alpha, beta, s):.2f}")
+
+    if a.apply:
+        pp = HERE / "partitions.json"
+        cfg = json.loads(pp.read_text(encoding="utf-8")) if pp.exists() else {}
+        cfg["calibration"] = {"alpha": round(alpha, 6), "beta": round(beta, 6),
+                             "note": "由 calibrate.py 拟合（构造样本，非人工标注）"}
+        pp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"\n  ✓ 已写入 {pp.name} 的 calibration 段")
+    else:
+        print("\n  （加 --apply 才会写入配置）")
     con.close()
-
-    out = HERE / "calibrate_result.json"
-    out.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    # 1) cand 的边际影响（固定 rrf_k=60, boost=1.0）
-    print("\n  === A. 候选池 cand 的影响（rrf_k=60, boost=1.0）===")
-    print(f"  {'cand':>6}{'R@1':>9}{'R@5':>9}{'R@10':>9}{'MRR':>9}")
-    for r in res:
-        if r["rrf_k"] == 60 and r["boost"] == 1.0:
-            print(f"  {r['cand']:>6}{r['R@1']:>9.4f}{r['R@5']:>9.4f}"
-                  f"{r['R@10']:>9.4f}{r['MRR']:>9.4f}")
-
-    # 2) rrf_k 的影响（cand=64, boost=1.0）
-    print("\n  === B. RRF k 的影响（cand=64, boost=1.0）===")
-    print(f"  {'k':>6}{'R@1':>9}{'R@5':>9}{'R@10':>9}{'MRR':>9}")
-    for r in res:
-        if r["cand"] == 64 and r["boost"] == 1.0:
-            print(f"  {r['rrf_k']:>6}{r['R@1']:>9.4f}{r['R@5']:>9.4f}"
-                  f"{r['R@10']:>9.4f}{r['MRR']:>9.4f}")
-
-    # 3) boost 的影响（cand=64, rrf_k=60）
-    print("\n  === C. LITERAL_BOOST 的影响（cand=64, rrf_k=60）===")
-    print(f"  {'boost':>6}{'R@1':>9}{'R@5':>9}{'R@10':>9}{'MRR':>9}")
-    for r in res:
-        if r["cand"] == 64 and r["rrf_k"] == 60:
-            print(f"  {r['boost']:>6}{r['R@1']:>9.4f}{r['R@5']:>9.4f}"
-                  f"{r['R@10']:>9.4f}{r['MRR']:>9.4f}")
-
-    best = max(res, key=lambda r: (r["R@1"], r["MRR"]))
-    print(f"\n  === 最优组合（按 R@1）===")
-    print(f"    cand={best['cand']}  rrf_k={best['rrf_k']}  boost={best['boost']}")
-    print(f"    R@1={best['R@1']:.4f}  R@5={best['R@5']:.4f}  "
-          f"R@10={best['R@10']:.4f}  MRR={best['MRR']:.4f}")
-    cur = [r for r in res if r["cand"] == 32 and r["rrf_k"] == 60 and r["boost"] == 2.5]
-    if cur:
-        c = cur[0]
-        print(f"\n  当前线上配置 cand=32 rrf_k=60 boost=2.5：")
-        print(f"    R@1={c['R@1']:.4f}  R@10={c['R@10']:.4f}  MRR={c['MRR']:.4f}")
-        print(f"    提升 R@1 {(best['R@1']-c['R@1'])*100:+.2f}pt  "
-              f"R@10 {(best['R@10']-c['R@10'])*100:+.2f}pt")
-    print(f"\n  结果存 {out.name}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
