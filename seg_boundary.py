@@ -143,8 +143,8 @@ def segment_item(subs: list[dict], vecs=None, pause: float = DEFAULT_PAUSE,
         if not text:
             continue
         out.append({
-            "start": s[0].get("offset_sec") or 0,
-            "end": s[-1].get("offset_sec") or 0,
+            "start": float(s[0].get("offset_sec") or 0),
+            "end": float(s[-1].get("offset_sec") or 0),
             "text": text,
             # content_len：段内各行的长度之和 —— 这才是 max_chars 约束的那个量。
             # 为什么不直接用 len(text)：text 是各行用空格连接的结果，
