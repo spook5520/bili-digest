@@ -8,8 +8,10 @@
 
 <img src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
 <img src="https://img.shields.io/badge/Deps-4-2ea043?style=for-the-badge" alt="Deps" />
-<img src="https://img.shields.io/badge/Tests-114%20passing-success?style=for-the-badge" alt="Tests" />
+<img src="https://img.shields.io/badge/Tests-119%20passing-success?style=for-the-badge" alt="Tests" />
 <img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="License" />
+
+**接手开发的话先看 [HANDOVER.md](HANDOVER.md)**——里面有本地独有的工具清单、未完成的线索、以及几条踩过的坑。
 
 </div>
 
