@@ -36,6 +36,9 @@ _archive/
 # ── 发布产物（剥离注释的干净版，由 _publish.py 生成）──
 _release/
 
+# ── 扫码登录的临时产物 ──
+qrcode.png
+
 # ── 系统 ──
 .DS_Store
 Thumbs.db

@@ -34,13 +34,23 @@ python kb.py search "你的问题"                 # 6. 搜
 
 **B站凭据**（抓收藏夹 / 弹幕 / 评论需要）
 
-取法：浏览器登录 B站 → `F12` → `Application` → `Cookies` → `SESSDATA`
+最简单：扫码登录 —— 生成二维码、手机 B站 App 扫、凭证写进 `.env`
+
+```bash
+python qrlogin.py                     # 扫完自动写 .env（不进版本库）
+```
+
+也可以手动提供（三种任选）：
 
 ```bash
 export KB_BILI_SESSDATA=<值>                   # 推荐
 export KB_BILI_HIVE=/path/to/account.hive     # 或：客户端登录态文件
-python kb.py fetch --sessdata <值>             # 或：命令行临时用
+python kb.py fetch BVxxxx --sessdata <值>      # 或：命令行临时用
 ```
+
+取 SESSDATA 的手动办法：浏览器登录 B站 → `F12` → `Application` → `Cookies` → `SESSDATA`
+
+凭据查找顺序：`--sessdata` → `KB_BILI_HIVE` → `KB_BILI_SESSDATA` → `.env`（扫码写的那份）
 
 **LLM**（提炼 / 合成需要）— 任何 OpenAI 兼容端点
 

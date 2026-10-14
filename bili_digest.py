@@ -103,10 +103,25 @@ def _parse_hive(hive: "Path") -> dict:
     }
 
 
+def _env_file_value(name: str) -> str | None:
+    """从项目目录 / 数据目录的 .env 里取一个键
+
+    与 extract._load_env_file 同一套最小解析（KEY=VALUE 或 KEY: VALUE、
+    # 注释、引号）。qrlogin.py 把扫码拿到的凭证写到这里，所以这里要能读 ——
+    否则扫码登录「只接了一半」：凭证写进了文件，而取凭据的路看不到它。
+    """
+    try:
+        from extract import _load_env_file
+        return _load_env_file().get(name)
+    except Exception:
+        return None
+
+
 def load_credential(explicit: str | None = None) -> dict:
     """取得登录态 —— 来源显式指定，不自动扫描
 
-    优先级：explicit 参数 → KB_BILI_HIVE → KB_BILI_SESSDATA
+    优先级：explicit 参数 → KB_BILI_HIVE → KB_BILI_SESSDATA → .env
+    （最后一项给 qrlogin.py 用：它把扫码结果写进 .env）
     """
     if explicit:
         return {"sessdata": explicit, "bili_jct": "", "dedeuserid": ""}
@@ -123,11 +138,19 @@ def load_credential(explicit: str | None = None) -> dict:
     if sess:
         return {"sessdata": sess, "bili_jct": "", "dedeuserid": ""}
 
+    # 扫码登录写进来的 .env
+    env_sess = _env_file_value(BILI_SESSDATA_ENV)
+    if env_sess:
+        return {"sessdata": env_sess,
+                "bili_jct": _env_file_value("KB_BILI_JCT") or "",
+                "dedeuserid": _env_file_value("KB_BILI_DEDEUSERID") or ""}
+
     raise SystemExit(
-        "未提供登录态。三种方式任选：\n"
-        "  1) 命令行加 --sessdata <你的 SESSDATA>\n"
-        f"  2) export {BILI_SESSDATA_ENV}=<你的 SESSDATA>\n"
-        f"  3) export {BILI_HIVE_ENV}=/path/to/account.hive"
+        "未提供登录态。四种方式任选：\n"
+        "  1) python qrlogin.py                 扫码登录（推荐，写入 .env）\n"
+        "  2) 命令行加 --sessdata <你的 SESSDATA>\n"
+        f"  3) export {BILI_SESSDATA_ENV}=<你的 SESSDATA>\n"
+        f"  4) export {BILI_HIVE_ENV}=/path/to/account.hive"
         "（用客户端的话，指向它的登录态文件）")
 
 
