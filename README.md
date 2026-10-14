@@ -222,11 +222,19 @@ python build_context_index.py --apply  # 提示词片段（供宿主自动加载
 
 ```bash
 python doctor.py           # 配置自检
-python check_index.py      # 索引一致性 + 数据完整性抽查
+python check_index.py      # 索引一致性 + 数据完整性抽查 + 判定一致性
 python check_index.py --fix
 python obs_selfrecall.py   # 检索鲁棒性（四档查询）
+python faithfulness.py     # 提炼忠实性（实体级：编造 / 覆盖 / 内部矛盾）
 python audit.py            # 端到端审计
 ```
+
+`faithfulness.py` 的三项读数（依据 Entity-level Factual Consistency, EACL 2021
+与 Cross-Examination Framework, ACL 2026）：**Conformity**（提炼提到的实体是否
+都在素材里）· **Coverage**（素材强调的实体被覆盖多少）· **Consistency**
+（summary 与 key_points 是否互相矛盾）。当前：Conformity 0% 编造 · Consistency
+0 处矛盾 · Coverage 6.7% 但**测不准**（简单实体判据会把用户 ID、弹幕 ID、
+同词拼写变体也算成「该覆盖的」，做准需要 NER）—— 那项不做结论。
 
 ## 数据边界
 

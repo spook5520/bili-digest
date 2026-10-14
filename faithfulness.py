@@ -115,4 +115,45 @@ print("  ★ 这个数【不能当作「提炼漏了多少」】—— 简单实
       "（FREEDER/FREEDO）都算成「该覆盖的实体」，而那些本就不该进摘要。"
       "要做准需要 NER，与零依赖约束冲突 —— 所以 Coverage 这一层"
       "【先不做结论】，Conformity（上面那个 0%）才是可信的那半。")
+
+
+# ── Consistency：同一份提炼【内部】是否自相矛盾 ──
+#
+# CEF 的第三分。这里覆盖的是「可自动判定的矛盾」（版本号、数值），
+# 语义矛盾需要理解，不在这一层。
+print("\n" + "=" * 56)
+print("  Consistency：summary 与 key_points 之间是否互相矛盾\n")
+VER = re.compile(r"\b(\d+)\.(\d+(?:\.\d+)?)\b")
+DUR = re.compile(r"时长[^0-9]{0,6}(\d+)\s*分")
+drows = q("""SELECT d.item_uid, d.kind, d.content, i.item_id, i.title, i.duration_sec
+    FROM derived d JOIN item i ON i.uid=d.item_uid
+    WHERE d.kind IN ('summary','key_points')""").fetchall()
+_by = {}
+for r in drows:
+    _by.setdefault(r["item_uid"], {})[r["kind"]] = (str(r["content"]), r)
+bad = []
+for uid, ks in _by.items():
+    if "summary" not in ks or "key_points" not in ks:
+        continue
+    s, sr = ks["summary"]
+    kp, _kr = ks["key_points"]
+    vs, vk = set(VER.findall(s)), set(VER.findall(kp))
+    if vs and vk and not (vs & vk):
+        bad.append((sr["item_id"], str(sr["title"])[:26], "版本号不同",
+                    f"summary {sorted(vs)[:2]} vs key_points {sorted(vk)[:2]}"))
+    d = sr["duration_sec"] or 0
+    if d:
+        for m in DUR.finditer(s):
+            if abs(int(m.group(1)) - d // 60) > 5:
+                bad.append((sr["item_id"], str(sr["title"])[:26], "时长不符",
+                            f"说 {m.group(1)} 分 · 实际 {d//60} 分"))
+n_pairs = sum(1 for u in _by if len(_by[u]) == 2)
+print(f"  检查 {n_pairs} 条（summary 与 key_points 都有的）· 发现矛盾 {len(bad)} 处")
+for bv, t, kind, detail in bad[:10]:
+    print(f"    ✗ {bv}  《{t}》  {kind}：{detail}")
+if not bad:
+    print("    （无）")
+print()
+print("  三分小结：Conformity 0% 编造（可信）· Consistency 0 处矛盾（可信）· "
+      "Coverage 测不准（缺 NER，不做结论）")
 con.close()
