@@ -125,6 +125,96 @@ class TestInvariants(unittest.TestCase):
         if not ext:
             self.assertTrue(qry, "抽取侧空而查询侧也空 → 两者被合并了")
 
+    def test_short_penalty_actually_applies(self):
+        """短块降权必须真的生效 —— 变异测试发现的第三个盲区
+
+        变异「SHORT_CHARS 12 → 500」（几乎所有块都算「短」）没被测试抓到，
+        而实测它让 5/5 条查询的 top-5 全部改变 —— 也就是说「短块降权」
+        这件事测试从没验证过。
+
+        判据：短文本拿到降权系数，长文本不拿；且改常量时结果跟着变。
+        """
+        import rag_core as rc
+
+        short_txt = "短" * (rc.SHORT_CHARS - 1)
+        long_txt = "长" * (rc.SHORT_CHARS + 10)
+        self.assertEqual(rc.short_weight(short_txt), rc.SHORT_PENALTY,
+                         "短于 SHORT_CHARS 的文本应降权")
+        self.assertEqual(rc.short_weight(long_txt), 1.0,
+                         "长于 SHORT_CHARS 的文本不该降权")
+        # 边界：正好等于阈值时按「不短」处理
+        self.assertEqual(rc.short_weight("边" * rc.SHORT_CHARS), 1.0)
+
+        # 常量必须被使用（写死则会失败）
+        orig = rc.SHORT_CHARS
+        try:
+            rc.SHORT_CHARS = len(short_txt) - 1     # 让原「短」文本不再算短
+            self.assertEqual(
+                rc.short_weight(short_txt), 1.0,
+                "改小 SHORT_CHARS 后原本算短的文本不再降权 —— 常量没被使用")
+        finally:
+            rc.SHORT_CHARS = orig
+
+    def test_lifecycle_params_affect_decision(self):
+        """评分参数必须真的影响判定 —— 变异测试发现的盲区
+
+        对 lifecycle 做变异（改一个数、跑测试）时有两个存活：
+            KEEP_THRESHOLD 0.55 → 0.95   实测改变 39 条分档
+            W["saved"] 0.28 → 0.05       实测改变 64 条分档
+        两者都没被测试抓到 —— 也就是说「阈值/权重是否真的在起作用」
+        这件事，测试完全没验证过。这条补上。
+
+        用构造输入而非依赖库：判据是【参数变化时判定跟着变】，
+        所以只要给定分数落在阈值两侧，改阈值就必须改变结论。
+        """
+        import lifecycle as lc
+
+        def s_of(score, saved=1.0):
+            return {"score": score, "saved": saved, "marked": 0.0,
+                    "density": 0.0, "quality": 0.0, "freshness": 0.0,
+                    "source": 0.0, "blocked": False, "block_reason": "",
+                    "freshness_kind": "normal", "ttl": None}
+
+        mid = (lc.KEEP_THRESHOLD + 1.0) / 2          # 稳稳高于门槛
+        t, _ = lc._decide_tier(s_of(mid), None, True, "x")
+        self.assertEqual(t, lc.TIER_KNOWLEDGE,
+                         f"{mid:.3f} 应进 knowledge（门槛 {lc.KEEP_THRESHOLD}）")
+
+        # 把门槛抬到 mid 之上，同一个分数就必须【不再】进 knowledge。
+        # 若实现里把门槛写死或不读常量，这一步会失败。
+        orig = lc.KEEP_THRESHOLD
+        try:
+            lc.KEEP_THRESHOLD = mid + 0.1
+            t2, _ = lc._decide_tier(s_of(mid), None, True, "x")
+            self.assertNotEqual(
+                t2, lc.TIER_KNOWLEDGE,
+                "抬高 KEEP_THRESHOLD 后同一分数仍进 knowledge —— 门槛没被使用")
+        finally:
+            lc.KEEP_THRESHOLD = orig
+
+        # 权重：改 W 必须改变【算分】结果（不是改变 _decide_tier 的输入）。
+        # 注意 _decide_tier 收的是已算好的 score，所以这里必须测 score_item。
+        import rag_core as _rc
+        from paths import DB as _DB
+        from core_schema import connect as _connect
+        con = _connect(_DB)
+        try:
+            row = con.execute("SELECT uid FROM item LIMIT 1").fetchone()
+            if row:
+                uid = row[0] if not hasattr(row, "keys") else row["uid"]
+                base = lc.score_item(con, uid).get("score")
+                orig_w = lc.W["saved"]
+                try:
+                    lc.W["saved"] = 0.0
+                    after = lc.score_item(con, uid).get("score")
+                    self.assertNotEqual(
+                        base, after,
+                        "把 W['saved'] 归零后算出的分不变 —— 收藏权重没被使用")
+                finally:
+                    lc.W["saved"] = orig_w
+        finally:
+            con.close()
+
     def test_lifecycle_saved_semantics(self):
         """saved 的三值语义 —— 锁住「程度 vs 有无」这个已经出事三次的地方
 

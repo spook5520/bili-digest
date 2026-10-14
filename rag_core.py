@@ -477,6 +477,16 @@ def save_index_keys(vindex_path, keys) -> None:
         pass
 
 
+def short_weight(text: str) -> float:
+    """短块降权系数 —— 抽成函数是为了能被单独测到
+
+    变异测试发现：把 SHORT_CHARS 从 12 改成 500（几乎所有块都算「短」），
+    5/5 条查询的 top-5 全变，而测试毫无反应 —— 说明这条逻辑从没被验证过。
+    内联在 hybrid 里时它只能靠端到端检索来间接体现，抽出来就能直接断言。
+    """
+    return SHORT_PENALTY if len((text or "").strip()) < SHORT_CHARS else 1.0
+
+
 def indexable_count(con: sqlite3.Connection) -> int:
     """可索引的块数 —— 索引与「是否索引完」的判定都用这个口径
 
@@ -800,8 +810,7 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
         # 但又不能按长度删：像「Frida」「RPC」这类专有名词本身就很短，
         # 它们是有效命中。所以只能降权 —— 有长块可选时短块排后面，
         # 没有长块时它仍能被看到。
-        text_len = len((row["text"] or "").strip())
-        sw = SHORT_PENALTY if text_len < SHORT_CHARS else 1.0
+        sw = short_weight(row["text"])
 
         # 来源分层权重（弹幕 < 评论 < 内容）—— 见 KIND_WEIGHT 的说明
         kw = KIND_WEIGHT.get(row["kind"], 1.0)
