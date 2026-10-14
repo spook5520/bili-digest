@@ -312,9 +312,16 @@ def score_item(con: sqlite3.Connection, item_uid: str,
         marked = 1.0            # 兼容历史
 
     # 3) 内容密度：字幕字数÷时长（字/秒），并看是否有评论/弹幕
+    #
+    # ★ 必须把 subtitle_seg 一起算：切分之后细块（subtitle）只留作时间定位，
+    #   默认会被删掉，所以只看 kind='subtitle' 时绝大多数条目读到 0 字。
+    #   实测（2026-10）：237 个有内容的条目里只有 20 个还有 subtitle 块，
+    #   而 128 个「只有段落块」的条目在 subtitle_seg 里共有 40.7 万字 ——
+    #   这些条目的 density 维度（权重 0.18）此前恒为 0，分数被系统性压低。
     sub_chars, sub_n = 0, 0
     r = con.execute("SELECT COALESCE(SUM(LENGTH(text)),0), COUNT(*) "
-                    "FROM content_block WHERE item_uid=? AND kind='subtitle'",
+                    "FROM content_block WHERE item_uid=? "
+                    "AND kind IN ('subtitle','subtitle_seg')",
                     (item_uid,)).fetchone()
     sub_chars, sub_n = r[0], r[1]
     dur = d.get("duration_sec") or 0
@@ -689,9 +696,12 @@ def _prefetch(con: sqlite3.Connection) -> Prefetch:
     总查询数与条目数无关。
     """
     pf = Prefetch()
+    # 与 score_item 的 density 判据保持一致（含 subtitle_seg，理由见那里的注释）——
+    # 两条路径各判各的就会出现「decide 与 sweep 算出不同的分」那类漂移。
     for r in con.execute(
             "SELECT item_uid, COALESCE(SUM(LENGTH(text)),0), COUNT(*) "
-            "FROM content_block WHERE kind='subtitle' GROUP BY item_uid"):
+            "FROM content_block WHERE kind IN ('subtitle','subtitle_seg') "
+            "GROUP BY item_uid"):
         pf["sub"][r[0]] = r[1]
         pf["sub_n"][r[0]] = r[2]
     # 内容块总数 —— 供 has_raw 判定（与 decide 用同一判据）

@@ -119,10 +119,15 @@ def build_queries(con, kind: str = "title", limit: int = 40) -> list:
     """造查询集：三档难度"""
     out = []
     if kind == "title":
+        # kind 必须含 subtitle_seg：切分之后细块（subtitle）只留作时间定位，
+        # 检索用的是段落块。此前只查 'subtitle'，于是查询集只覆盖 20 个条目
+        # （而 subtitle_seg 覆盖 148 个）—— 查询数上不去、n=20 卡住分辨率的
+        # 真正原因在这里，不在样本量本身。
         for r in con.execute("""SELECT i.uid, i.title FROM item i
                                 WHERE EXISTS(SELECT 1 FROM content_block cb
                                              WHERE cb.item_uid=i.uid
-                                             AND cb.kind='subtitle')"""):
+                                             AND cb.kind IN
+                                                 ('subtitle','subtitle_seg'))"""):
             t = (r["title"] or "").strip()
             if len(t) > 10:
                 out.append((r["uid"], t[:36]))
