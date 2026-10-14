@@ -59,4 +59,60 @@ for bv, t, m in bad[:10]:
     print(f"    {bv}  《{t}》  未找到: {m[:5]}")
 if not bad:
     print("    （无）")
+
+
+# ── Coverage：原文里被反复提到的实体，有多少进了提炼 ──
+#
+# 与上面（Conformity）对称：上面问「提炼说的，原文有吗」，
+# 这里问「原文强调的，提炼说了吗」。漏比编更常见。
+#
+# ★ 判据必须带【文档频率过滤】：只用「出现次数 ≥ N」是错的 ——
+#   字幕里的数字本来就反复出现（时间戳、行号、引用编号），
+#   实测那样算会把 '24' '404' '1.12' 这类全当重点，得出 16.3% 的假结论。
+#   只有【在少数条目里才出现】的实体才是该条目的特征词。
+print("\n" + "=" * 56)
+print("  Coverage：素材里反复出现、且不是全局常见的实体，提炼覆盖了多少\n")
+MIN_OCCUR = 3          # 至少在几个块里出现
+GLOBAL_DF = 0.05       # 在超过这个比例的条目里出现过 → 不算特征词
+
+_all_blocks = q("SELECT item_uid, text FROM content_block "
+                "WHERE kind IN ('subtitle','subtitle_seg','comment')").fetchall()
+_df = {}
+_n_items = len({x["item_uid"] for x in _all_blocks}) or 1
+for b in _all_blocks:
+    for e in set(NUM.findall(b["text"] or "")) | set(LAT.findall(b["text"] or "")):
+        _df[e] = _df.get(e, 0) + 1
+_common = {e for e, n in _df.items() if n / _n_items > GLOBAL_DF}
+
+cov_rows = cov_tot = cov_in = 0
+worst = []
+for r in rows:
+    blocks = [x[0] or "" for x in q(
+        "SELECT text FROM content_block WHERE item_uid=? "
+        "AND kind IN ('subtitle','subtitle_seg','comment')", (r["uid"],)).fetchall()]
+    if not blocks:
+        continue
+    freq = {}
+    for b in blocks:
+        for e in set(NUM.findall(b)) | set(LAT.findall(b)):
+            freq[e] = freq.get(e, 0) + 1
+    key = {e for e, n in freq.items()
+           if n >= MIN_OCCUR and len(e) >= 2 and e not in _common}
+    if not key:
+        continue
+    summ = str(r["content"])
+    got = {e for e in key if e in summ}
+    cov_rows += 1
+    cov_tot += len(key); cov_in += len(got)
+    if len(got) / len(key) < 0.3:
+        worst.append((r["item_id"], str(r["title"])[:26], len(key), sorted(key - got)[:4]))
+print(f"  过滤掉 {len(_common)} 个全局常见实体")
+print(f"  可测条目 {cov_rows} · 该覆盖的实体 {cov_tot} 个 · 提炼覆盖 {cov_in}"
+      f"（{cov_in/max(cov_tot,1):.1%}）")
+print()
+print("  ★ 这个数【不能当作「提炼漏了多少」】—— 简单实体判据（大写拉丁词+数字）"
+      "会把 用户ID（DrunkEZ666）· 弹幕ID（25259620862）· 同词拼写变体"
+      "（FREEDER/FREEDO）都算成「该覆盖的实体」，而那些本就不该进摘要。"
+      "要做准需要 NER，与零依赖约束冲突 —— 所以 Coverage 这一层"
+      "【先不做结论】，Conformity（上面那个 0%）才是可信的那半。")
 con.close()
