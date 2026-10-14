@@ -557,9 +557,30 @@ def index_chunks(con: sqlite3.Connection, vindex: VectorIndex,
                         [(i,) for i in miss])
         con.commit()
 
+    dropped = 0
+    # 回收孤立向量：镜像里有、而库里已删（或已变成无信息块）的 id。
+    # 不回收的话它们会永久累积 —— 增量模式只加不减（todo 只挑镜像里没有的），
+    # 于是 sync_derived 换掉旧块时留下的旧向量会一直占着索引。
+    if not rebuild and have:
+        indexable_ids = {r["id"] for r in rows}
+        stale = have - indexable_ids
+        if stale:
+            try:
+                vindex.remove(sorted(stale))
+                have -= stale
+                dropped = len(stale)
+            except Exception:
+                dropped = 0
+            if dropped and verbose:
+                print(f"    回收孤立向量 {dropped} 条")
+
     if not todo:
+        # 即使没有新块，也可能刚回收过孤立向量 —— 那也要落盘镜像
+        if dropped:
+            vindex.save()
+            save_index_keys(vindex.path, have)
         return {"new": 0, "skipped": len(rows),
-                "total": len(have), "seconds": 0.0}
+                "total": len(have), "seconds": 0.0, "reclaimed": dropped}
 
     n = 0
     t0 = time.time()

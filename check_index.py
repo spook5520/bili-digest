@@ -43,8 +43,20 @@ def _vec_keys(con) -> set:
 
     不读 usearch 的 idx.keys —— 实测该属性在此版本返回的不是全部键
     （13313 条的索引只能读出 1 个值），会得出「索引几乎空」的错误结论。
-    vec_state 是 build_kb_index 写入的索引镜像，用它更可靠。
+
+    用 keys 镜像（key 侧写到与索引同一个文件旁）而不是 vec_state 表：
+    vec_state 只是辅助记录、会漂移（gc 清理过它、而索引文件没同步时，
+    两者会差出几十条 —— 实测就是这样误报「一致」的）。
+    镜像由写入方独占维护，是唯一可信来源（见 rag_core.load_index_keys）。
     """
+    try:
+        import rag_core as _rc
+        from paths import VEC as _VEC
+        keys = _rc.load_index_keys(str(_VEC) if not hasattr(_VEC, "path") else _VEC)
+        if keys is not None:
+            return set(keys)
+    except Exception:
+        pass
     try:
         return {r[0] for r in con.execute("SELECT block_id FROM vec_state")}
     except sqlite3.OperationalError:
