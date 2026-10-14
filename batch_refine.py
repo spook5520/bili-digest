@@ -84,6 +84,31 @@ def show_status(con, state) -> None:
         print(f"  开始于     {time.strftime('%H:%M:%S', time.localtime(t0))}")
 
 
+def next_cooldown(cur: int, base: int, blocked: bool,
+                  safe: int | None) -> tuple[int, int | None]:
+    """算下一轮冷却值 —— 抽出来是为了能被单独验证
+
+    依据 Farkiani et al. (arXiv 2510.04516) 的 ATB：客户端记住【上次拥塞发生
+    时的速率】，之后接近它时转保守。
+
+    这里对应的是「记住触发风控的那个冷却值」，而关键是 floor 必须【高于】它 ——
+    那个值已经被证明会触发风控，回到它等于必然再撞一次。
+    （第一版把 floor 设成等于它，结果与旧逻辑完全一样：一个被证明危险的
+     水平，回到了也就白记了。）
+
+    余量取 1.5 倍：风控往往有延迟效应（冷却 90s 时撞风控，说明 90s 其实不够，
+    而当时的表现是"上一批"的结果），所以留得比一次翻倍的一半更足。
+
+    返回 (新冷却值, 新 safe 值)。
+    """
+    if blocked:
+        # safe 记的是「触发风控时的冷却值」——它已被证明不足
+        return min(cur * 2, 900), cur
+    margin = int((safe or base) * 1.5)
+    floor = max(base, margin)
+    return max(floor, int(cur * 0.8)), safe
+
+
 def run(batch: int, cooldown: int, max_total: int = 0) -> None:
     import refine
 
@@ -107,7 +132,17 @@ def run(batch: int, cooldown: int, max_total: int = 0) -> None:
     processed = 0
     cur_cooldown = cooldown        # 自适应冷却：遇风控翻倍，顺利则逐步收回
     dead_batches = 0               # 连续「整批零成功」的批次数
-
+    # ★ 记住「上次风控发生时的冷却值」（ATB 的 last_congestion_rate 思路）
+    #
+    # 依据：Farkiani et al., "Rethinking HTTP API Rate Limiting: A Client-Side
+    # Approach" (arXiv 2510.04516)。它指出指数退避会产生大量 429，而更有效的是
+    # 拥塞控制思路 —— 客户端记住【上次拥塞发生时的速率】，之后只有在低于那个
+    # 速率时才激进提速，接近它时转为保守。
+    #
+    # 本项目此前只有「遇风控翻倍 / 顺利乘 0.8 收回」，没有这个记忆 ——
+    # 于是 0.8 的收回会一路退回到刚触发风控的那个值附近再撞一次。
+    # 有了这个值，收回就停在它之上（留一段余量），不再往危险区里退。
+    safe_cooldown = None           # 风控发生时的冷却值（下界）
     for i in range(0, len(todo), batch):
         chunk = todo[i:i + batch]
         state["rounds"] += 1
@@ -131,12 +166,14 @@ def run(batch: int, cooldown: int, max_total: int = 0) -> None:
         # 实测：固定 30s 冷却在 meta,sub,reply（4~5 请求/视频）下不够 ——
         # 第 1 批 4 个就 412，冷却 30s 后第 2 批仍全失败。
         if aborted or (failed and failed >= len(chunk) / 2):
-            cur_cooldown = min(cur_cooldown * 2, 900)
+            cur_cooldown, safe_cooldown = next_cooldown(
+                cur_cooldown, cooldown, True, safe_cooldown)
             print(f"      [!] 本批风控明显（失败 {failed}/{len(chunk)}"
-                  f"{'，已中止' if aborted else ''}）→ 冷却提高到 {cur_cooldown}s")
+                  f"{'，已中止' if aborted else ''}）→ 冷却提高到 {cur_cooldown}s"
+                  f"（记住 {safe_cooldown}s 为下界）")
         elif got == len(chunk):
-            # 整批顺利 → 冷却缓慢收回（但不低于原始值）
-            cur_cooldown = max(cooldown, int(cur_cooldown * 0.8))
+            cur_cooldown, safe_cooldown = next_cooldown(
+                cur_cooldown, cooldown, False, safe_cooldown)
 
         # 连续整批零成功 = 账号级限制，不是间隔不足。继续跑只会把封控拖长。
         # 实测：冷却从 60s 翻到 240s，两批仍然 4/4 全失败，说明冷却解决不了。

@@ -125,6 +125,40 @@ class TestInvariants(unittest.TestCase):
         if not ext:
             self.assertTrue(qry, "抽取侧空而查询侧也空 → 两者被合并了")
 
+    def test_backoff_remembers_congestion_point(self):
+        """风控后的冷却不得回落到触发风控的水平
+
+        依据 Farkiani et al., "Rethinking HTTP API Rate Limiting: A Client-Side
+        Approach" (arXiv 2510.04516) 的 ATB：客户端记住上次拥塞发生时的速率，
+        之后接近它时转保守。这里对应「记住触发风控的冷却值」。
+
+        要锁的是【floor 必须高于那个值】—— 它已被证明会触发风控，
+        回到它等于必然再撞一次。第一版把 floor 设成等于它，行为与
+        「完全不记」一模一样（90 → 90），等于白改。
+        """
+        from batch_refine import next_cooldown
+
+        base = 90
+        # 风控一次
+        cur, safe = next_cooldown(base, base, blocked=True, safe=None)
+        self.assertEqual(cur, 180, "风控应把冷却翻倍")
+        self.assertEqual(safe, base, "safe 应记下触发风控时的冷却值")
+
+        # 之后连续顺利：冷却可以收回，但不得低于 1.5 × 触发点
+        for _ in range(6):
+            cur, safe = next_cooldown(cur, base, blocked=False, safe=safe)
+        self.assertGreater(
+            cur, safe,
+            f"收回后停在 {cur}，而触发风控的是 {safe} —— floor 没高于危险值")
+        self.assertGreaterEqual(cur, int(base * 1.5))
+
+        # 对照：完全不记风控点时会退回 base
+        cur2 = 180
+        for _ in range(6):
+            cur2 = max(base, int(cur2 * 0.8))
+        self.assertEqual(cur2, base, "对照：不记风控点时确实会退回 base")
+        self.assertNotEqual(cur, cur2, "两条路径必须给出不同结果（否则改动无效）")
+
     def test_short_penalty_actually_applies(self):
         """短块降权必须真的生效 —— 变异测试发现的第三个盲区
 
