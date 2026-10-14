@@ -595,6 +595,11 @@ def cmd_search(a):
         tinfo += "  形式 " + "·".join(finfo)
     print(f"  混合检索 命中 {len(hits)} 条（top-k={k}"
           f"{'，自适应' if a.auto_k else ''}）{tinfo}")
+    # 查询级向量相似度：融合分只有相对次序，这个量能大致区分
+    # 「库里有没有相关内容」（实测中位数 0.82 vs 0.55）。只报数，不下结论。
+    _vs = hits[0].get("query_vec_sim") if hits else None
+    if _vs is not None:
+        print(f"  语义贴近度 {_vs:.2f}（0~1，越高说明库里有越贴题的内容）")
     # 断崖提示 —— 把「注意力成本」与「结果分布」说清楚。
     #
     # ★ 措辞必须只描述分布、不断言结论（这是实测踩出来的）：

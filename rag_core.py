@@ -29,6 +29,7 @@ rag_core —— 检索核心（混合检索：HNSW 向量 + jieba 全文）
 """
 
 import math
+import re
 import sqlite3
 import sys
 import time
@@ -81,6 +82,21 @@ LITERAL_BOOST = 2.0
 #   所以只能降权 —— 有长块可选时短块排后面，没有长块时它仍能被看到。
 #   这是「硬约束难定，就用软约束」。
 SHORT_CHARS = 12
+
+# 最小信息量：去掉空白与符号后剩下的实义字符数（汉字/字母/数字）下限。
+# 低于此值的块（emoji、单字、纯标点）不参与索引与检索 ——
+# 它们的向量没有区分度（与任何查询都相近），会在候选池里挤掉真正相关的内容。
+# 实测全库 60289 块里有 2537 块（4.2%）低于 2；而某些查询的 top-10 里
+# 这类块能占到 8/10（查「Obsidian 双链」命中一堆 emoji 评论）。
+MIN_INFO_CHARS = 2
+
+
+def info_len(text: str) -> int:
+    """实义字符数 —— 去掉空白、标点、emoji 等非语义符号后计数"""
+    return len(_INFO_RE.findall(text or ""))
+
+
+_INFO_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 
 # ★ 短惩罚的方向有依据，而它的数值【不敏感】—— 两项都是实测出来的
 #
@@ -366,11 +382,19 @@ class VectorIndex:
             n += len(keys[i:i + batch])
         return n
 
-    def search(self, query_vec, k: int = 10) -> list[int]:
+    def search(self, query_vec, k: int = 10, with_dist: bool = False):
+        """返回命中的 block_id；with_dist=True 时返回 [(id, 距离), ...]
+
+        距离供调用方判断「绝对相关度」用 —— RRF 只排相对次序，
+        无法回答「库里到底有没有相关内容」。partitioned_search 的
+        min_sim 门控靠的就是这个量。
+        """
         np = self.np
         q = np.asarray(query_vec, dtype=np.float32).ravel()
         if self.mode == "hnsw":
             r = self.idx.search(q, k)
+            if with_dist:
+                return list(zip(r.keys.tolist(), r.distances.tolist()))
             return r.keys.tolist()
         if self._fallback_vecs is None:
             return []
@@ -378,6 +402,8 @@ class VectorIndex:
         # 退路：cosine 暴力（小规模可用，规模大时必须装 usearch）
         sims = (m @ q) / (np.linalg.norm(m, axis=1) * (np.linalg.norm(q) + 1e-9) + 1e-9)
         order = np.argsort(-sims)[:k]
+        if with_dist:
+            return [(int(keys[i]), float(1.0 - sims[i])) for i in order]
         return [int(keys[i]) for i in order]
 
     def remove(self, keys) -> None:
@@ -489,6 +515,10 @@ def index_chunks(con: sqlite3.Connection, vindex: VectorIndex,
         sql += " AND item_uid=?"
         args.append(only_item)
     rows = con.execute(sql, args).fetchall()
+    # 无信息块不进索引：短文本（emoji / 单字 / 纯标点）的向量落在空间中心附近，
+    # 与任何查询都「相近」，会在候选池里挤掉真正相关的内容。
+    # 判据见 info_len —— 去掉空白与符号后剩下的实义字符数 < MIN_INFO_CHARS。
+    rows = [r for r in rows if info_len(r["text"]) >= MIN_INFO_CHARS]
 
     have = load_index_keys(vindex.path)
     if rebuild or have is None:
@@ -572,18 +602,20 @@ def fts_search(con: sqlite3.Connection, query: str, k: int,
     mode = con.execute("SELECT v FROM meta_kv WHERE k='fts_mode'").fetchone()
     mode = mode["v"] if mode else "jieba"
     expr = " AND ".join(toks)
+    # 排除无信息块：FTS 走 SQLite，不会自动应用索引侧的长度过滤，
+    # 所以这里要先粗筛（LENGTH，走 SQL）再精筛（info_len，走 Python）。
     try:
         if item_filter:
             rows = con.execute(
-                f"SELECT rowid, bm25(block_fts) FROM block_fts "
+                f"SELECT rowid, bm25(block_fts), LENGTH(text) FROM block_fts "
                 f"WHERE block_fts MATCH ? AND item_uid=? "
                 f"ORDER BY bm25(block_fts) LIMIT ?", (expr, item_filter, k)).fetchall()
         else:
             rows = con.execute(
-                f"SELECT rowid, bm25(block_fts) FROM block_fts "
+                f"SELECT rowid, bm25(block_fts), LENGTH(text) FROM block_fts "
                 f"WHERE block_fts MATCH ? ORDER BY bm25(block_fts) LIMIT ?",
                 (expr, k)).fetchall()
-        return [(r[0], r[1]) for r in rows]
+        return [(r[0], r[1]) for r in rows if (r[2] or 0) >= MIN_INFO_CHARS]
     except sqlite3.OperationalError:
         return []
 
@@ -640,7 +672,12 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
         pass          # 词表未建时保持原查询（不影响功能）
 
     qv = np.array(list(model.query_embed([q_vec]))[0], dtype=np.float32)
-    vec_ids = vindex.search(qv, candidate_k)
+    # 取向量距离（不只是 id）：融合分只有相对次序，无法回答
+    # 「库里到底有没有相关内容」；而绝对相似度可以给个参考
+    # （实测中位数：有内容 0.82 / 无内容 0.55，虽有重叠但有区分力）。
+    _vec_pairs = vindex.search(qv, candidate_k, with_dist=True)
+    vec_ids = [b for b, _d in _vec_pairs]
+    top_vec_sim = (1.0 - float(_vec_pairs[0][1])) if _vec_pairs else 0.0
 
     # 全文路
     fts_hits = fts_search(con, question, candidate_k, item_filter)
@@ -765,7 +802,13 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
             "score": sc * boost * rw * sw * kw,
         })
     out.sort(key=lambda x: -x["score"])
-    return out[:top_k]
+    res = out[:top_k]
+    # 查询级的向量相似度：融合分只有相对次序（实测有/无内容的融合分
+    # 完全重叠），而这个量能大致区分（中位数 0.82 vs 0.55）。
+    # 放在首条上（它描述的是整个查询，不是某一条）。
+    if res:
+        res[0] = dict(res[0], query_vec_sim=round(top_vec_sim, 4))
+    return res
 
 
 def auto_top_k(question: str, base: int = DEFAULT_TOP_K) -> int:
