@@ -233,10 +233,13 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
         segs = segment_item(subs, vecs, pause, jump, min_chars, max_chars)
         ts = now_sec()
         for sg in segs:
-            # 指纹走 core_schema.block_hash（全项目唯一实现）——
-            # 原来这里手写 md5(f"subtitle_seg||{text}")，与 add_block 的公式不同，
-            # 导致「同一文本经不同路径写入 hash 不同、唯一索引拦不住重复」。
-            h = block_hash("subtitle_seg", sg["text"])
+            # 指纹走 core_schema.block_hash（全项目唯一实现）。
+            # ★ 必须把 offset_sec 一起传：该函数公式是 `kind|offset|seq|text`，
+            #   而这里写入的 offset_sec 是 sg["start"]。此前没传，于是 hash 里是
+            #   "None"、库里却存着真实时间 —— 两者不符，同一文本换个写法就会被
+            #   当成新块（唯一索引按 (item,kind,hash) 判重）。库里 729 条走的都是
+            #   「带真实 offset」的算法，所以这里是漏传，不是约定不同。
+            h = block_hash("subtitle_seg", sg["text"], sg["start"])
             con.execute(
                 "INSERT INTO content_block(item_uid,kind,offset_sec,text,"
                 "author,weight,hash,created_at) VALUES(?,?,?,?,?,?,?,?)",
