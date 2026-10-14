@@ -153,7 +153,32 @@ for bv, t, kind, detail in bad[:10]:
     print(f"    ✗ {bv}  《{t}》  {kind}：{detail}")
 if not bad:
     print("    （无）")
-print()
-print("  三分小结：Conformity 0% 编造（可信）· Consistency 0 处矛盾（可信）· "
-      "Coverage 测不准（缺 NER，不做结论）")
+
+# ── 人写的结论 vs 提炼（同一分的一致性，跨来源）──
+#
+# 「写回 → 再提炼」接上之后，结论与提炼会同时存在于一条目上。
+# 这里只做【提示】：结论里的数值若在提炼里完全没出现，标出来供人看 ——
+# 而不是判定矛盾（结论可以讲提炼没提的东西，那正是它的价值）。
+#
+# ★ 样本门槛：结论目前只有个位数，不足以下任何结论。所以这一项
+#   只在有足够结论时才输出判断，否则只报「样本不足」。
+print("\n" + "=" * 56)
+print("  结论 vs 提炼：数值是否对得上（仅提示）\n")
+MIN_NOTES = 8
+nrows = q("""SELECT a.item_uid, a.text AS note, i.item_id, i.title,
+    (SELECT GROUP_CONCAT(content,' ') FROM derived d WHERE d.item_uid=a.item_uid
+     AND d.kind IN ('summary','key_points')) AS der
+    FROM annotation a JOIN item i ON i.uid=a.item_uid""").fetchall()
+if len(nrows) < MIN_NOTES:
+    print(f"  只有 {len(nrows)} 条结论（门槛 {MIN_NOTES}）—— 样本不足，不下结论")
+    for r in nrows:
+        print(f"    · {r['item_id']}  {str(r['note'])[:52]}")
+else:
+    hinted = 0
+    for r in nrows:
+        vn, vd = set(NUM.findall(str(r["note"]))), set(NUM.findall(str(r["der"] or "")))
+        if vn and vd and not (vn & vd):
+            print(f"    ? {r['item_id']}  结论的数值 {sorted(vn)[:3]} 在提炼里没出现")
+            hinted += 1
+    print(f"  {len(nrows)} 条结论 · 提示 {hinted} 条（仅是提示，不是判定）")
 con.close()
