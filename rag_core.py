@@ -640,7 +640,18 @@ def fts_search(con: sqlite3.Connection, query: str, k: int,
         return []
     mode = con.execute("SELECT v FROM meta_kv WHERE k='fts_mode'").fetchone()
     mode = mode["v"] if mode else "jieba"
-    expr = " AND ".join(toks)
+    # 每个 token 用双引号包成「字符串字面量」再进 MATCH。
+    #
+    # ★ 不包会被 fts5 当语法：token 里的 `-` `*` `^` `:` 都是【操作符】，
+    #   于是「Frida -hook」这类查询直接报 `fts5: syntax error near "-"`。
+    #   而那个错误原先是和「no such column」一起被 except 吞掉、返回空列表的
+    #   —— 也就是说：一部分查询会静默失去关键词那一路，且不容易发现
+    #   （实测：把 except 收窄之后，评估跑到第 11 条查询就崩了）。
+    #   引号里再转义双引号本身（fts5 的字符串字面量用 "" 表示一个 "）。
+    def _q(t: str) -> str:
+        return '"' + t.replace('"', '""') + '"'
+
+    expr = " AND ".join(_q(t) for t in toks)
     # 排除无信息块：FTS 走 SQLite，不会自动应用索引侧的长度过滤，
     # 所以这里要先粗筛（LENGTH，走 SQL）再精筛（info_len，走 Python）。
     #

@@ -125,6 +125,30 @@ class TestInvariants(unittest.TestCase):
         if not ext:
             self.assertTrue(qry, "抽取侧空而查询侧也空 → 两者被合并了")
 
+    def test_fts_handles_operator_chars(self):
+        """含 FTS5 操作符的查询不该崩，也不该静默返回空
+
+        fts5 的 MATCH 把 `-` `*` `^` `:` 当语法。此前 token 没加引号，
+        「Frida -hook」这类查询会报 `fts5: syntax error near "-"` —— 而这个
+        错误和「no such column」一起被同一个 except 吞掉、返回空列表，
+        所以一部分查询会静默失去关键词那一路。实测：把 except 收窄后，
+        评估跑到第 11 条查询就崩了。
+        """
+        import sqlite3
+        from core_schema import connect
+        from paths import DB as _db
+        import rag_core as rc
+        con = connect(_db)
+        try:
+            for q in ("Frida -hook", "C++ 与 Rust", "adb: 无线调试",
+                      "a*b", "x^y", 'quote"inside'):
+                try:
+                    rc.fts_search(con, q, 5)
+                except sqlite3.OperationalError as e:
+                    self.fail(f"查询 {q!r} 抛了 {e} —— token 该被引号包住")
+        finally:
+            con.close()
+
     def test_missing_credential_is_not_throttle(self):
         """缺凭据不是风控 —— 不该走退避
 
