@@ -643,20 +643,34 @@ def fts_search(con: sqlite3.Connection, query: str, k: int,
     expr = " AND ".join(toks)
     # 排除无信息块：FTS 走 SQLite，不会自动应用索引侧的长度过滤，
     # 所以这里要先粗筛（LENGTH，走 SQL）再精筛（info_len，走 Python）。
+    #
+    # ★ LENGTH 必须作用于【原文】，即 JOIN content_block —— block_fts 是 fts5
+    #   虚表，列只有 tok/item_uid/kind，没有 text。此前写成 LENGTH(text)，
+    #   SQL 直接报「no such column: text」，而下方的 except 把它吞成 return []：
+    #   于是从引入那次（c02071a）起，fts_search 恒返回空，hybrid 静默退化为
+    #   纯向量检索 —— 而 check_index 只比对 FTS 的【行数】，发现不了这件事。
+    #   实测：直接 MATCH 命中 192 条的查询，走这个函数得到 0 条。
     try:
         if item_filter:
             rows = con.execute(
-                f"SELECT rowid, bm25(block_fts), LENGTH(text) FROM block_fts "
-                f"WHERE block_fts MATCH ? AND item_uid=? "
-                f"ORDER BY bm25(block_fts) LIMIT ?", (expr, item_filter, k)).fetchall()
+                f"SELECT f.rowid, bm25(block_fts), LENGTH(cb.text) "
+                f"FROM block_fts f JOIN content_block cb ON cb.id = f.rowid "
+                f"WHERE block_fts MATCH ? AND f.item_uid=? "
+                f"ORDER BY bm25(block_fts) LIMIT ?",
+                (expr, item_filter, k)).fetchall()
         else:
             rows = con.execute(
-                f"SELECT rowid, bm25(block_fts), LENGTH(text) FROM block_fts "
+                f"SELECT f.rowid, bm25(block_fts), LENGTH(cb.text) "
+                f"FROM block_fts f JOIN content_block cb ON cb.id = f.rowid "
                 f"WHERE block_fts MATCH ? ORDER BY bm25(block_fts) LIMIT ?",
                 (expr, k)).fetchall()
         return [(r[0], r[1]) for r in rows if (r[2] or 0) >= MIN_INFO_CHARS]
-    except sqlite3.OperationalError:
-        return []
+    except sqlite3.OperationalError as e:
+        # 不能再静默 return [] —— 那会让 FTS 整条路消失而无人察觉。
+        # 只在「表还没建」这种可预期的情形下安静退出。
+        if "no such table" in str(e):
+            return []
+        raise
 
 
 # ─────────────────────── 混合检索 ───────────────────────

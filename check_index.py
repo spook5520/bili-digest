@@ -373,10 +373,29 @@ def check(verbose: bool = True) -> dict:
         pass
 
     # ④ FTS
+    #
+    # ★ 只比对行数【不够】：fts_search 一度因为一个错误的列名（LENGTH(text)
+    #   而 block_fts 没有 text 列）而恒返回空，而这里的行数一直显示一致 ——
+    #   索引在、查询全空，没人发现。所以再加一项「真的能查到吗」：
+    #   用几个高频词做一次实际检索，至少得有一条命中。
     try:
         fts_n = con.execute("SELECT COUNT(*) FROM block_fts").fetchone()[0]
     except sqlite3.OperationalError:
         fts_n = None
+
+    fts_works = None
+    if fts_n:
+        try:
+            import rag_core as rc
+            probe = con.execute(
+                "SELECT tok FROM block_fts LIMIT 1").fetchone()
+            word = (probe[0] if probe else "") or ""
+            if word:
+                fts_works = len(rc.fts_search(con, word, 3)) > 0
+            else:
+                fts_works = False
+        except Exception:
+            fts_works = False
 
     con.close()
 
@@ -386,6 +405,7 @@ def check(verbose: bool = True) -> dict:
         "missing": len(missing), "missing_by_kind": miss_by_kind,
         "orphan": len(orphan), "stale": len(stale),
         "fts": fts_n,
+        "fts_works": fts_works,
         "consistent": not missing and not orphan and not stale,
     }
 
@@ -405,7 +425,12 @@ def check(verbose: bool = True) -> dict:
             print(f"    ✗ 文本已变但向量未更新：{len(stale)}")
         if fts_n is not None:
             flag = "✓" if fts_n == report["blocks"] else "✗"
-            print(f"  FTS 索引        {fts_n}  [{flag}]")
+            extra = ""
+            if fts_works is False:
+                extra = "  ★ 但实际查不到任何结果（fts_search 失效）"
+            elif fts_works is True:
+                extra = "（实查可用）"
+            print(f"  FTS 索引        {fts_n}  [{flag}]{extra}")
         print(f"\n  {'✓ 一致' if report['consistent'] else '✗ 不一致 —— 跑 build_kb_index.py 重建'}")
 
     return report
