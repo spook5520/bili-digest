@@ -76,7 +76,7 @@ def index_item(con, uid: str, verbose: bool = False) -> dict:
     # ★ 这里【故意】不碰向量索引，原因要说清：
     #   最初写了 rc.index_chunks(con, vi, only_item=uid) —— 从签名看它
     #   就是「只索引某个条目」，但实测【它动了全局状态】：
-    #   vec_state 从 60281 掉到 59858（少 423）。
+    #   vec_state 从 60281 掉到 59858（少 423，均为当时的观测值）。
     #   查实现才发现那句「vec_state 只作为辅助记录，与镜像对齐（删掉多余项）」——
     #   它按【key 镜像】判定哪些是多余的，而我这里新建的 VectorIndex 与
     #   库中镜像状态未必一致，于是「对齐」删掉了不该删的。

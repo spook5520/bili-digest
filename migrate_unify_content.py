@@ -290,7 +290,7 @@ def sync_derived(con, uid: str = None, verbose: bool = False) -> dict:
             #   ③ 于是每次调用都留下「块在索引不在」的缺口，
             #      并且 usearch 里累积一批指向已删块的孤儿
             # 实测：反复调 sync 让 FTS/向量缺口反复出现（我修了三次），
-            # 而 usearch 累积到 66409 条（库只有 60281）——
+            # 而 usearch 累积到 66409 条（当时库只有 60281 条）——
             # 那 6128 个孤儿里很大一部分就是这里的旧 id。
             #
             # 判据用 hash（内容指纹），不用「有没有块」——
