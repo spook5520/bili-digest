@@ -125,6 +125,28 @@ class TestInvariants(unittest.TestCase):
         if not ext:
             self.assertTrue(qry, "抽取侧空而查询侧也空 → 两者被合并了")
 
+    def test_missing_credential_is_not_throttle(self):
+        """缺凭据不是风控 —— 不该走退避
+
+        实测：无 B站登录态时，抓取失败会被 batch_refine 判成「本批风控明显」，
+        冷却一路翻倍（30 → 60 → … → 900）。而退避对缺凭据【毫无作用】——
+        233 条待抓的会白等很久。所以要在开头先确认凭据在，不在就停。
+
+        这条锁的是「两种失败被分开处理」这个区分本身。
+        """
+        import inspect
+        import batch_refine as br
+        src = inspect.getsource(br.run)
+        self.assertIn("load_credential", src,
+                      "run() 应在开工前检查凭据 —— 否则缺凭据会被当成风控去退避")
+        # 而那个检查必须在「进入批次循环」之前
+        i_cred = src.find("load_credential")
+        i_loop = src.find("for i in range(0, len(todo), batch)")
+        self.assertNotEqual(i_cred, -1)
+        self.assertNotEqual(i_loop, -1)
+        self.assertLess(i_cred, i_loop,
+                        "凭据检查应在批次循环之前（否则第一批就已经白跑了）")
+
     def test_backoff_remembers_congestion_point(self):
         """风控后的冷却不得回落到触发风控的水平
 

@@ -127,6 +127,17 @@ def run(batch: int, cooldown: int, max_total: int = 0) -> None:
     if max_total:
         todo = todo[:max_total]
 
+    # 先确认凭据在 —— 缺凭据与风控【看起来都是"本批失败"】，而处置完全相反：
+    # 风控要退避，缺凭据要立刻停（退避再多也没用，只会白等）。
+    # 实测：无凭据时 B站客户端启发式把失败判成风控，冷却一路翻倍到 900s。
+    try:
+        import bili_digest as _bd
+        _bd.load_credential()
+    except SystemExit as e:
+        print(f"\n  [!] 抓取需要 B站登录态，而当前没有：\n{e}")
+        print("\n  （这类失败不是风控 —— 退避无用，所以在这里就停）")
+        return
+
     print(f"  待抓取 {len(todo)} 条，每批 {batch} 条，批间冷却 {cooldown}s")
     t0 = time.time()
     processed = 0
