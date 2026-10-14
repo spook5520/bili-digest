@@ -225,6 +225,87 @@ def check_data_completeness(verbose: bool = True) -> dict:
     return r
 
 
+def check_decision_consistency(verbose: bool = True, sample: int = 100000) -> dict:
+    """多处判定的一致性 —— 「同一件事在多处各判各的」是本项目反复出现的病
+
+    已发生过并修掉的实例（都是撞见、不是检出）：
+      · 算分：score_item vs score_from_prefetch（曾差 0.14）
+      · 分级：decide vs sweep（曾 78 条不同）
+      · 源权重缺省：一处用中位数、别处用 0.5（曾 4/60 条不一致）
+      · 无信息块口径：FTS / 向量 / 检查工具三处（曾数字对不上）
+
+    这个检查把「两条路径是否给同样的答案」变成自动的：任一处改动后，
+    跑它就能立刻看到差异，不用等到某个具体现象暴露出来。
+
+    ★ 必须用【全量】样本：滞回（HYSTERESIS）只在分数落在阈值带内的条目上
+      起作用，而前 60 条恰好都不在带内 —— 用小样本时，即使真的把
+      sweep 的 prev_tier 断掉，检查仍报「一致」（实测如此）。
+    """
+    import rag_core as rc
+    import lifecycle as lc
+    con = sqlite3.connect(str(DB))
+    con.row_factory = sqlite3.Row
+    r = {}
+    try:
+        pf = lc._prefetch(con)
+        rules = lc.load_blocklist(con)
+        uids = [x["uid"] for x in
+                con.execute(f"SELECT uid FROM item LIMIT {int(sample)}")]
+        score_diff = []
+        for uid in uids:
+            a = lc.score_item(con, uid, rules)
+            row = con.execute("SELECT * FROM item WHERE uid=?", (uid,)).fetchone()
+            if not row or a.get("score") is None:
+                continue
+            b = lc.score_from_prefetch(dict(row), pf, rules)
+            if abs((a.get("score") or 0) - (b.get("score") or 0)) > 1e-6:
+                score_diff.append(uid)
+        r["算分两路径差异"] = len(score_diff)
+        r["算分样本"] = len(uids)
+
+        # 分级两路径：decide（逐条查）vs sweep（预取）。它们曾差 78 条。
+        # 注意：这两者【是独立实现】—— 对比才有意义。
+        # （先前这里比的是 pf.src_median vs median_weight，而前者就是调后者
+        #   得来的，等于比同一个函数的两次调用，永远相等 —— 那是个无效检查，
+        #   改一处缺省值它仍报「一致」。）
+        try:
+            dec = {}
+            for uid in uids:
+                d = lc.decide(con, uid, apply=False)
+                if isinstance(d, dict) and d.get("tier"):
+                    dec[uid] = d["tier"]
+            sw_res = lc.sweep(con, apply=False, limit=100000, with_uid=True)
+            sw_map = sw_res.get("by_uid") or {}
+            if sw_map:
+                diff = [u for u in dec if sw_map.get(u) and sw_map[u] != dec[u]]
+                r["分级两路径差异"] = len(diff)
+                r["分级样本"] = len(dec)
+            else:
+                r["分级两路径差异"] = None      # sweep 未返回逐条结果
+        except Exception as e:
+            r["分级两路径差异"] = None
+            r["分级检查错误"] = f"{type(e).__name__}: {str(e)[:60]}"
+    except Exception as e:
+        r["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        con.close()
+    if verbose:
+        print("\n  判定一致性：")
+        d = r.get("算分两路径差异", 0)
+        print(f"    算分（score_item vs score_from_prefetch）："
+              f"{'✓ 一致' if not d else f'✗ {d} 条不同'}"
+              f"（样本 {r.get('算分样本', 0)}）")
+        g = r.get("分级两路径差异")
+        print(f"    分级（decide vs sweep）："
+              f"{'✓ 一致' if g == 0 else (f'✗ {g} 条不同' if isinstance(g, int) else '（无法比对）')}"
+              f"（样本 {r.get('分级样本', 0)}）")
+        if r.get("分级检查错误"):
+            print(f"      {r['分级检查错误']}")
+        if r.get("error"):
+            print(f"    ✗ {r['error']}")
+    return r
+
+
 def check(verbose: bool = True) -> dict:
     con = sqlite3.connect(str(DB))
     con.row_factory = sqlite3.Row
@@ -344,6 +425,7 @@ def main():
 
     if not a.data:
         r = check()
+        check_decision_consistency()
     else:
         r = {"consistent": True}
 

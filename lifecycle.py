@@ -837,7 +837,7 @@ def score_from_prefetch(item: dict, pf: dict, rules: dict) -> dict:
 
 
 def sweep(con: sqlite3.Connection, apply: bool = False,
-          limit: int = 100000) -> dict:
+          limit: int = 100000, with_uid: bool = False) -> dict:
     """全库分级（幂等，可反复跑）
 
     用预取数据避免 N+1；总查询数恒定，与条目数无关。
@@ -848,6 +848,8 @@ def sweep(con: sqlite3.Connection, apply: bool = False,
             "published_at,duration_sec,extras")
     rows = con.execute(f"SELECT {cols} FROM item LIMIT ?", (limit,)).fetchall()
     out = {"total": 0, "by_tier": {}}
+    if with_uid:
+        out["by_uid"] = {}
 
     for r in rows:
         item = {k: r[k] for k in r.keys()}
@@ -877,6 +879,8 @@ def sweep(con: sqlite3.Connection, apply: bool = False,
 
         out["total"] += 1
         out["by_tier"][tier] = out["by_tier"].get(tier, 0) + 1
+        if with_uid:
+            out["by_uid"][item["uid"]] = tier
         if apply:
             set_tier(con, item["uid"], tier, s["score"], reason, s["ttl"],
                      dims=_dims_snapshot(s))
