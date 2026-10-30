@@ -276,22 +276,6 @@ python ingest/import_collections.py               # 以上四种 → knowledge.d
 `kb.py import --digest <目录>` 是另一回事：它导入旧的 `bili-digest-out/` 单视频产物，
 不读 `shelf.db`。
 
-## 🧪 测试与自检
-
-```bash
-python -m unittest test_core      # 380 条；有库约 60 秒，空库约 20 秒
-python tools/smoke_cli.py         # 子命令冒烟：14 条只读命令真跑 + 16 条只验 --help
-```
-
-单元测试（约 340 条）自包含，clone 下来直接跑就是绿的。
-另有约 40 条**集成断言**检查库里实际情况（弹幕是否都带时间戳、派生摘要是否都进了块、
-分档统计是否互补），它们用 `@requires_library` 守着 —— 没有本地数据时自动 skip，
-**不是配置错了**。
-
-`smoke_cli` 的判据是「输出特征」而不是退出码：`expand` 必须打出 `[mm:ss]` 或 `▶`、
-`popularity` 必须打出 `播放=N`。只看退出码的检查漏过一类静默失效 ——
-命令 exit 0、只打标题、正文一行没有。
-
 ## 📄 许可与隐私
 
 MIT，见 [LICENSE](./LICENSE)。

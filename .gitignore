@@ -1,8 +1,9 @@
-# ── 内部工具（本地跑，不发布）──
+# ── 测试与内部工具（本地跑，不发布）──
 #
-# 都是开发期的排查脚本，依赖本机的库与目录结构，对使用者没有意义。
-# 测试不在此列：test_core.py 里约 340 条自包含单元测试对任何环境都有意义；
-# 依赖本地数据的约 40 条用 @requires_library 自动 skip（见其模块 docstring）。
+# 测试与排查脚本都依赖本机的库、目录结构与本机工具链。
+# 仓库只放项目本身，这些留在开发机上。
+test_core.py
+tools/smoke_cli.py
 _audit_portability.py
 _mutation_test.py
 _sweep_params.py
