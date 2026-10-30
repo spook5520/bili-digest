@@ -61,6 +61,7 @@ from paths import DB, PLATFORM, bili_uid, item_url  # noqa: E402
 
 try:
     from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
 except ImportError:  # pragma: no cover
     print("需要 mcp SDK：pip install mcp", file=sys.stderr)
     raise
@@ -93,7 +94,12 @@ _CACHE: dict = {}
 def _get_index():
     if "vi" not in _CACHE:
         import rag_core as rc
-        _CACHE["vi"] = rc.VectorIndex(str(HERE / "vectors.usearch"))
+        # readonly=True 走 mmap。这个进程是【常驻】的：
+        # 用 load 会一直占 565 MB，而 mmap 只占 1 MB
+        # （实测 144253 条 / 335 MB 索引，热态下的常驻内存）。
+        # 代价是每次检索多约 4 ms —— 对常驻服务而言，
+        # 省 564 MB 常驻内存比那 4 ms 重要得多。
+        _CACHE["vi"] = rc.VectorIndex(str(HERE / "vectors.usearch"), readonly=True)
     return _CACHE["vi"]
 
 
@@ -112,6 +118,27 @@ def _warmup() -> None:
             rc.deps()                     # 触发 fastembed 模型加载
             import jieba
             jieba.lcut("预热")             # 触发词典加载
+
+            # ★ 晚交互重排的模型也要预热。
+            #
+            # 它是 item 粒度的默认路径（MCP 这边不关重排），而 mLateOn 是 1.25 GB、
+            # 冷加载实测 7.17 秒 —— 不预热的话，宿主第一次调 kb_search 时
+            # 仍要干等这 7 秒，预热就白做了。
+            #
+            # 缓存不存在时 available() 返回 False，跳过 —— 那时 rerank 本身就是 no-op。
+            try:
+                import lateon as _lo
+                from core_schema import connect as _connect
+                from paths import DB as _DB
+                _c = _connect(_DB)
+                try:
+                    if _lo.available(_c):
+                        _lo._model()
+                finally:
+                    _c.close()
+            except Exception:
+                pass
+
             _CACHE["warm"] = True
         except Exception as e:
             _CACHE["warm_error"] = f"{type(e).__name__}: {str(e)[:80]}"
@@ -146,8 +173,59 @@ DATA_BOUNDARY = (
 )
 
 
+def _trim_hits(hits, keep_items: int = 3):
+    """前 keep_items 个【不同条目】给全字段，其余只留定位信息
+
+    ★ 第一版按【条数】算（前 3 条全字段），实测有害，已改。
+      错在依据误用：48 章的命中曲线是 granularity="item" 测的，
+      而这里默认 block 粒度 —— 10 条来自约 5 个条目。
+      按条数砍会砍掉「某条目的唯一代表块」：
+
+        实测 200 条查询：被精简的 1400 个位置里
+        **49% 是某个条目的首次出现**（砍掉即丢失该视频）
+        结果保留正文只能看到 2 个不同条目（原为 5 个）
+
+    ★ 改成按【不同条目】算：第一个出现的条目给全字段，
+      同条目的后续块和更远的条目只留 uid/title/score/time + same_as 标记。
+
+    依据仍然成立（多给的没换到命中、且独立拖累下游），
+    但账要记在【条目】上，不是【条数】上 —— 因为对使用者而言
+    「多一个可看的视频」才是增量，「同一视频的第二个段落」不是。
+
+    需要正文时用 kb_expand（同条目上下文）或 kb_item（整条提炼）。
+    这是【输出层】精简，不改检索与排序。
+    """
+    if not hits or len(hits) <= keep_items:
+        return hits
+    seen = []
+    out = []
+    for h in hits:
+        u = h.get("item_uid") or h.get("uid")
+        if u is not None and u not in seen and len(seen) < keep_items:
+            seen.append(u)
+            out.append(h)
+            continue
+        slim = {}
+        for k in ("item_uid", "uid", "title", "score", "time", "kind"):
+            if h.get(k) is not None:
+                slim[k] = h[k]
+        if u in seen:
+            slim["same_as"] = "同条目另一块，正文见该条目首条或 kb_expand"
+        out.append(slim)
+    return out
+
+
 def _jsonl(obj) -> str:
-    """所有工具返回值的唯一出口（带数据边界声明）"""
+    """所有工具【正常】返回值的唯一出口（带数据边界声明）
+
+    预期失败【不要】走这里 —— 用 raise ToolError(...)。理由（MCP 规范）：
+    "Errors that originate from the tool SHOULD be reported inside the result
+     with is_error set to true, not as an MCP protocol-level error, so the LLM
+     can see and self-correct."
+    而把 {"error": ...} 当正常结果返回时，isError 恒为 false，模型只能靠解析
+    文本才能发现失败 —— 结构性信号丢了。SDK 的 ToolError 会把它转成
+    is_error=True 且消息仍在 content 里（实测确认）。
+    """
     return DATA_BOUNDARY + "\n" + json.dumps(
         obj, ensure_ascii=False, indent=1, default=str)
 
@@ -213,7 +291,8 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
                                "count": 0,
                                "note": "未找到相关内容 —— 该主题可能尚未抓取/提炼"})
             return _jsonl({"query": query, "granularity": granularity,
-                           "mode": mode, "count": len(hits), "hits": hits})
+                           "mode": mode, "count": len(hits),
+                           "hits": _trim_hits(hits)})
         finally:
             con.close()
 
@@ -271,7 +350,7 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
             if h.get("url"):
                 item["url"] = h["url"]
             out.append(item)
-        return _jsonl({"query": query, "count": len(out), "hits": out})
+        return _jsonl({"query": query, "count": len(out), "hits": _trim_hits(out)})
     finally:
         con.close()
 
@@ -292,7 +371,7 @@ def kb_item(item_uid: str) -> str:
             "LEFT JOIN lifecycle l ON l.item_uid=i.uid WHERE i.uid=?",
             (item_uid,)).fetchone()
         if not r:
-            return _jsonl({"error": f"没有条目 {item_uid}"})
+            raise ToolError(f"知识库中没有条目 {item_uid}")
 
         out = {"item_uid": r["uid"], "platform": r["platform"],
                "item_id": r["item_id"], "title": r["title"],
@@ -333,7 +412,21 @@ def kb_item(item_uid: str) -> str:
                          "共享主题词、Obsidian 双链。hops=1 只看直接关联，hops=2 含间接关联。"
                          "用于「还有哪些相关的」「类似的视频」类追问。")
 def kb_related(item_uid: str, limit: int = 8, hops: int = 2) -> str:
-    """
+    """沿知识图谱扩展：返回与某条目相连的其它条目
+
+    ★ 结果按边类型分组，各组的语义【差别很大】，不要一律读成「内容相关」：
+
+        shared_topic   共享主题 —— 内容线索，最接近「内容上相关」
+        shared_tag     共享标签 —— 内容线索（标签由 UP 打，粒度较粗）
+        same_author    同一 UP 主 —— 来源线索，内容未必相关
+        same_batch     同一次刷到的 —— 【行为线索】：收藏时间邻近（默认 30 分钟窗内）。
+                       它说明「当时它们在我脑子里是同一类」，而不是内容相似。
+                       实测例子：一个讲闪光灯敲铁盆的物理实验，与一个讲水月观音像
+                       的文物视频被判为同批次（收藏相差不到 1 分钟）——
+                       这条边是对的（当时确实一起刷到），但不代表内容相关。
+
+    要「内容相关」看 shared_topic / shared_tag；要找「当时一起看的那批」看 same_batch。
+
     Args:
         item_uid: 条目 uid 或 BV 号
         limit: 每层返回条数
@@ -347,7 +440,7 @@ def kb_related(item_uid: str, limit: int = 8, hops: int = 2) -> str:
         r = con.execute("SELECT author_uid,author_name,title FROM item WHERE uid=?",
                         (item_uid,)).fetchone()
         if not r:
-            return _jsonl({"error": f"没有条目 {item_uid}"})
+            raise ToolError(f"知识库中没有条目 {item_uid}")
 
         out = {"item_uid": item_uid, "title": r["title"], "author": r["author_name"]}
 
@@ -411,7 +504,23 @@ def kb_stats(top_topics: int = 15) -> str:
     try:
         out = {}
         out["items"] = con.execute("SELECT COUNT(*) FROM item").fetchone()[0]
+        # ★ 有效条目 vs 空壳 —— 只看 items 会低估缺口。
+        # 实测 1269 个条目里 722 个（57%）一个块都没有，在检索里完全不可见，
+        # 只占数字。口径从 item 表算，保证「有效 + 空壳 = 总数」自洽。
+        out["items_with_content"] = con.execute(
+            "SELECT COUNT(*) FROM item WHERE uid IN "
+            "(SELECT DISTINCT item_uid FROM content_block)").fetchone()[0]
+        out["items_empty"] = con.execute(
+            "SELECT COUNT(*) FROM item WHERE uid NOT IN "
+            "(SELECT DISTINCT item_uid FROM content_block)").fetchone()[0]
         out["blocks"] = con.execute("SELECT COUNT(*) FROM content_block").fetchone()[0]
+        # 覆盖分级：只有 full（有字幕）那档，「它说了什么」才是真知道的。
+        # 用户问「有没有」时，这三种情况该给的回答完全不同。
+        try:
+            import kb_cov as _cov
+            out["coverage"] = _cov.library(con)
+        except Exception:
+            out["coverage"] = None
 
         out["by_kind"] = {r[0]: r[1] for r in con.execute(
             "SELECT kind, COUNT(*) FROM content_block GROUP BY kind ORDER BY -COUNT(*)")}
@@ -462,6 +571,158 @@ def kb_annotate(item_uid: str, text: "str | None" = None, kind: str = "note") ->
             "SELECT kind,text FROM annotation WHERE item_uid=? ORDER BY created_at",
             (item_uid,))]
         return _jsonl({"item_uid": item_uid, "count": len(rows), "annotations": rows})
+    finally:
+        con.close()
+
+
+@server.tool(description="时间维度的问题：热点（近 N 天被多个条目、多个 UP 讲的主题）、"
+                         "某 UP 的视频时间线（可限时间范围）、沉寂话题（以前讲得多、"
+                         "近来没人提）、首发（谁最早讲了某关键词）。"
+                         "问题里出现「最近」「这段时间」「热点」「几月几号之后」时用它，"
+                         "而不是 kb_search —— 后者是「找一条」，这几个是「看一批 + 按时间排」。")
+def kb_trends(hot_days: int = 0, author: "str | None" = None,
+              since: "str | None" = None, until: "str | None" = None,
+              dormant_days: int = 0, first_mention_of: "str | None" = None,
+              min_items: int = 2, limit: int = 20) -> str:
+    """
+    Args:
+        hot_days: 热点窗口（天）。如 7 = 近一周，30 = 近一月。0 表示不用这项
+        author: UP 主名字（模糊匹配）
+        since: 起始日期 YYYY-MM-DD（配合 author 用，即「从这天之后的视频」）
+        until: 截止日期 YYYY-MM-DD
+        dormant_days: 沉寂窗口（天）：以前讲过、近 N 天没人再提
+        first_mention_of: 关键词：查谁最早提到它
+        min_items: 热点至少被几条讲过（默认 2）
+        limit: 每项最多返回多少条
+    """
+    import trends as tr
+    con = _con()
+    con.row_factory = sqlite3.Row
+    try:
+        out = {}
+        if hot_days:
+            rows = tr.trends(con, days=hot_days, min_items=min_items, limit=limit)
+            out["hot"] = {
+                "window_days": hot_days,
+                "note": "按「几个条目 + 几个不同 UP」排 —— 只有条数会把同一 UP 连发当热点",
+                "topics": [{"topic": t["topic"], "n_items": t["n_items"],
+                            "n_authors": t["n_authors"], "span":
+                            "%s ~ %s" % (t["earliest"], t["latest"])} for t in rows],
+            }
+        if author:
+            r = tr.author_timeline(con, author, since, until)
+            r["items"] = r.get("items", [])[:limit]
+            out["author"] = r
+        if dormant_days:
+            out["dormant"] = {
+                "window_days": dormant_days,
+                "topics": tr.dormant_topics(con, quiet_days=dormant_days, limit=limit),
+            }
+        if first_mention_of:
+            out["first_mention"] = {
+                "keyword": first_mention_of,
+                "items": tr.first_mention(con, first_mention_of, limit=limit),
+            }
+        if not out:
+            # 预期失败该 raise ToolError —— 项目里有一条测试守着这个规矩
+            # （把 {"error": ...} 当正常结果返回时 isError 恒为 false，
+            #  模型只能靠解析文本才发现失败，结构性信号丢了）
+            raise ToolError("至少给一个参数："
+                            "hot_days / author / dormant_days / first_mention_of")
+        return _jsonl(out)
+    finally:
+        con.close()
+
+
+@server.tool(description="高能时刻：用【弹幕密度】回答「这条视频哪段值得看」。"
+                         "弹幕是库里最大的内容块（4.4 万条，占 32%），每条都带时间戳，"
+                         "按分钟聚起来就是一条「什么时候好看」的曲线。"
+                         "还会判别峰值是【在叫好】还是【在争论】（从弹幕原文判，不是猜）——"
+                         "两者用途不同：叫好说明有干货，争论说明有分歧、值得知道大家在争什么。"
+                         "注意：密度高只说明热闹，不说明好（争议和翻车也会出峰）。")
+
+def kb_expand(block_id: int, n: int = 2) -> str:
+    """把一个块的上下文展开出来（粗定位之后按需取细证据）
+
+    为什么要它：检索结果默认只给一段证据。想知道「这段话前后在讲什么」时，
+    再调这个把同一期视频里时间上相邻的块取出来，而不是重新检索一遍。
+
+    依据 Noēsis（arXiv 2609.07663）的 two-tier context：骨架先给，
+    verbatim hydration（逐字展开）按需 —— 实测能省 20~30% 的 prompt。
+
+    Args:
+        block_id: content_block.id（kb_search 结果里的 evidence.id）
+        n: 前后各取几块（默认 2）
+    """
+    import expand as _expand
+    con = _con()
+    try:
+        r = _expand.around(con, int(block_id), int(n))
+        if r.get("error"):
+            raise ToolError(r["error"])
+        if not r.get("blocks"):
+            return _jsonl({"uid": r.get("uid"), "title": r.get("title"),
+                           "blocks": [], "note": r.get("note")})
+        return _jsonl({
+            "uid": r.get("uid"), "title": r.get("title"),
+            "anchor_id": int(block_id),
+            "blocks": [{"offset_sec": b["offset_sec"], "text": b["text"],
+                        "is_anchor": b["is_anchor"]} for b in r["blocks"]],
+            "note": r.get("note"),
+        })
+    finally:
+        con.close()
+
+def kb_highlights(item_uid: str, top: int = 5, bucket_sec: int = 60) -> str:
+    """
+    Args:
+        item_uid: 条目 uid 或 BV 号
+        top: 返回最热闹的几段
+        bucket_sec: 分桶秒数（长视频用 60，短视频用 10）
+    """
+    import highlights as hl
+    from paths import bili_uid
+    uid = item_uid if ":" in item_uid else bili_uid(item_uid)
+    con = _con()
+    try:
+        w = hl.worthwhile(con, uid, bucket_sec)
+        if "shape" not in w:
+            raise ToolError(w.get("note") or f"条目 {uid} 没有可用的弹幕数据")
+        ms = hl.moments(con, uid, top=top, bucket_sec=bucket_sec)
+        return _jsonl({"uid": uid, "shape": w["shape"], "total_danmaku": w["total"],
+                       "duration_sec": w["duration_sec"],
+                       "peak": {"at_min": w["peak_at_min"], "n": w["peak_n"],
+                                "ratio_vs_median": w["ratio"]},
+                       "caveat": w["note"],
+                       "moments": ms})
+    finally:
+        con.close()
+
+
+@server.tool(description="热度：用库里的播放量/点赞/弹幕数排序与筛选。"
+                         "这些字段一直在 item.extras 里（play/view/like/reply_count/"
+                         "danmaku_count），而检索此前完全不看 —— "
+                         "于是「哪个视频讲这个讲得最好」只能按语义相似度排。"
+                         "而相似度和「值不值得看」是两件事。"
+                         "缺值的条目会排在最后，且报 null 而不是 0（没数据 ≠ 播放量为 0）。")
+def kb_popularity(item_uids: str, by: str = "play", top: int = 10) -> str:
+    """
+    Args:
+        item_uids: 条目 uid 或 BV 号，逗号分隔
+        by: play(播放) / like(点赞) / reply(评论数) / danmaku(弹幕数)
+        top: 最多返回几条
+    """
+    import popularity as pop
+    from paths import bili_uid
+    uids = [u.strip() for u in item_uids.split(",") if u.strip()]
+    uids = [u if ":" in u else bili_uid(u) for u in uids]
+    con = _con()
+    try:
+        ranked = pop.rank(con, uids, by=by)[:top]
+        rows = [{"uid": u, "value": v, **pop.stats_of(con, u)} for u, v in ranked]
+        return _jsonl({"by": by, "count": len(rows),
+                       "note": "value 为 null 表示该条目没有这项数据（不等于是 0）",
+                       "items": rows})
     finally:
         con.close()
 

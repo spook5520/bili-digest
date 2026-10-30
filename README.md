@@ -4,75 +4,76 @@
 
 **把 B站收藏变成本地可检索的知识库**
 
-抓字幕 / 弹幕 / 评论 &nbsp;→&nbsp; LLM 提炼成结构化条目 &nbsp;→&nbsp; 按内容搜索
+字幕 · 弹幕 · 评论 → LLM 提炼 → 按内容搜索 · 跨条目综合 · 时间维度查询
 
 <img src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
 <img src="https://img.shields.io/badge/Deps-4-2ea043?style=for-the-badge" alt="Deps" />
-<img src="https://img.shields.io/badge/Tests-119%20passing-success?style=for-the-badge" alt="Tests" />
 <img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="License" />
-
-**接手开发的话先看 [HANDOVER.md](HANDOVER.md)**——里面有本地独有的工具清单、未完成的线索、以及几条踩过的坑。
 
 </div>
 
 ---
 
-## 快速开始
+B站收藏夹只能按标题找。这个工具把每个视频的**字幕、弹幕、评论**抓下来，交给 LLM
+提炼成结构化条目（摘要 · 要点 · 观众视角 · 主题词 · 洞察 · 评分），存进一个本地 SQLite
+—— 之后就能**按内容搜**。
 
 ```bash
-pip install fastembed usearch jieba numpy     # 1. 装依赖
-python doctor.py                              # 2. 自检（会告诉你还缺什么）
-python kb.py init && python kb.py import      # 3. 建库并导入收藏
-python kb.py fetch --limit 20                 # 4. 抓内容
-python kb.py derive --limit 20                # 5. 提炼
-python kb.py search "你的问题"                 # 6. 搜
+kb.py search "我收藏里有哪些视频讲过某个主题"
+kb.py search "这句话是哪个视频里讲的"      # 定位到具体某一句
+kb.py trends --hot 30                     # 最近哪些话题被多个 UP 在讲
+kb.py trends --author <名字>               # 某个 UP 的更新节奏
+kb.py highlights <uid>                    # 这条视频哪段值得看（按弹幕密度）
+kb.py popularity --by play                # 哪个视频更值得看
 ```
 
-首次检索或提炼会自动下载嵌入模型（约 90MB），之后检索离线可用。
+检索全程在本地跑（本地 ONNX 嵌入模型 + 全文索引，无网络调用）。只有抓取（B站 API）
+和提炼（LLM 端点）会出网。**不需要 GPU，也不需要外部向量数据库** ⚡
 
-## 配置
-
-`python doctor.py` 逐项检查依赖、数据目录、嵌入模型、索引、B站凭据、LLM 连通性。也可 `cp .env.example .env` 写入文件。
-
-**B站凭据**（抓收藏夹 / 弹幕 / 评论需要）
-
-最简单：扫码登录 —— 生成二维码、手机 B站 App 扫、凭证写进 `.env`
+## 📦 安装
 
 ```bash
-python qrlogin.py                     # 扫完自动写 .env（不进版本库）
+pip install fastembed usearch jieba numpy
+python quality/doctor.py          # 自检，会告诉你还缺什么
 ```
 
-也可以手动提供（三种任选）：
+## 🚀 快速开始
 
 ```bash
-export KB_BILI_SESSDATA=<值>                   # 推荐
-export KB_BILI_HIVE=/path/to/account.hive     # 或：客户端登录态文件
-python kb.py fetch BVxxxx --sessdata <值>      # 或：命令行临时用
+python kb.py init && python kb.py import      # 建库并导入收藏夹
+python kb.py fetch --limit 20                 # 抓内容（字幕/弹幕/评论）
+python kb.py derive --limit 20                # LLM 提炼
+python kb.py search "你的问题"                 # 搜
 ```
 
-取 SESSDATA 的手动办法：浏览器登录 B站 → `F12` → `Application` → `Cookies` → `SESSDATA`
-
-凭据查找顺序：`--sessdata` → `KB_BILI_HIVE` → `KB_BILI_SESSDATA` → `.env`（扫码写的那份）
-
-**LLM**（提炼 / 合成需要）— 任何 OpenAI 兼容端点
+首次搜索会下载嵌入模型（约 90MB），之后 🔒 **离线可用**。
+也可以用一条命令跑完抓取 + 提炼（断点续跑）：
 
 ```bash
+python ingest/batch_refine.py --batch 20 --max 60
+```
+
+> 💡 `--batch` 是**每批**条数，`--max` 才是本次总数 —— 不配 `--max` 会一直跑到队列空。
+
+## ⚙️ 配置
+
+两项凭据，写进 `.env` 或设为环境变量。
+
+```bash
+# B站登录态（抓内容需要）—— 推荐扫码，凭证自动写 .env
+python ingest/qrlogin.py
+
+# LLM 端点（提炼需要）—— 任何 OpenAI 兼容端点都行
 KB_LLM_BASE=https://api.deepseek.com/v1
 KB_LLM_MODEL=deepseek-chat
 KB_LLM_KEY=<key>
 ```
 
-指向本地服务可让内容不出网：
-
-```bash
-KB_LLM_BASE=http://127.0.0.1:8000/v1          # vLLM
-KB_LLM_BASE=http://127.0.0.1:11434/v1         # Ollama
-KB_LLM_BASE=http://127.0.0.1:1234/v1          # LM Studio
-KB_LLM_KEY=not-needed
-```
+指向本地推理服务即可让内容完全不出网（vLLM `127.0.0.1:8000/v1`、Ollama
+`127.0.0.1:11434/v1`、LM Studio `127.0.0.1:1234/v1`，此时 key 随便填）。
 
 <details>
-<summary><b>全部可配置项</b></summary>
+<summary>全部可配置项</summary>
 
 | 变量 | 默认 | 说明 |
 | :--- | :--- | :--- |
@@ -91,7 +92,7 @@ KB_LLM_KEY=not-needed
 
 </details>
 
-## 用法
+## 📖 用法
 
 ### 抓取
 
@@ -99,209 +100,173 @@ KB_LLM_KEY=not-needed
 kb.py fetch --limit 20                 # 批量
 kb.py fetch --uid bilibili:BVxxxx      # 单条
 kb.py fetch --sources meta,sub         # 精简模式（省请求、降风控）
-python refetch_blocks.py --check       # 找出抓过但漏了弹幕/评论的条目
-python batch_refine.py                 # 批量全流程（断点续跑 + 自适应冷却）
 ```
 
-依赖项：`meta` · `sub`（字幕）· `dm`（弹幕）· `reply`（评论）。触发风控时返回 HTTP 412，`batch_refine.py` 会按失败率自适应冷却。
+按需选素材：`meta` 元数据 · `sub` 字幕 · `dm` 弹幕 · `reply` 评论。
+触发风控（HTTP 412）时批处理会自适应冷却，可连抓数十条。
 
 ### 提炼
 
 ```bash
-kb.py derive --limit 20                       # 批量
-kb.py derive --uid bilibili:BVxxxx --force    # 重提炼
-kb.py derive --incremental                    # 只提炼素材有增长的条目
-kb.py synth --report                          # 跨条目综述
+kb.py derive --limit 20                # 批量
+kb.py derive --uid bilibili:BVxxxx     # 单条
 ```
 
-产出字段：`摘要` `要点` `观众视角` `主题词` `洞察` `五维评分`。每条洞察带 `block_id`，可回查原文。
-
-### 维护素材增长
-
-`grow.py` 检测弹幕/评论的计数变化，决定是否重抓并按增量提炼。
-
-```bash
-python grow.py                 # 只探测（一次 view 接口调用），列出有增长的条目
-python grow.py --apply         # 增长超过门槛才重抓 + 增量提炼
-python grow.py --min-growth 50 # 门槛（默认 30 条）
-```
-
-判据用 `danmaku_count` / `reply_count` 的声明值，不用「块数与计数的差距」——后者会把抓取上限误判成漏抓。增量结果写入 `growth` 字段：`new_points` / `new_audience` / `new_insights` / `revisions`。
+产出摘要 / 要点 / 观众视角 / 主题词 / 洞察 / 五维评分。
 
 ### 检索
 
 ```bash
-kb.py search "..."                # 块级（默认）：定位到哪句话
-kb.py search "..." -g seg         # 段级
-kb.py search "..." -g item        # 条目级：哪个视频
-kb.py search "..." -g topic       # 主题级：按主题归组
-kb.py search "..." --since 7d     # 时间过滤
-kb.py search "..." --partitioned  # 分区链路
-kb.py search "..." --min-duration 300 --max-blocks 500   # 形式过滤
+kb.py search "问题"                     # 默认块粒度，定位到具体某一句
+kb.py search "问题" --granularity item   # 条目粒度（哪个视频），自动聚合 + 附摘要
+kb.py search "问题" -g item --rerank     # 同上，再加晚交互重排（top-1 更高，但慢约 5 秒）
+kb.py search "问题" --fast               # 纯全文检索，不加载嵌入模型（2.2 秒 → 1.8 秒，R@10 略降）
+kb.py search "问题" --since 30d          # 时间过滤
+kb.py search "问题" --deep               # 口语查询改写后再搜（多一次 LLM 调用）
 ```
 
-**质量基线**（用条目自身信息造查询、期望命中自己，142 条样本）
-
-| 档 | 仅向量 | 仅 FTS | 融合 RRF |
-| :--- | :--- | :--- | :--- |
-| 标题 | 88% / 0.91 | 90% / 0.90 | 95% / 0.97 |
-| 主题词 | 58% / 0.66 | 5% / 0.05 | 58% / 0.66 |
-| 摘要片段 | 70% / 0.72 | 0% / 0.00 | 70% / 0.72 |
-
-（前为 R@1，后为 MRR。对照组「标题词」98%，为主题词档的上限。）
-
-融合参数：`RRF_K=60`（Cormack 2009），实测 K=1~200 中 K≥10 结果一致。
-
-### 反馈
+### 维护
 
 ```bash
-kb.py pick 3                  # 采纳最近一次搜索的第 3 条
-kb.py pick 3 --note "步骤清楚"  # 带理由
-kb.py pick --uid BVxxxx       # 指定条目
-kb.py pick --list             # 采纳记录与排名分布
-python obs.py --report        # 采纳分析：排序准度、评分与实际有用的相关性
+python quality/check_index.py           # 体检：索引一致性 / 孤儿块 / 覆盖
+python quality/kb_cov.py --library    # 覆盖率分级
+python kb.py graph                      # 知识图谱（同 UP / 共享主题 / 双链）
 ```
 
-`pick` 是项目唯一的真实反馈信号，同时记录「对」与「排第几名」。样本数低于 5 时排序调整不稳定，故提示门槛为 5。
+### 速度
 
-### 分级与屏蔽
+| 场景 | 感受 |
+|---|---|
+| `kb.py stats` | 秒内 |
+| `kb.py search` | 数秒（冷启动的大头是模型与词典加载） |
+| `kb.py search -g item --rerank` | 十余秒 |
+| 常驻进程内的单次检索 | 百毫秒内 |
+| 全量重建索引 | 一刻钟上下 |
+
+**冷启动的大头不是检索，是模型与词典加载。**
+所以 `kb_mcp.py` 那种常驻进程会把这两笔摊掉，之后每次只要几十毫秒；
+而 CLI 每跑一次都得重付——这就是下面「重排按场景默认不同」的原因。
+
+### 可选：晚交互重排（按场景默认不同）
+
+条目粒度默认按 RRF 融合名次排序，那反映的是「两路排名的融合」，不反映语义。
+装上晚交互重排后，会把候选按 token 级匹配重新排序：
+
+```
+                     R@10    top-1    MRR
+默认（RRF 名次）      98.0%   81.5%   0.8793
+晚交互重排            98.5%   97.0%   0.9758
+```
+
+代价是**多下 1.25 GB 模型**、**一次 76 秒的缓存构建**（28.9 MB），以及**冷启动多约 5 秒**
+（加载那 1.25 GB 模型——实测 `item` 粒度首次 1.44 秒 → 6.49 秒）。
+
+所以它**按场景默认不同**：
+
+- **MCP 服务端**（`kb_mcp.py`，常驻进程）：**默认开启** —— 模型只加载一次，之后每次 +48 ms。
+- **CLI**（`kb.py search`，每次冷启动）：**默认关闭** —— 要精度就显式加 `--rerank`。
+
+不装模型完全不影响使用。
 
 ```bash
-kb.py retier         # 重算分级（cache / knowledge / raw / discarded）
-kb.py mark BVxxxx    # 标记「这条重要」（评分 marked 维度，权重 0.20）—— 需再跑 retier
-kb.py blocksuggest   # 从已淘汰条目里建议屏蔽规则
+python kb.py lateon --build    # 构建缓存（首次会下模型）
+python kb.py lateon            # 查看状态
+python kb.py lateon --build --force   # 强制重建
 ```
 
-六维评分（收藏 0.28 / 标记 0.20 / 密度 0.18 / 来源 0.14 / 质量 0.12 / 新鲜度 0.08）产出保留价值分，写入 `lifecycle.score`，各维度明细在 `lifecycle.reason`。
+构建完成后 `kb.py search` 与 MCP 的 `kb_search` 自动启用，无需改配置。
+缓存指纹对新增/删除/改写敏感，过期后 `kb.py lateon` 会提示重建。
 
-档位影响范围：
+### 复习：间隔重复（可选）
 
-| 环节 | 是否看档位 |
-| :--- | :--- |
-| 检索 | 否 —— 全库可搜 |
-| 提炼 | 否 —— 全库可提炼 |
-| Obsidian 导出 | 是 —— 默认只导 `knowledge` + `raw` |
-
-导出可放宽：
+`quiz` 默认随机抽题。接上 FSRS 后可以按遗忘曲线出题：
 
 ```bash
-kb.py note --all --vault <路径> --all-tiers   # 全部
-kb.py note --all --vault <路径> --tier cache  # 只导 cache
+python distill/quiz.py --rate     # 揭晓后给四档评分（1忘记/2困难/3记得/4轻松）
+python distill/quiz.py --due      # 只出到期的题
 ```
 
-丢失条件（三者满足其一）：命中屏蔽库 · 分数低于 0.18 且存在可替代条目 · TTL 到期。`discarded` 只写标记，内容与向量不被删除；重算时按当前分数重新判定。
+实测按计划连续评「记得」的间隔：**10 分钟 → 2 天 → 10 天 → 41 天**。
+需要 `pip install fsrs`（可选依赖）；不装时 `--rate` 只提示一句，不影响出题。
+评分记录写在 `quiz_card` / `quiz_log` 两张表里，可随时删掉重来。
 
-### 性能与规模
+## 🎛️ 设计取舍
 
-实测数据（6 万块 / 353 条目）：
+每条都有实测依据，不是偏好。
 
-| 操作 | 复杂度 | 实测 |
-| :--- | :--- | :--- |
-| 检索 | O(k log k)，k = candidate_k = 128 | 343ms（含模型加载） |
-| 建边 | Σ C(k,2)，有 max_pairs=400 闸门 | 5ms 建 440 条边 |
-| 社区发现 | O(m log n) | 261ms（90 节点） |
-| 素材指纹 | 每条 O(该条目块数) | 0.35ms/条（最大条目 3562 块时 0.97ms） |
+**为什么嵌入用 `bge-small-zh-v1.5` 而不是更大的模型**
 
-索引：`idx_cb_chars ON (item_uid, kind, LENGTH(text))` 覆盖指纹/冗余度/分段的组合查询；另有 `idx_cb_item`（单列）与 `idx_cb_hash`（唯一，去重）。
+实测它优于 `bge-base`（R@1 86.0% vs 83.0%）与 `Qwen3-Emb-0.6B`，且编码快 2 倍。
+榜单（C-MTEB Retrieval）测的是「短 query → 长文档」，而本库是「短文本块互匹」——
+**场景不同，榜单排名在这里是反向的**。
 
-### 输出
+**为什么两路融合用等权 RRF**
 
-```bash
-python obsidian_out.py                 # Obsidian 笔记（双链 + 批注同步）
-python kb_mcp.py                       # MCP server（stdio）
-python build_context_index.py --apply  # 提示词片段（供宿主自动加载）
+```
+配置              R@10   top-1      MRR
+默认等权          98.7%   98.0%   0.9822
+加权（w_vec=0.35） 96.0%   95.3%   0.9556   <- 连单路都不如
+单路（不融合）      96.7%   96.0%   0.9622
 ```
 
-<details>
-<summary><b>接入 MCP 宿主</b>（Claude Desktop / Cursor / 任何 stdio 宿主）</summary>
+外部印证：*Cross-Validated Weighted RRF*（arXiv 2608.02112）在 14,500 条查询上做十折
+交叉验证搜索融合权重，结论是「留一数据集选择每次都选等权」。
+
+**为什么不用 BGE-M3**
+
+1. `fastembed` 不支持（官方支持列表里没有，相关 issue 仍开着）——而整套嵌入链路都建在它上面；
+2. 它是 568M / 1024 维，比 `bge-base` 还大 5 倍，而本项目实测**更大的模型反而更差**；
+3. 它的三个能力与现有分工**重叠而非互补**：dense 有 `bge-small`、sparse 有 FTS5、
+   colbert 有 `mLateOn`——后者可以按需关掉，而 568M 是常驻。
+
+**为什么 `LITERAL_BOOST` 是 2.0 而不是别的数**
+
+因为**它只有开/关两态**。它是乘性因子，乘任何正数都保持排序不变，实测
+`1.0 / 1.5 / 2.0 / 3.0` 的 R@10 完全一样（block 粒度 97.3%，item 粒度 98.7%）；
+只有乘 0 才会让排序崩（block 36.0%，item 70.7%）。
+
+## 🧩 作为 MCP 服务
+
+`kb_mcp.py` 让 AI 助手直接查这个库，不用你自己复制粘贴：
 
 ```json
 {
   "mcpServers": {
     "bili_kb": {
       "command": "python",
-      "args": ["/absolute/path/to/kb_mcp.py"]
+      "args": ["D:/path/to/bili-digest/kb_mcp.py"]
     }
   }
 }
 ```
 
-可用工具：`kb_search` `kb_item` `kb_related` `kb_synthesize` `kb_stats` `kb_annotate`
+| 工具 | 用途 |
+|---|---|
+| `kb_search` | 混合检索，支持时间过滤与粒度选择 |
+| `kb_item` | 取条目详情：元数据 + 摘要/要点/主题/洞察/评分 + 人的批注 |
+| `kb_related` | 图谱多跳扩展 |
+| `kb_synthesize` | 横向合成：综述 / 矛盾点 / 待验证问题 / 行动项 |
+| `kb_trends` | 时间维度：热点 / UP 时间线 / 沉寂 / 首发 |
+| `kb_highlights` | 弹幕密度曲线，判「在叫好还是争论」 |
+| `kb_popularity` | 按播放/点赞/弹幕排序 |
+| `kb_stats` | 规模与覆盖统计 |
 
-</details>
+## 🗂️ 数据来源
 
-### 体检
+四种 B站来源，统一写进 `shelf.db` 再由 `import` 带进知识库：
 
 ```bash
-python doctor.py           # 配置自检
-python check_index.py      # 索引一致性 + 数据完整性抽查 + 判定一致性
-python check_index.py --fix
-python obs_selfrecall.py   # 检索鲁棒性（四档查询）
-python faithfulness.py     # 提炼忠实性（实体级：编造 / 覆盖 / 内部矛盾）
-python audit.py            # 端到端审计
+kb.py import                           # 收藏夹
+python ingest/bili_shelf.py toview     # 稍后再看
+python ingest/bili_shelf.py seasons --up <MID>    # 某 UP 的视频合集
+python ingest/bili_shelf.py articles --up <MID>   # 某 UP 的专栏
 ```
 
-`faithfulness.py` 的三项读数（依据 Entity-level Factual Consistency, EACL 2021
-与 Cross-Examination Framework, ACL 2026）：**Conformity**（提炼提到的实体是否
-都在素材里）· **Coverage**（素材强调的实体被覆盖多少）· **Consistency**
-（summary 与 key_points 是否互相矛盾）。当前：Conformity 0% 编造 · Consistency
-0 处矛盾 · Coverage 6.7% 但**测不准**（简单实体判据会把用户 ID、弹幕 ID、
-同词拼写变体也算成「该覆盖的」，做准需要 NER）—— 那项不做结论。
+## 📄 许可与隐私
 
-## 数据边界
+MIT，见 [LICENSE](./LICENSE)。
 
-| 环节 | 在哪 | 说明 |
-| :--- | :--- | :--- |
-| 抓取 | 出网 | B站 API |
-| 存储 | **本地** | 单文件 SQLite + usearch 索引 |
-| 检索 | **本地** | 本地 ONNX 嵌入模型，无网络调用 |
-| 提炼 | 出网 | 条目原文（约 2000 字）发给 `KB_LLM_BASE` |
+**凭据**由使用者显式提供，程序不扫描磁盘、不落盘、不进版本库。
 
-想让提炼也不出网：把 `KB_LLM_BASE` 指向本地推理服务，或跳过提炼。
-
-## 架构
-
-| 概念 | 职责 | 主要模块 |
-| :--- | :--- | :--- |
-| **内容** | 原文与派生物统一进 `content_block` | `core_schema` `sources` `bili_digest` `seg_boundary` |
-| **加工** | 判定、提炼、增量、合成 | `classify` `evidence` `extract` `synthesize` |
-| **评分** | 六维评分 + 生命周期分级 | `score` `lifecycle` `source_weight` |
-| **检索** | 混合检索 + 四种粒度聚合 | `rag_core` `partitioned_search` `retrieve` `temporal` |
-
-配置集中在 `paths.py` · 来源注册表在 `sources.py` · 平台适配在 `adapters.py`
-
-## 已知限制
-
-| 限制 | 现状 |
-| :--- | :--- |
-| 数据密度 | 条目里 31% 有内容、33% 有提炼（声明曾写「1/4 有内容、1/6 有提炼」，与实测不符） |
-| 文本相似度分布 | 实测（1770 对）：min 0.23 · 中位 0.46 · max 0.82；同类之间中位 0.36~0.60，跨类 0.34。声明曾写「任意两段都在 0.7~0.9，故用相对排名 + sigmoid 门控」—— 那个区间不成立（可能来自同视频内的样本），因此分区检索 min_sim 门控的依据需重新审视 —— 实测两组【重叠】（有内容 0.636~0.846 / 无内容 0.517~0.756），没有任何阈值能完全分开；当前 0.72 误丢 2 条有内容的、误留 1 条无内容的，改 0.65 同样总量。所以它的作用是挡掉明显不相关的，边界误判是固有代价（不再调这个值） |
-| B站 AI 字幕会串轨 | 偶尔返回与本视频无关的字幕；已加跨度校验拦截（只拦长度不符的，时长相近的会放行） |
-| 层间自召回差异 | 用块自身文本查它自己：subtitle_seg 100% / subtitle 95% / comment 95% / danmaku 50%（info_len ≥ 8 的样本）。弹幕低不是检索缺陷 —— 它是对内容的反应而非内容本身，语义指向性弱，会命中语义相近的其它弹幕；而用户不会拿弹幕原文当查询 |
-| 评测集 | 已有三档：合成查询（bench3，偏向字面匹配）· 库内文本自召回（obs_selfrecall，四档）· 改写查询（rewrite_eval，用户口吻）。前两档已饱和（摘要档 R@1 100%），改写档仍有分辨力（R@10 88% / MRR 0.775） |
-| 半角/全角与拼音 | 未做归一化匹配。向量检索能覆盖部分同音近形错误（实测 5 例中 3 例命中同一条：「鸡踢诶」≡GTA、「叶之城」≡夜之城、「静态变亮」≡静态变量），但对音译外来词（「浮里达」≡Frida，汉字与拉丁字母跨脚本）与部分同音字（「光克机」≡光刻机）不覆盖 |
-| 平台仅 B站 | `adapters.py` 未在第二平台验证（无法在无第二平台时验证，此项保持） |
-
-## 依赖与借鉴
-
-**直接依赖**：`fastembed` · `usearch` · `jieba` · `numpy`
-
-**思路借鉴**（设计参考，代码自写）：
-
-| 项目 | 借鉴 |
-| :--- | :--- |
-| [chonkie](https://github.com/chonkie-inc/chonkie) | 语义分段（按边界切，不按固定时间窗） |
-| [LightRAG](https://github.com/HKUDS/LightRAG) | 图谱检索（同作者 / 共享主题边） |
-| [bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect) | B站接口文档 |
-| [TLRKFXE/BiliShelf](https://github.com/TLRKFXE/BiliShelf) | 收藏夹同步的节流策略 |
-| [unified-agent-memory](https://github.com/Noelune/unified-agent-memory) | 索引进提示词 + 工具查细节 |
-
-**评估后未采用**：`bilibili-api`（缺 LICENSE）· `yutto`（GPL-3.0）· `bilix`（停更）· `ragflow`（需 Docker）· `txtai`（一体化框架）
-
-## 许可与隐私
-
-<table>
-<tr><td width="120"><b>许可</b></td><td>MIT — 见 <a href="./LICENSE">LICENSE</a></td></tr>
-<tr><td><b>凭据</b></td><td>由使用者显式提供（<code>--sessdata</code> / <code>KB_BILI_SESSDATA</code> / <code>KB_BILI_HIVE</code>），程序不扫描磁盘、不落盘、不进版本库</td></tr>
-<tr><td><b>数据文件</b></td><td><code>knowledge.db</code> · <code>vectors.usearch</code> · <code>bili-digest-out/</code> · 笔记目录 — 均不入版本库</td></tr>
-</table>
+**数据文件**（`knowledge.db` · `vectors.usearch` · `bili-digest-out/` · 笔记目录）
+均不入版本库。

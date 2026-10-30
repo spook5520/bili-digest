@@ -23,10 +23,58 @@ paths —— 路径、可配置项与平台常量的唯一来源
 """
 
 import os
+import sys
 from pathlib import Path
+
+
+def enable_utf8_stdout() -> None:
+    """让控制台能输出中文，并且【行缓冲】
+
+    为什么要有这一条，而不是各模块各写一遍：
+      `sys.stdout.reconfigure(encoding="utf-8")` 此前在 20+ 个模块里
+      各写一遍 —— 同型分叉，改一处必漏另一处。而本模块的定位本就是
+      「平台常量的唯一来源」，放这里正合适。
+
+    ★ line_buffering=True 是这次新加的，解决一个实际困扰：
+      Python 的 stdout 在【非终端】时是块缓冲的。所以后台跑
+      （`bili_inbox --loop`、batch_refine 的长任务）时，日志文件里
+      半天看不到内容 —— 分不清「还在跑」与「已卡死」，只能靠读
+      文件的时间戳猜。加上行缓冲后每条输出立即落盘。
+
+    失败不抛：某些环境下 stdout 不可 reconfigure（如被重定向到不支持
+    的对象），那不是致命问题，不该让整个程序起不来。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", line_buffering=True)
+        except Exception:
+            pass
+
 
 # ── 目录（可配置：KB_DATA_DIR 指向你放数据的地方）──
 HERE = Path(__file__).parent
+
+# ── 模块分目录后的导入解析 ──
+#
+# 项目按职责分成了 8 个子目录（core / ingest / distill / retrieve /
+# graph / output / quality / tools），而各模块之间仍然写 `import rag_core`、
+# `from core_schema import connect` 这样的短名导入 —— 一行没改。
+#
+# 之所以能这样：本模块被【所有】模块导入，而它把子目录挂到 sys.path 上，
+# 于是无论某个模块在哪个子目录里，短名导入都能解析到。
+#
+# 为什么用这种方式而不是改成包式导入（from .core import ...）：
+#   后者要动 61 个模块、2000 多处 import，且会让「直接 python xxx.py 跑」
+#   全部失效（项目大量模块都能单独跑，这是它的调试方式）。
+#   挂 sys.path 只改这一处，且保住"任何脚本都能直接跑"。
+#
+# 本文件自身【必须留在根目录】：子目录里的模块要先 import 到它，
+# 才知道子目录在 path 上；它若也移进子目录就成了鸡生蛋。
+for _sub in ("core", "ingest", "distill", "retrieve",
+             "graph", "output", "quality", "tools"):
+    _p = str(HERE / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 DATA_DIR = Path(os.environ.get("KB_DATA_DIR") or HERE).expanduser()
 
 # ── 数据库与索引 ──
@@ -43,6 +91,15 @@ DIGEST_DIR = DATA_DIR / "bili-digest-out"   # 单视频采集输出
 EMBED_MODEL = os.environ.get("KB_EMBED_MODEL") or "BAAI/bge-small-zh-v1.5"
 EMBED_DIM = int(os.environ.get("KB_EMBED_DIM") or 512)
 MODELS_DIR = DATA_DIR / "models"
+
+# ── 晚交互重排缓存（可选功能，默认不启用）──
+# 缓存 mLateOn 对每条 summary 的 token 级向量。存在时 retrieve 会用它重排 item 结果，
+# 不存在时【完全跳过】—— 所以「不装模型也能跑」这条定位不被破坏。
+# 实测（597 条 summary）：构建 91 秒、28.9 MB、查询期 +48 ms；
+# 效果 MRR 0.8793→0.9767、top-1 81.5%→97.0%（n=200，符号检验 p=1.9e-8）。
+# 构建命令：python kb.py lateon --build
+LATEON_CACHE = DATA_DIR / "lateon_summary.npz"
+LATEON_MODEL = os.environ.get("KB_LATEON_MODEL") or "lightonai/mLateOn"
 
 # ── LLM（可配置）──
 # 提炼与合成需要。默认给一个常见的服务，但**请按自己的情况改** ——

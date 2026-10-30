@@ -36,12 +36,18 @@ if sys.platform == "win32":
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 
+# 必须先导入 paths：模块分目录后，是它把 8 个子目录挂上 sys.path 的。
+# 少了这一行，下面的 `import core_schema` 之类的短名导入会解析不到
+# （实测报 ModuleNotFoundError: No module named 'core_schema'）。
+import paths  # noqa: F401  （导入即生效，不需要它的名字）
+
 import core_schema as cs
 import lifecycle as lc
 import rag_core as rc
 from paths import source_key, bili_uid
 import paths as cs_paths
-from core_schema import BLOCK_KINDS, TIER_CACHE, TIER_KNOWLEDGE, TIER_RAW, connect
+from core_schema import (BLOCK_KINDS, TIER_CACHE, TIER_KNOWLEDGE,
+                         TIER_RAW, connect)
 
 DEFAULT_DB = str(cs_paths.DB)
 DEFAULT_VEC = str(cs_paths.VEC)
@@ -292,9 +298,8 @@ def cmd_pick(a):
     #
     # 为什么不能重跑（这是设计上的一个错误，实测才发现）：
     #   重跑的 top_k / granularity 未必与用户当时看的一致，于是「第 N 条」
-    #   可能是另一个块。实测：search 显示第 2 条是「今天呢我们就来一期
-    #   FRIDA 的 hook」，而重跑后 pick 2 记成了「安卓 Python+Frida Hook入门教程」，
-    #   并且 pick 2 与 pick 4 指向了同一个条目。
+    #   可能是另一个块。实测：search 显示第 2 条是某条讲 FRIDA hook 的字幕，
+    #   而重跑后 pick 2 记成了另一个条目，并且 pick 2 与 pick 4 指向同一条。
     #   采纳记录的意义就在于「用户确实看到的哪一条」，重跑会破坏这个语义。
     stored = None
     try:
@@ -360,19 +365,16 @@ def cmd_note(a):
     for uid in uids:
         try:
             rel = oo.suggest_related(con, uid)
-            # 取 LLM 提炼结果（若提炼过）一并写入笔记
-            d = {}
-            try:
-                import extract as _ex
-                _ex.ensure_table(con)
-                d = _ex.get_derived(con, uid)
-            except Exception as e:
-                dbg(f"提炼结果读取失败: {e}")
+            # 取 LLM 提炼结果（含证据编号）一并写入笔记。
+            # 用 oo.collect_derived 而不是在这里再取一遍 —— 两条入口
+            # （本命令与 obsidian_out 的 CLI）各写一遍时，CLI 那条漏了整件事。
+            d = oo.collect_derived(con, uid)
             p = oo.write_note(con, uid, a.vault, a.subdir, related=rel,
                               summary=d.get("summary"),
                               key_points=d.get("key_points"),
                               insights=d.get("insights"),
-                              topics=d.get("topics"))
+                              topics=d.get("topics"),
+                              evidence_ids=d.get("evidence_ids"))
             lc.touch(con, uid)
             print(f"  {p.name}")
         except SystemExit as e:
@@ -442,6 +444,22 @@ def _log_search(con, a, hits, mode, gran, t0, top_uid=None):
     except Exception:
         pass
 
+    # 使用频率信号：把本次命中涉及的 UP 主累加一次。
+    #
+    # ★ 这个函数（source_weight.bump_usage）早就写好了，注释还写着
+    #   「第 6 层的使用频率信号」—— 但【全项目零调用点】，所以
+    #   source_weight.usage_count 一直是 0（297 行全 0，扫描发现的）。
+    #
+    # 接在这里而不是 search 主流程：观测点已经吞异常，累加失败也不影响检索。
+    # 它不进权重公式（公式是 0.40 基础 + 0.35 均分 + 0.25 留存率），只作统计展示。
+    try:
+        import source_weight as _sw
+        _uids = {h.get("item_uid") for h in hits if h.get("item_uid")}
+        if _uids:
+            _sw.bump_usage(con, list(_uids))
+    except Exception:
+        pass
+
 
 def cmd_search(a):
     con = db_of(a)
@@ -449,7 +467,35 @@ def cmd_search(a):
     import time as _t
     _t0 = _t.time()
 
+    # ── 晚交互重排：CLI 默认【关】──
+    #
+    # 实测（item 粒度，干净进程）：
+    #   LATEON_DEPTH=0   首次 1.44 秒
+    #   LATEON_DEPTH=30  首次 6.49 秒    <- +5.05 秒
+    # 那 5 秒是加载 mLateOn（1.25 GB）—— 它只服务 item 粒度，
+    # 而 CLI 是【每次冷启动】，所以这笔钱每查一次都要重付。
+    #
+    # 对比：MCP（kb_mcp.py）是常驻进程，只付一次然后每次 +48 ms ——
+    # 那才是晚交互的正确场景，所以 MCP 那边保持开着。
+    #
+    # 换来的是 top-1 81.5% -> 97.0%（实测，200 条）。要这个精度就加 --rerank。
+    if not getattr(a, "rerank", False):
+        import retrieve as _rv
+        _rv.LATEON_DEPTH = 0
+
     gran = getattr(a, "granularity", "block")
+
+    # ── 形式参数的合法性 ──
+    # min > max 时 form_filter 会【静默返回空】—— 界面照常显示
+    # 「形式 时长 10~5分」与「命中 0 条」，用户很容易读成「库里没有」。
+    # 这是项目一贯反对的「默认值恰好静默地错」，所以在入口就拦掉。
+    for _lo, _hi, _name in (
+            (getattr(a, "min_duration", None), getattr(a, "max_duration", None), "时长"),
+            (getattr(a, "min_blocks", None), getattr(a, "max_blocks", None), "块数")):
+        if _lo is not None and _hi is not None and _lo > _hi:
+            raise SystemExit(
+                f"{_name}范围反了：min={_lo} > max={_hi}，不可能有结果"
+                f"（若确实想按上限筛，去掉 min）")
 
     # ── 段级：把召回限定在【语义段】上 ──
     #
@@ -482,7 +528,8 @@ def cmd_search(a):
                                   cache_dir=str(Path(__file__).parent / "models"))
             mode = "partitioned"
         else:
-            vi = rc.VectorIndex(a.vec)
+            # 只读检索：mmap 加载（实测 0.03 秒 vs load 0.43 秒，常驻内存 1 MB vs 565 MB）
+            vi = rc.VectorIndex(a.vec, readonly=True)
             model = None
             mode = "hybrid"
         kw = {}
@@ -492,8 +539,11 @@ def cmd_search(a):
             kw["since"] = a.since
             kw["until"] = a.until
             kw["time_field"] = a.time_field
+        if getattr(a, "deep", False):
+            print("  深查：改写查询中（每查询一次 LLM 调用）…")
         hits = rv.retrieve(con, vi, a.query, granularity=gran, top_k=a.top_k,
-                           mode=mode, model=model, **kw)
+                           mode=mode, model=model,
+                           termify=getattr(a, "deep", None), **kw)
         print(f"  {gran} 粒度 命中 {len(hits)} 条（链路 {mode}）")
         print()
         _log_search(con, a, hits, mode, gran, _t0,
@@ -549,8 +599,11 @@ def cmd_search(a):
         con.close()
         return
 
-    vi = rc.VectorIndex(a.vec)
-    if not vi.size:
+    # --fast：纯全文检索，不碰向量索引（也就不会触发模型加载）。
+    # 实测端到端 2.19 秒 -> 0.21 秒；代价是单路（R@10 98.7% -> 95.3%）。
+    _fast = getattr(a, "fast", False)
+    vi = None if _fast else rc.VectorIndex(a.vec)
+    if vi is not None and not vi.size:
         raise SystemExit("向量索引为空，先跑 `kb.py index`")
     k = rc.auto_top_k(a.query, a.top_k) if a.auto_k else a.top_k
     # 段级（-g seg）：只召回语义段。用 kinds 限定即可 ——
@@ -559,6 +612,7 @@ def cmd_search(a):
     _kinds = ["subtitle_seg"] if seg_mode else (
         a.kinds.split(",") if a.kinds else None)
     hits = rc.hybrid(con, vi, a.query, top_k=k,
+                     no_vector=_fast,
                      item_filter=a.uid, kinds=_kinds,
                      since=a.since, until=a.until,
                      time_field=a.time_field, recency=a.recency,
@@ -593,11 +647,15 @@ def cmd_search(a):
             finfo.append(f"块数 ≤{hi}")
     if finfo:
         tinfo += "  形式 " + "·".join(finfo)
-    print(f"  混合检索 命中 {len(hits)} 条（top-k={k}"
+    # --fast 走纯全文：既不是混合检索，也拿不到查询向量相似度，
+    # 两个标签都得跟着改，否则界面会说谎。
+    _mode_label = "全文检索（--fast）" if _fast else "混合检索"
+    print(f"  {_mode_label} 命中 {len(hits)} 条（top-k={k}"
           f"{'，自适应' if a.auto_k else ''}）{tinfo}")
     # 查询级向量相似度：融合分只有相对次序，这个量能大致区分
     # 「库里有没有相关内容」（实测中位数 0.82 vs 0.55）。只报数，不下结论。
-    _vs = hits[0].get("query_vec_sim") if hits else None
+    # --fast 没有查询向量，这个数不存在；打印 0.00 会被读成「完全不贴题」。
+    _vs = None if _fast else (hits[0].get("query_vec_sim") if hits else None)
     if _vs is not None:
         print(f"  语义贴近度 {_vs:.2f}（0~1，越高说明库里有越贴题的内容）")
     # 断崖提示 —— 把「注意力成本」与「结果分布」说清楚。
@@ -609,6 +667,18 @@ def cmd_search(a):
     #   最初我把齐平直接写成「库里可能没有真正相关的」—— 实测立刻误报：
     #   Frida 那条明明命中 3 条高度相关的字幕，却被判「可能没有」。
     #   所以我只说「没有明显优劣，需要你自己判断」，把结论留给看得见内容的人。
+    # 覆盖信息（-v）：让「这条我读到哪一步」跟着结果走。
+    #
+    # quality/coverage.py 的 annotate_hits 早就写好了（docstring 说这是
+    # 「答库里没有时能分清三种情况」的落地点），但零调用点 —— 2026-10-30 审计发现。
+    # 接在这里：默认关（每条要多查一次 coverage），加 -v 才付这个成本。
+    if getattr(a, "verbose", False):
+        try:
+            import kb_cov as _cov
+            _cov.annotate_hits(con, hits)
+        except Exception as _e:
+            print(f"  （覆盖信息不可用：{type(_e).__name__}）")
+
     _cl = rc.cliff(hits)
     if _cl["flat"]:
         print(f"  · 结果分数齐平（最小相邻比值 {_cl['ratio']}）——"
@@ -703,6 +773,9 @@ def cmd_search(a):
                 top_uid=(hits[0].get("item_uid") if hits else None))
     for i, h in enumerate(hits, 1):
         print(f"  [{i}] {rc.fmt_hit(h)}")
+        if getattr(a, "verbose", False) and h.get("coverage"):
+            _note = h.get("coverage_note") or ""
+            print(f"      覆盖 {h['coverage']}" + (f" · {_note}" if _note else ""))
         if a.show_source and h.get("title"):
             print(f"        ← 《{h['title'][:40]}》 {h.get('url') or ''}")
     con.close()
@@ -750,25 +823,38 @@ def cmd_stats(a):
             print(f"  {group}:")
             for k, v in s[group].items():
                 print(f"      {k:<14} {v}")
-    vi = rc.VectorIndex(a.vec)
-    print(f"  向量索引     {vi.size} 条  {vi.memory_mb():.1f}MB  ({vi.mode})")
+    # 不加载 335 MB 的 usearch 索引（实测要 1.79 秒）。
+    # 条数取 vec_state（它与索引一一对应，check_index 报的也是这个数），
+    # 大小取文件。真正要用索引时自然会加载，那时再付这个代价。
+    from pathlib import Path as _Path
+    _vp = _Path(a.vec)
+    try:
+        _n_vec = con.execute("SELECT COUNT(*) FROM vec_state").fetchone()[0]
+    except Exception:
+        _n_vec = 0
+    _mb = _vp.stat().st_size / 1e6 if _vp.exists() else 0.0
+    print(f"  向量索引     {_n_vec} 条  {_mb:.1f}MB（文件）")
 
     # 索引一致性：数据变更不会自动触发重建，静默不一致比报错危险
     # （实际发生过：seg_boundary 重建 393 条 subtitle_seg 后没入索引，
     #   分区检索的 seg 分区其实是空的，而没有任何地方提示）
-    try:
-        import check_index as ci
-        r = ci.check(verbose=False)
-        if r["consistent"]:
-            print(f"  索引一致性   ✓")
-        else:
-            kinds = ", ".join(f"{k}缺{v}" for k, v in r["missing_by_kind"].items())
-            print(f"  索引一致性   ✗ 缺 {r['missing']} 条（{kinds}）"
-                  f"  孤立 {r['orphan']}  过期 {r['stale']}")
-            print(f"               跑 `python build_kb_index.py` 重建"
-                  f"（或 `python check_index.py --fix`）")
-    except Exception as e:
-        print(f"  索引一致性   检查失败: {type(e).__name__}: {str(e)[:50]}")
+    # 索引一致性检查默认不跑：实测 check() 要 4.1 秒（cProfile 显示
+    # info_len 147482 次调用 1.4 秒、block_hash 144253 次 0.65 秒、fetchall 0.4 秒），
+    # 而 stats 只想看数字。深度检查请直接用 python quality/check_index.py。
+    if getattr(a, "check", False):
+        try:
+            import check_index as ci
+            r = ci.check(verbose=False)
+            if r["consistent"]:
+                print(f"  索引一致性   ✓")
+            else:
+                kinds = ", ".join(f"{k}缺{v}" for k, v in r["missing_by_kind"].items())
+                print(f"  索引一致性   ✗ 缺 {r['missing']} 条（{kinds}）"
+                      f"  孤立 {r['orphan']}  过期 {r['stale']}")
+                print(f"               跑 `python build_kb_index.py` 重建"
+                      f"（或 `python check_index.py --fix`）")
+        except Exception as e:
+            print(f"  索引一致性   检查失败: {type(e).__name__}: {str(e)[:50]}")
     con.close()
 
 
@@ -918,6 +1004,256 @@ def cmd_synth(a):
         con.close()
 
 
+def cmd_expand(a):
+    """展开一个块的上下文（expand.py）—— 粗索引定位后回到细证据"""
+    import expand as _expand
+    con = db_of(a)
+    try:
+        r = _expand.around(con, a.block_id, a.n)
+        if r.get("error"):
+            print("  %s" % r["error"])
+            return
+        print("  《%s》  %s" % (r["title"][:44], r["uid"].split(":")[-1]))
+        if r.get("note"):
+            print("  %s" % r["note"])
+            return
+        print()
+        for b in r["blocks"]:
+            mark = "▶" if b["is_anchor"] else " "
+            t = b["offset_sec"]
+            stamp = "%02d:%02d" % (int(t) // 60, int(t) % 60) if t is not None else "--:--"
+            print("  %s [%s] %s" % (mark, stamp, b["text"][:110]))
+    finally:
+        con.close()
+
+
+def cmd_browse(a):
+    """按主题浏览（browse.py）—— 匹配「收藏」这个动作的组织轴"""
+    import browse as _b
+    con = db_of(a)
+    try:
+        if not a.topic:
+            ts = _b.topics(con, a.limit)
+            print("  共 %d 个主题（按条目数降序）" % len(ts))
+            print()
+            for t in ts:
+                print("    %-24s %3d 条" % (str(t["topic"])[:24], t["n"]))
+            print()
+            print("  看某个主题：kb.py browse --topic <名字>")
+            return
+        its = _b.items_of(con, a.topic, a.limit)
+        if not its:
+            cand = _b.find(con, a.topic)
+            if not cand:
+                print("  没有匹配的主题：%s" % a.topic)
+                return
+            print("  「%s」没有精确匹配，相近的主题：" % a.topic)
+            for c in cand:
+                print("    %-24s %3d 条" % (str(c["topic"])[:24], c["n"] or 0))
+            return
+        print("  主题「%s」下 %d 条" % (a.topic, len(its)))
+        print()
+        import time as _t
+        for it in its:
+            d = _t.strftime("%Y-%m", _t.localtime(it["saved_at"])) if it["saved_at"] else "?"
+            print("    %s  %-14s %s" % (d, it["uid"].split(":")[-1], it["title"][:48]))
+    finally:
+        con.close()
+
+def cmd_weekly(a):
+    """每周简报（weekly.py）—— 把「该看什么」主动送到眼前"""
+
+    import weekly as _w
+    con = db_of(a)
+    try:
+        d = _w.build(con)
+        c, s = d[chr(34)+chr(34)+chr(34) if False else 'cold'], d['shells']
+        print('  ── 每周简报 ─────────────────────────────')
+        print()
+        print('  从没被查过   %d / %d 条' % (c['total'], c['items']))
+        print('  （有检索记录的只有 %d 条）' % c['touched'])
+        for b in c['sample'][:a.top]:
+            print('    %4d 天  %-14s %s' % (b['days'], b['uid'].split(':')[-1], b['title'][:44]))
+        print()
+        print('  空  壳       %d 条（收藏了但没内容）' % s['total'])
+        for b in s['sample'][:3]:
+            print('    %4d 分  %-14s %s' % ((b['duration_sec'] or 0) // 60, b['uid'].split(':')[-1], b['title'][:44]))
+        print()
+        ps = _w.proposals(d)
+        if ps:
+            print('  这周可以做')
+            for i, x in enumerate(ps, 1):
+                print('    %d. %s' % (i, x))
+    finally:
+        con.close()
+
+
+def cmd_quiz(a):
+    """从库里出题（quiz.py）—— 主动回忆，治「看了就忘」"""
+    import quiz as _quiz
+    con = db_of(a)
+    try:
+        qs = _quiz.make_quiz(con, a.n, a.seed, a.recent)
+        if not qs:
+            print("  没有可出题的条目（需要 derived.topics）")
+            return
+        print("  共 %d 题。先自己想，再揭晓。" % len(qs))
+        print()
+        for i, q in enumerate(qs, 1):
+            print("  ── 第 %d 题 ─────────────────────────────" % i)
+            print("  主题词: %s" % " / ".join(q["topics"]))
+            if not a.no_wait:
+                try:
+                    input("  想好了按回车揭晓…")
+                except EOFError:
+                    pass
+            print()
+            print("  摘要: %s" % q["answer_summary"][:300])
+            print("  出处: %s《%s》" % (q["uid"].split(":")[-1], q["title"][:40]))
+            print()
+    finally:
+        con.close()
+
+
+def cmd_lateon(a):
+    """晚交互重排缓存：构建 / 查看状态
+
+    只在被显式调用时才构建 —— 模型 1.25 GB，不能让它成为「默认要下」的东西。
+    构建后 retrieve 的 item 粒度会自动用它（见 retrieve/lateon.py）。
+    """
+    import lateon as lo
+    con = db_of(a)
+    try:
+        if getattr(a, "build", False):
+            r = lo.build(con, force=getattr(a, "force", False))
+            if r.get("built"):
+                print("  ✓ 已构建：%d 条 · %.1f 秒 · %.1f MB" % (
+                    r["items"], r["seconds"], r["mb"]))
+            else:
+                print("  · 缓存已是最新（%s）" % r.get("reason", ""))
+            return 0
+        ok = lo.available(con)
+        print("  缓存：%s" % (paths.LATEON_CACHE if paths.LATEON_CACHE.is_file() else "（无）"))
+        print("  状态：%s" % ("可用（指纹匹配）" if ok else "不可用（未构建或已过期）"))
+        if not ok:
+            print("  构建：python kb.py lateon --build")
+        return 0
+    finally:
+        con.close()
+
+
+def cmd_rot(a):
+    """知识腐烂检查（rot.py）—— 哪些结论该用新资料复核"""
+    import rot as _rot
+    con = db_of(a)
+    try:
+        rows = _rot.stale_conclusions(con, a.days, a.min_newer)
+        if not rows:
+            print("  没有需要复核的结论（%d 天内、同主题新资料 >= %d 条）"
+                  % (a.days, a.min_newer))
+            return
+        print("  该复核的 %d 条：" % len(rows))
+        for r in rows[:20]:
+            print()
+            print("  %s  《%s》" % (r["uid"].split(":")[-1], r["title"]))
+            print("    之后有 %d 条同主题新资料 · 主题 %s"
+                  % (r["newer"], " / ".join(r["topics"])))
+            print("    结论: %s" % r["conclusion"])
+    finally:
+        con.close()
+
+
+def cmd_highlights(a):
+    """高能时刻（highlights.py）—— 用弹幕密度找哪段值得看"""
+    import highlights as hl
+    from paths import bili_uid
+    con = db_of(a)
+    try:
+        uid = a.uid if ":" in a.uid else bili_uid(a.uid)
+        w = hl.worthwhile(con, uid, a.bucket)
+        if "shape" not in w:
+            print("  %s" % w.get("note", "没有弹幕数据"))
+            return
+        print("  %s · %d 条弹幕 · 时长 %ds" % (
+            uid.split(":")[-1], w["total"], w["duration_sec"]))
+        print("  形状: %s · 峰值在第 %d 分钟（%d 条 vs 中位 %d，比值 %.1f）" % (
+            w["shape"], w["peak_at_min"], w["peak_n"], w["median_n"], w["ratio"]))
+        print("  注: %s" % w["note"])
+        print()
+        KIND_CN = {"debate": "在争论", "hype": "在叫好",
+                   "mixed": "有争论也叫好", "neutral": "讨论"}
+        for m in hl.moments(con, uid, top=a.top, bucket_sec=a.bucket):
+            print("  [%02d:%02d] %d 条 · %s（争论词 %d · 叫好词 %d）" % (
+                m["min"], m["sec"], m["n"],
+                KIND_CN.get(m.get("kind"), "?"), m.get("debate", 0), m.get("hype", 0)))
+            for s in m.get("samples", [])[:4]:
+                print("      %s" % str(s)[:56])
+    finally:
+        con.close()
+
+
+def cmd_popularity(a):
+    """热度（popularity.py）—— 用播放/点赞/弹幕数排序"""
+    import popularity as pop
+    from paths import bili_uid
+    con = db_of(a)
+    try:
+        uids = [u if ":" in u else bili_uid(u) for u in a.uids]
+        for u, v in pop.rank(con, uids, by=a.by):
+            s = pop.stats_of(con, u)
+            print("  %-22s %s=%-10s 播放=%-9s 点赞=%-7s 弹幕=%-7s" % (
+                u.split(":")[-1], a.by, v, s.get("play"), s.get("like"),
+                s.get("danmaku")))
+    finally:
+        con.close()
+
+
+def cmd_trends(a):
+    """时间维度（trends.py）—— 热点 / UP 主时间线 / 沉寂 / 首发
+
+    为什么单列一个子命令：这四类问题的形态都是「看一批 + 按时间排」，
+    而 search 的形态是「找一条」。硬塞进 search 会让它既不像检索也不像统计。
+    """
+    import trends as tr
+    con = db_of(a)
+    con.row_factory = sqlite3.Row
+    try:
+        if getattr(a, "hot", None):
+            rows = tr.trends(con, days=a.hot, min_items=a.min_items, verbose=True)
+            for t in rows:
+                print("    %-24s %2d 条 · %d 个 UP · %s ~ %s" % (
+                    t["topic"][:24], t["n_items"], t["n_authors"],
+                    t["earliest"], t["latest"]))
+            if not rows:
+                print("    （这个时间窗内没有达到 %d 条的话题）" % a.min_items)
+        elif getattr(a, "author", None):
+            r = tr.author_timeline(con, a.author, a.since, a.until, verbose=True)
+            if not r["n"]:
+                print("    %s" % r.get("note"))
+            for it in r["items"][:a.limit if hasattr(a, "limit") else 30]:
+                print("    %s  %s" % (it["date"], str(it["title"])[:56]))
+            if r["n"] > 30:
+                print("    …还有 %d 条（用 --limit 调整）" % (r["n"] - 30))
+        elif getattr(a, "dormant", None):
+            rows = tr.dormant_topics(con, quiet_days=a.dormant)
+            print("  近 %d 天没再被提到的主题：" % a.dormant)
+            for t in rows:
+                print("    %-26s 共 %2d 条 · 近 %d 天 0 条" % (
+                    t["topic"][:26], t["total"], a.dormant))
+            if not rows:
+                print("    （没有沉寂的话题）")
+        elif getattr(a, "first", None):
+            rows = tr.first_mention(con, a.first)
+            print("  最早提到「%s」的条目：" % a.first)
+            for it in rows:
+                print("    %s  %-42s UP:%s" % (
+                    it["date"], str(it["title"])[:42], str(it["author"])[:14]))
+        else:
+            print("  用法：--hot N / --author 名字 / --dormant N / --first 关键词")
+    finally:
+        con.close()
+
+
 def cmd_weights(a):
     """源权重（source_weight.py）—— 逻辑委托"""
     import source_weight as sw
@@ -1023,6 +1359,56 @@ def main():
     p.set_defaults(fn=cmd_synth)
 
     import source_weight as _sw
+    p = sub.add_parser("highlights",
+                       help="高能时刻：用弹幕密度找「哪段值得看」，并判别是叫好还是争论")
+    p.add_argument("uid", help="条目 uid 或 BV 号")
+    p.add_argument("--top", type=int, default=5)
+    p.add_argument("--bucket", type=int, default=60,
+                   help="分桶秒数（长视频 60、短视频 10）")
+    p.set_defaults(fn=cmd_highlights)
+
+    p = sub.add_parser("popularity",
+                       help="热度：用库里的播放/点赞/弹幕数排序（这些字段一直在，只是没过）")
+    p.add_argument("uids", nargs="+")
+    p.add_argument("--by", default="play", choices=["play", "like", "reply", "danmaku"])
+    p.set_defaults(fn=cmd_popularity)
+
+    p = sub.add_parser("expand", help="展开一个块的上下文（粗索引→细证据）")
+    p.add_argument("block_id", type=int, help="content_block.id（见 search --show-id）")
+    p.add_argument("--n", type=int, default=2, help="前后各取几块（默认 2）")
+    p.set_defaults(fn=cmd_expand)
+    p = sub.add_parser("browse", help="按主题浏览：匹配「收藏」的组织轴，而非提问")
+    p.add_argument("--topic", default=None, help="主题名（可模糊）")
+    p.add_argument("--limit", type=int, default=40, help="列几条（默认 40）")
+    p.set_defaults(fn=cmd_browse)
+    p = sub.add_parser("weekly", help="每周简报：从没被查过的 / 空壳 / 这周做什么")
+    p.add_argument("--top", type=int, default=8, help="每节列几条（默认 8）")
+    p.set_defaults(fn=cmd_weekly)
+    p = sub.add_parser("quiz", help="从库里出题：主动回忆，治「看了就忘」")
+    p.add_argument("--n", type=int, default=5, help="出几题（默认 5）")
+    p.add_argument("--seed", type=int, default=None, help="随机种子（复现同一批题）")
+    p.add_argument("--recent", type=int, default=None, help="只从近 N 天的条目出题")
+    p.add_argument("--no-wait", action="store_true", help="不逐题停顿，一次全打出来")
+    p.set_defaults(fn=cmd_quiz)
+    p = sub.add_parser("rot", help="知识腐烂检查：哪些结论该用新资料复核")
+    p.add_argument("--days", type=int, default=90,
+                   help="结论多久没复核算该看了（默认 90 天）")
+    p.add_argument("--min-newer", type=int, default=2,
+                   help="之后至少有几条同主题新资料才提示（默认 2）")
+    p.set_defaults(fn=cmd_rot)
+    p = sub.add_parser("trends", help="时间维度：热点 / UP 主时间线 / 沉寂 / 首发")
+    p.add_argument("--hot", type=int, metavar="DAYS",
+                   help="近 N 天的热点（被多个条目、多个 UP 讲的主题）")
+    p.add_argument("--author", help="某 UP 的视频时间线")
+    p.add_argument("--since", help="起始日期 YYYY-MM-DD（配合 --author）")
+    p.add_argument("--until", help="截止日期 YYYY-MM-DD（配合 --author）")
+    p.add_argument("--dormant", type=int, metavar="DAYS",
+                   help="沉寂话题：以前讲得多、近 N 天没人提")
+    p.add_argument("--first", help="谁最早讲了某关键词")
+    p.add_argument("--min-items", type=int, default=2, help="热点最少被几条讲过")
+    p.add_argument("--limit", type=int, default=30)
+    p.set_defaults(fn=cmd_trends)
+
     p = sub.add_parser("weights", help="源权重：反馈淘汰")
     _sw.add_cli_args(p, with_db=False)
     p.set_defaults(fn=cmd_weights)
@@ -1051,13 +1437,15 @@ def main():
     p.set_defaults(fn=cmd_note)
 
     p = sub.add_parser("index", help="建/更新向量索引")
-    p.add_argument("--dtype", default="f32", choices=["f32", "f16", "i8"])
+    p.add_argument("--dtype", default="f16", choices=["f32", "f16", "i8"])
     p.add_argument("--rebuild", action="store_true",
                    help="清空重建（回收孤儿向量；全量编码，6 万块约 5~7 分钟）")
     p.set_defaults(fn=cmd_index)
 
     p = sub.add_parser("search", help="混合检索")
     p.add_argument("query")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="显示每条结果的覆盖等级（这个条目读到了多少）")
     p.add_argument("--top-k", type=int, default=rc.DEFAULT_TOP_K)
     p.add_argument("--auto-k", action="store_true", help="按问题复杂度自适应 top-k")
     p.add_argument("--uid", help="限定单个条目")
@@ -1075,6 +1463,9 @@ def main():
     p.add_argument("--recency", type=float, default=0.0,
                    help="0~1 的近期加权强度，0 不启用")
     p.add_argument("--no-rerank", action="store_true")
+    p.add_argument("--deep", action="store_true",
+                   help="深查：把口语查询译成术语化表达再审一次（每查询多一次 LLM 调用，"
+                        "实测 R@10 +23pt；默认关）")
     p.add_argument("--partitioned", action="store_true",
                    help="分区检索：按块间独立度分组（段落/短句/字幕行），"
                         "各自归一化后融合。推荐用于话题型查询")
@@ -1082,8 +1473,19 @@ def main():
                    choices=["block", "seg", "item", "topic"],
                    help="结果粒度：block=哪句话（默认）/ item=哪个视频（自动聚合+附摘要）"
                         "/ topic=按主题归组")
+    p.add_argument("--fast", action="store_true",
+                   help="纯全文检索：不加载嵌入模型（约 2.2 秒 → 0.2 秒），"
+                        "代价是单路检索（R@10 98.7%% → 95.3%%）。适合只想快速定位的场景")
+    p.add_argument("--rerank", action="store_true",
+                   help="启用晚交互重排：top-1 81.5%%->97%%，但冷启动多约 5 秒"
+                        "（要加载 1.25GB 模型；MCP 服务端默认开启，CLI 默认关闭）")
     p.add_argument("--show-source", action="store_true", help="显示来源视频")
     p.set_defaults(fn=cmd_search)
+
+    p = sub.add_parser("lateon", help="晚交互重排缓存（构建/状态）")
+    p.add_argument("--build", action="store_true", help="构建缓存（需下载 1.25GB 模型）")
+    p.add_argument("--force", action="store_true", help="强制重建")
+    p.set_defaults(fn=cmd_lateon)
 
     p = sub.add_parser("graph", help="知识图谱边（图扩展）")
     p.add_argument("--build", action="store_true", help="建边")
@@ -1094,7 +1496,10 @@ def main():
     p.add_argument("--stats", action="store_true")
     p.set_defaults(fn=cmd_graph)
 
-    sub.add_parser("stats", help="统计").set_defaults(fn=cmd_stats)
+    p = sub.add_parser("stats", help="统计")
+    p.add_argument("--check", action="store_true",
+                   help="跑完整的索引一致性检查（多 4 秒；深度检查用 python quality/check_index.py）")
+    p.set_defaults(fn=cmd_stats)
     sub.add_parser("adapter", help="列出平台适配器").set_defaults(fn=cmd_adapter)
 
     a = ap.parse_args()

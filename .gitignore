@@ -1,3 +1,13 @@
+# ── 测试与内部工具（本地跑，不发布）──
+#
+# 测试是开发用的：它读的是本地库的状态、依赖本机的目录结构，
+# 对使用者没有意义，放进仓库只会让 clone 下来的人困惑。
+# 用 git rm --cached test_core.py 停止跟踪（本地文件保留，测试照跑）。
+test_core.py
+_audit_portability.py
+_mutation_test.py
+_sweep_params.py
+
 # ── 数据（体积大、可由代码重新生成）──
 *.db
 *.db-shm
@@ -30,8 +40,14 @@ search-*.json
 __pycache__/
 *.pyc
 
+# 评测工具的判定缓存（eval_retrieval / rewrite_eval，可重新生成）
+.cache/
+
 # ── 归档（保留在本地，不进版本库）──
 _archive/
+# 本地开发交接笔记：含本地工具清单、未完成线索、踩坑记录 —— 对项目使用者无用，
+# 且大量引用 .gitignore 里的文件（远程读者会读到指向不存在文件的文字）
+HANDOVER.md
 
 # ── 发布产物（剥离注释的干净版，由 _publish.py 生成）──
 _release/
@@ -53,3 +69,19 @@ _anonymize.py
 _genericize.py
 _*.py
 .env
+
+# 索引生成物（由 build_context_index.py 写出，每次跑都变）
+kb-context.md
+
+# 白化矩阵（生成物，可用 retrieve/whiten.py --fit 重建）
+whitening.json
+
+# 失败账本（开发过程记录，只留本地）
+failed_directions.md
+
+# 开发笔记（内部文档，只留本地）
+DEVELOPMENT.md
+
+# 晚交互重排缓存（可选功能产物，可重建：python kb.py lateon --build）
+lateon_summary.npz
+lateon_summary.meta
