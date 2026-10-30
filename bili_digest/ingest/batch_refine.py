@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+batch_refine —— 可长时间安全运行的批量提炼
+
+为什么需要它（而不是直接 refine --limit 300）：
+  · 269 条要跑 40+ 分钟，中途必然被打断（关终端、重启、睡觉）
+  · 现在中断后重跑要从头算队列，看不出「跑到哪了」
+  · B站风控是累积的：一轮跑太久会触发 412
+
+本脚本解决三件事：
+  1. 断点续跑    进度写 batch_state.json，重跑自动跳过已完成的
+  2. 分批+冷却   每批 N 条后歇 M 秒（默认 20 条 / 90 秒），避免风控累积
+  3. 实时进度    每批结束打印「已完成 / 剩余 / 预计剩余时间」
+
+用法：
+  python batch_refine.py                   跑完剩余全部（分批 + 冷却）
+  python batch_refine.py --batch 10        每批 10 条
+  python batch_refine.py --cooldown 120    批间冷却 120 秒
+  python batch_refine.py --status          只看进度，不跑
+  python batch_refine.py --reset           清空进度重新开始
+"""
+
+import os as _os
+import sys as _sys
+
+# 分目录后要先挂【仓库根】才能 import 到 paths ——
+# 它负责把各子目录也挂上 sys.path，于是下面的短名导入才成立。
+# （此前脚本插的是自己所在的子目录，那对短名导入没有帮助。）
+from bili_digest import paths  # noqa: E402,F401
+
+
+import json
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+# 统一走 paths 的入口 —— 它除了 UTF-8 还开了【行缓冲】。
+# 这两个脚本会长时间后台跑（--loop / 分批抓取），而 Python 的 stdout 在
+# 非终端下是块缓冲的：不加这个，日志文件里半天看不到内容，
+# 分不清「还在跑」与「已卡死」，只能靠读文件时间戳猜。
+from bili_digest.paths import enable_utf8_stdout  # noqa: E402
+
+enable_utf8_stdout()
+
+HERE = Path(__file__).parent
+
+from bili_digest.schema.core_schema import now_sec  # noqa: E402
+from bili_digest.paths import DB  # noqa: E402
+
+STATE = paths.HERE / "batch_state.json"
+DEFAULT_BATCH = 20
+DEFAULT_COOLDOWN = 90
+SOURCES = "meta,sub,reply"      # 含评论：R@1 86%，仅次于弹幕；且短视频常无字幕
+
+
+def load_state() -> dict:
+    if STATE.exists():
+        try:
+            return json.loads(STATE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"done": [], "failed": [], "rounds": 0, "started_at": None}
+
+
+def save_state(s: dict) -> None:
+    STATE.write_text(json.dumps(s, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def pending(con, state) -> list:
+    """还缺内容的条目（不看 state，直接看库里有没有块）"""
+    rows = con.execute("""
+        SELECT i.item_id, i.title FROM item i
+        WHERE NOT EXISTS(SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid)
+        ORDER BY i.saved_at DESC
+    """).fetchall()
+    return [(r[0], r[1]) for r in rows]
+
+
+def show_status(con, state) -> None:
+    all_pending = pending(con, state)
+    tot = con.execute("SELECT COUNT(*) FROM item").fetchone()[0]
+    done_n = tot - len(all_pending)
+    print(f"  条目总数   {tot}")
+    print(f"  已有内容   {done_n}  ({done_n/tot*100:.1f}%)")
+    print(f"  待抓取     {len(all_pending)}")
+    print(f"  本轮已处理 {len(state['done'])}（state 记录）")
+    if state.get("failed"):
+        print(f"  失败记录   {len(state['failed'])}")
+        for f in state["failed"][-3:]:
+            print(f"      {f['item_id']}  {f['reason'][:50]}")
+    if state.get("rounds"):
+        print(f"  已完成批次 {state['rounds']}")
+    if state.get("started_at"):
+        t0 = state["started_at"]
+        print(f"  开始于     {time.strftime('%H:%M:%S', time.localtime(t0))}")
+
+
+def next_cooldown(cur: int, base: int, blocked: bool,
+                  safe: int | None) -> tuple[int, int | None]:
+    """算下一轮冷却值 —— 抽出来是为了能被单独验证
+
+    依据 Farkiani et al. (arXiv 2510.04516) 的 ATB：客户端记住【上次拥塞发生
+    时的速率】，之后接近它时转保守。
+
+    这里对应的是「记住触发风控的那个冷却值」，而关键是 floor 必须【高于】它 ——
+    那个值已经被证明会触发风控，回到它等于必然再撞一次。
+    （第一版把 floor 设成等于它，结果与旧逻辑完全一样：一个被证明危险的
+     水平，回到了也就白记了。）
+
+    余量取 1.5 倍：风控往往有延迟效应（冷却 90s 时撞风控，说明 90s 其实不够，
+    而当时的表现是"上一批"的结果），所以留得比一次翻倍的一半更足。
+
+    返回 (新冷却值, 新 safe 值)。
+    """
+    if blocked:
+        # safe 记的是「触发风控时的冷却值」——它已被证明不足
+        return min(cur * 2, 900), cur
+    margin = int((safe or base) * 1.5)
+    floor = max(base, margin)
+    return max(floor, int(cur * 0.8)), safe
+
+
+def run(batch: int, cooldown: int, max_total: int = 0,
+        order: str = "saved") -> None:
+    from bili_digest.ingest import refine
+
+    con = sqlite3.connect(str(DB))
+    con.row_factory = sqlite3.Row
+    state = load_state()
+    if not state.get("started_at"):
+        state["started_at"] = now_sec()
+
+    todo = pending(con, state)
+    con.close()
+
+    if not todo:
+        print("  ✓ 没有待抓取的条目了")
+        return
+    if max_total:
+        todo = todo[:max_total]
+
+    # 先确认凭据在 —— 缺凭据与风控【看起来都是"本批失败"】，而处置完全相反：
+    # 风控要退避，缺凭据要立刻停（退避再多也没用，只会白等）。
+    # 实测：无凭据时 B站客户端启发式把失败判成风控，冷却一路翻倍到 900s。
+    try:
+        from bili_digest.ingest import bili_digest as _bd
+        _bd.load_credential()
+    except SystemExit as e:
+        print(f"\n  [!] 抓取需要 B站登录态，而当前没有：\n{e}")
+        print("\n  （这类失败不是风控 —— 退避无用，所以在这里就停）")
+        return
+
+    print(f"  待抓取 {len(todo)} 条，每批 {batch} 条，批间冷却 {cooldown}s")
+    t0 = time.time()
+    processed = 0
+    cur_cooldown = cooldown        # 自适应冷却：遇风控翻倍，顺利则逐步收回
+    dead_batches = 0               # 连续「整批零成功」的批次数
+    # ★ 记住「上次风控发生时的冷却值」（ATB 的 last_congestion_rate 思路）
+    #
+    # 依据：Farkiani et al., "Rethinking HTTP API Rate Limiting: A Client-Side
+    # Approach" (arXiv 2510.04516)。它指出指数退避会产生大量 429，而更有效的是
+    # 拥塞控制思路 —— 客户端记住【上次拥塞发生时的速率】，之后只有在低于那个
+    # 速率时才激进提速，接近它时转为保守。
+    #
+    # 本项目此前只有「遇风控翻倍 / 顺利乘 0.8 收回」，没有这个记忆 ——
+    # 于是 0.8 的收回会一路退回到刚触发风控的那个值附近再撞一次。
+    # 有了这个值，收回就停在它之上（留一段余量），不再往危险区里退。
+    safe_cooldown = None           # 风控发生时的冷却值（下界）
+    for i in range(0, len(todo), batch):
+        chunk = todo[i:i + batch]
+        state["rounds"] += 1
+        print(f"\n  ── 第 {state['rounds']} 批（{i+1}~{i+len(chunk)}/{len(todo)}）"
+              f"  冷却基数 {cur_cooldown}s ──")
+
+        th = refine.FetchThrottle(base_ms=5000, max_ms=15000)
+        # order 可指定挑队列的顺序。默认 "saved"（按收藏时间）；
+        # "hot" 按播放量 —— 实测播放量与抓取产出的 Spearman ρ=0.903
+        # （按播放分档的块数中位从 17 到 752，差 44 倍），
+        # 所以同样跑 N 条，按 hot 挑的产出高一个数量级。
+        # 此前 refine.pick_queue 早就支持 order='hot'，而 CLI 没有透传 —— 用不上。
+        st = refine.refine(limit=len(chunk), order=order,
+                           do_extract=True, do_index=False,
+                           dry=False, sources=SOURCES, throttle=th)
+
+        got = st.get("imported", 0)
+        failed = st.get("failed", 0)
+        aborted = st.get("aborted", False)
+        processed += got
+        for bv, _t in chunk:
+            state["done"].append(bv)
+        save_state(state)
+
+        # 风控感知：批失败率高或触发中止 → 冷却翻倍（上限 15 分钟）
+        # 实测：固定 30s 冷却在 meta,sub,reply（4~5 请求/视频）下不够 ——
+        # 第 1 批 4 个就 412，冷却 30s 后第 2 批仍全失败。
+        if aborted or (failed and failed >= len(chunk) / 2):
+            cur_cooldown, safe_cooldown = next_cooldown(
+                cur_cooldown, cooldown, True, safe_cooldown)
+            print(f"      [!] 本批风控明显（失败 {failed}/{len(chunk)}"
+                  f"{'，已中止' if aborted else ''}）→ 冷却提高到 {cur_cooldown}s"
+                  f"（记住 {safe_cooldown}s 为下界）")
+        elif got == len(chunk):
+            cur_cooldown, safe_cooldown = next_cooldown(
+                cur_cooldown, cooldown, False, safe_cooldown)
+
+        # 连续整批零成功 = 账号级限制，不是间隔不足。继续跑只会把封控拖长。
+        # 实测：冷却从 60s 翻到 240s，两批仍然 4/4 全失败，说明冷却解决不了。
+        dead_batches = dead_batches + 1 if got == 0 else 0
+        if dead_batches >= 2:
+            print(f"\n  [!] 连续 {dead_batches} 批零成功 —— 判定为账号级风控，"
+                  f"停止本轮。")
+            print(f"      建议等 1~2 小时后再跑；或改用更省请求的模式")
+            print(f"      （`--sources meta,sub`：2~3 请求/视频，实测可连跑 20 个）")
+            break
+
+        el = time.time() - t0
+        rate = processed / el * 60 if el > 0 else 0
+        left = len(todo) - (i + len(chunk))
+        eta = left / rate if rate > 0 else 0
+        print(f"      批结果 {st}")
+        print(f"      累计 {processed} 条，用时 {el/60:.1f} 分，"
+              f"{rate:.1f} 条/分，剩余 {left} 条 ≈ {eta:.0f} 分钟")
+
+        if left > 0:
+            print(f"      冷却 {cur_cooldown}s…")
+            time.sleep(cur_cooldown)
+
+    # 收尾：切段 + 建索引（顺序不能反）
+    print("\n  ── 收尾 ──")
+    print("  切字幕段…", refine.step_segment())
+    print("  建索引…", refine.step_index())
+    print(f"\n  ✓ 完成。本轮处理 {processed} 条，总用时 {(time.time()-t0)/60:.1f} 分钟")
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="可断点续跑的批量提炼")
+    ap.add_argument("--batch", type=int, default=DEFAULT_BATCH)
+    ap.add_argument("--cooldown", type=int, default=DEFAULT_COOLDOWN)
+    ap.add_argument("--max", type=int, default=0, help="本次最多跑几条（0=全部）")
+    ap.add_argument("--order", default="saved",
+                    choices=["saved", "hot", "short", "empty"],
+                    # 注意：argparse 的 help 会把 % 当格式符，百分号要写 %%
+                    help="挑队列的顺序：saved=收藏时间（默认）· "
+                         "hot=播放量（产出高一个数量级，实测 ρ=0.903）· short=时长 · "
+                         "empty=补完全空壳的条目（按块数升序，1800 秒内优先；"
+                         "库里 722 个条目 0 块，占 57%%）")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--reset", action="store_true")
+    a = ap.parse_args()
+
+    if a.reset:
+        save_state({"done": [], "failed": [], "rounds": 0, "started_at": None})
+        print("  进度已清空（注意：这只清 state，已抓的内容仍在库里）")
+        return
+
+    con = sqlite3.connect(str(DB))
+    con.row_factory = sqlite3.Row
+    if a.status:
+        show_status(con, load_state())
+        con.close()
+        return
+    con.close()
+
+    run(a.batch, a.cooldown, a.max, order=a.order)
+
+
+if __name__ == "__main__":
+    main()

@@ -3,7 +3,7 @@
 # 测试与排查脚本都依赖本机的库、目录结构与本机工具链。
 # 仓库只放项目本身，这些留在开发机上。
 test_core.py
-tools/smoke_cli.py
+bili_digest/tools/smoke_cli.py
 _audit_portability.py
 _mutation_test.py
 _sweep_params.py
@@ -68,6 +68,10 @@ restart-dsh.ps1
 _anonymize.py
 _genericize.py
 _*.py
+# 但包的标准文件不参与那条规则
+!bili_digest/__init__.py
+!bili_digest/__main__.py
+!bili_digest/*/__init__.py
 .env
 
 # 索引生成物（由 build_context_index.py 写出，每次跑都变）

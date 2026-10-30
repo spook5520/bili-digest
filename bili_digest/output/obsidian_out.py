@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+obsidian_out —— 把知识库条目输出为 Obsidian Markdown 笔记
+
+吸收并改造自 Rimagination/bili-note 的两个机制：
+
+1. note_budget（按预算写）
+   bili-note 的做法：按时长/字幕字数/证据块/评论量/互动质量算推荐字数区间，
+   写前定标、写后验收，避免「长课和短视频写差不多字数」。
+   这里沿用同样的思路，但预算从知识库现有数据算出，不需要额外的 LLM 调用。
+
+2. visual_dependency（覆盖度声明）
+   bili-note 的洞察：字幕字数偏少不等于内容少，可能核心信息在画面
+   （PPT/板书/代码演示/无解说片段）。
+   这里把它简化成可计算的密度指标，在笔记顶部声明覆盖范围，
+   避免把稀疏字幕写成完整解析。
+
+输出约定（Obsidian 侧）：
+  · frontmatter 用 YAML，键名固定，便于 Dataview 查询
+  · 正文引用用 [n] 编号，编号表放在文末，不把内部 ID 堆到正文
+  · 双链用于关联同 UP / 同标签 / 同主题的已有笔记
+  · 原文归档与笔记分离，笔记里只留链接
+"""
+
+import os as _os
+import sys as _sys
+
+# 分目录后要先挂【仓库根】才能 import 到 paths ——
+# 它负责把各子目录也挂上 sys.path，于是下面的短名导入才成立。
+# （此前脚本插的是自己所在的子目录，那对短名导入没有帮助。）
+from bili_digest import paths  # noqa: E402,F401
+
+
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+from bili_digest.schema.core_schema import (KIND_COMMENT, KIND_DANMAKU, KIND_SUBTITLE,
+                         connect)
+
+# ── 预算表：按时长分档给出笔记字数区间 ──
+# (时长上限秒, 笔记字数下限, 上限, 压缩比目标)
+BUDGET_TIERS = [
+    (300,     200,   500, 12),      # <5min   短内容，写要点即可
+    (900,     400,   900, 15),      # 5-15min
+    (1800,    700,  1500, 18),      # 15-30min
+    (3600,   1200,  2500, 22),      # 30-60min
+    (10**9,  1800,  4000, 28),      # >60min  长课，需要完整知识结构
+]
+
+# 覆盖度判定：字幕密度（字/秒）
+DENSITY_COMPLETE = 2.0   # ≥ 正常语速解说
+DENSITY_PARTIAL = 1.0    # 偏稀疏，可能有画面承载信息
+# < DENSITY_PARTIAL 视为稀疏
+
+CALLOUT_SPARSE = (
+    "> [!warning] 覆盖度声明\n"
+    "> 本视频字幕密度偏低（{cps:.2f} 字/秒，正常解说约 2.5），"
+    "核心信息可能位于画面、PPT、板书或代码演示中。\n"
+    "> 本笔记仅覆盖字幕与互动内容，未包含视觉信息，"
+    "如需完整理解请参照原视频。\n"
+)
+
+
+def yaml_escape(v) -> str:
+    """YAML 值转义：需要时加引号"""
+    s = str(v)
+    if not s:
+        return '""'
+    if re.search(r"[:#\[\]{}&*!|>'\"%@`]|^\s|\s$", s):
+        return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    return s
+
+
+def note_filename(item: dict) -> str:
+    """笔记文件名：标题优先，清理 Obsidian 非法字符
+
+    Obsidian 文件名禁用 \\ / : * ? " < > |，
+    且过长会被系统截断，所以限制到 80 字符并保留 bvid 后缀以防重名。
+
+    **方括号也要清理** —— 这是踩过的坑：
+      B站标题常有「[中配]」「【熟肉】」这类前缀，文件名带 [ ] 时，
+      Obsidian 的 [[双链]] 会与它冲突，渲染成 [[[中配]xxx]]] 这种三层括号，
+      链接直接失效。所以 [ ] 统一换成全角（保留可读性）。
+      pid 后缀也从 [pid] 改成 (pid) —— 圆括号不与双链语法冲突。
+    """
+    title = (item.get("title") or "未命名").strip()
+    title = re.sub(r'[\\/:*?"<>|]', "_", title)
+    title = title.replace("[", "【").replace("]", "】")
+    title = re.sub(r"\s+", " ", title).strip()
+    if len(title) > 80:
+        title = title[:80].rstrip()
+    pid = item.get("item_id") or ""
+    return f"{title} ({pid}).md" if pid else f"{title}.md"
+
+
+def compute_budget(item: dict, blocks: list[dict]) -> dict:
+    """算本条笔记的写作预算
+
+    输出与 bili-note 的 note_budget.json 对齐的字段，
+    但全部由本地数据推导，无额外模型调用。
+    """
+    dur = max(item.get("duration_sec") or 0, 1)
+    # ★ 字幕量按【段落块】subtitle_seg 算 —— 项目的切分策略是「段落块参与检索，
+    #   细块只留作时间定位」，所以新条目往往只有 subtitle_seg 没有 subtitle。
+    #   实测：148 个有字幕的条目里 128 个【没有 subtitle 块】，此前只查
+    #   KIND_SUBTITLE 导致这 128 条（其中 127 条已有提炼）字数算成 0
+    #   → 覆盖度误判 sparse → 导出的笔记只有一条覆盖度警告、没有内容。
+    #   这里【不能相加】：subtitle_seg 是从 subtitle 切出来的，两者都有时相加
+    #   会重复计数。口径与 extract.py:177「优先用分段，没有才用原始行」一致。
+    sub = [b for b in blocks if b["kind"] == "subtitle_seg"]
+    if not sub:
+        sub = [b for b in blocks if b["kind"] == KIND_SUBTITLE]
+    dms = [b for b in blocks if b["kind"] == KIND_DANMAKU]
+    cms = [b for b in blocks if b["kind"] == KIND_COMMENT]
+
+    sub_chars = sum(len(b["text"]) for b in sub)
+    cm_chars = sum(len(b["text"]) for b in cms)
+    dm_chars = sum(len(b["text"]) for b in dms)
+    total_chars = sub_chars + cm_chars + dm_chars
+
+    lo, hi, ratio = BUDGET_TIERS[-1][1:]
+    for limit, l, h, r in BUDGET_TIERS:
+        if dur <= limit:
+            lo, hi, ratio = l, h, r
+            break
+
+    # 证据不足时下调预算（没材料写不出长笔记，硬写就是注水）
+    if total_chars < 500:
+        lo, hi = int(lo * 0.4), int(hi * 0.5)
+    elif total_chars < 2000:
+        lo, hi = int(lo * 0.7), int(hi * 0.8)
+
+    # 互动质量倍率：高赞评论多说明值得展开讨论
+    hi_cm = len([b for b in cms if (b.get("weight") or 0) >= 20])
+    quality_mult = min(1.0 + hi_cm / 20.0, 1.5)
+    hi = int(hi * quality_mult)
+
+    cps = sub_chars / dur
+    if cps >= DENSITY_COMPLETE:
+        coverage = "complete"
+    elif cps >= DENSITY_PARTIAL:
+        coverage = "partial"
+    else:
+        coverage = "sparse"
+
+    return {
+        "duration_sec": dur,
+        "subtitle_chars": sub_chars,
+        "subtitle_count": len(sub),
+        "danmaku_count": len(dms),
+        "comment_count": len(cms),
+        "high_like_comments": hi_cm,
+        "total_chars": total_chars,
+        "word_budget": [lo, hi],
+        "compression_target": ratio,
+        "actual_compression": round(total_chars / max(hi, 1), 1),
+        "visual_dependency": {
+            "chars_per_sec": round(cps, 2),
+            "coverage": coverage,
+            "needs_visual_review": coverage == "sparse",
+            "warnings": (
+                ["字幕密度低，核心信息可能在画面"]
+                if coverage == "sparse" else
+                (["字幕密度偏低，建议核对画面"] if coverage == "partial" else [])
+            ),
+        },
+    }
+
+
+def build_frontmatter(item: dict, budget: dict, tags: list[str],
+                      collections: list[str]) -> str:
+    """生成 YAML frontmatter（键名固定，便于 Dataview 查询）"""
+    lines = ["---"]
+    lines.append(f"uid: {yaml_escape(item['uid'])}")
+    lines.append(f"platform: {yaml_escape(item.get('platform') or '')}")
+    lines.append(f"item_id: {yaml_escape(item.get('item_id') or '')}")
+    lines.append(f"title: {yaml_escape(item.get('title') or '')}")
+    if item.get("author_name"):
+        lines.append(f"author: {yaml_escape(item['author_name'])}")
+    if item.get("author_uid"):
+        lines.append(f"author_uid: {yaml_escape(item['author_uid'])}")
+    if item.get("url"):
+        lines.append(f"source: {yaml_escape(item['url'])}")
+    if item.get("published_at"):
+        lines.append(f"published: {_iso(item['published_at'])}")
+    if item.get("saved_at"):
+        lines.append(f"saved: {_iso(item['saved_at'])}")
+    if item.get("duration_sec"):
+        lines.append(f"duration: {item['duration_sec']}")
+    lines.append(f"coverage: {budget['visual_dependency']['coverage']}")
+    lines.append(f"content_chars: {budget['total_chars']}")
+    lines.append(f"word_budget: [{budget['word_budget'][0]}, {budget['word_budget'][1]}]")
+    if collections:
+        lines.append("collections:")
+        for c in collections:
+            lines.append(f"  - {yaml_escape(c)}")
+    if tags:
+        lines.append("tags:")
+        for t in tags:
+            lines.append(f"  - {yaml_escape(t)}")
+    lines.append("---")
+    return "\n".join(lines)
+
+
+def _iso(ts) -> str:
+    import datetime
+    try:
+        return datetime.datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
+def fmt_loc(block: dict) -> str:
+    """证据定位串"""
+    kind = block["kind"]
+    if kind in (KIND_SUBTITLE, KIND_DANMAKU) and block.get("offset_sec") is not None:
+        m, s = divmod(int(block["offset_sec"]), 60)
+        tag = "字幕" if kind == KIND_SUBTITLE else "弹幕"
+        return f"[{tag} {m:02d}:{s:02d}]"
+    if kind == KIND_COMMENT:
+        w = int(block.get("weight") or 0)
+        who = block.get("author") or "匿名"
+        return f"[评论 👍{w} {who}]"
+    return ""
+
+
+def _collect_note_context(con: sqlite3.Connection, item_uid: str) -> dict:
+    """收集笔记所需的全部数据（纯读取，无判断）"""
+    row = con.execute("SELECT * FROM item WHERE uid=?", (item_uid,)).fetchone()
+    if not row:
+        raise SystemExit(f"知识库中没有 {item_uid}")
+    ctx = {"item": {k: row[k] for k in row.keys()}}
+    ctx["blocks"] = [{k: r[k] for k in r.keys()} for r in con.execute(
+        "SELECT id,kind,offset_sec,seq,text,author,weight FROM content_block "
+        "WHERE item_uid=?", (item_uid,))]
+    ctx["tags"] = [r[0] for r in con.execute(
+        "SELECT name FROM tag WHERE item_uid=?", (item_uid,))]
+    ctx["colls"] = [r[0] for r in con.execute(
+        "SELECT c.name FROM collection c JOIN collection_member m "
+        "ON m.collection_id=c.id WHERE m.item_uid=?", (item_uid,))]
+    return ctx
+
+
+def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
+    """决定「有哪些段、每段放什么」—— 纯逻辑，可单测
+
+    返回 [(标题, 行列表, 级别), ...]；级别 'h2' / 'raw'（不做标题包装）
+    这里不碰 Markdown 格式，只决定「要不要这段」
+    """
+    from bili_digest.distill import extract as _ex  # cites 的兼容读取走它（cites 可能是 [{id, quote}]）
+    item, blocks = ctx["item"], ctx["blocks"]
+    plan = []
+
+    # 元信息行（人类可读；frontmatter 已有结构化版本）
+    bits = []
+    if item.get("author_name"):
+        bits.append(f"UP：{item['author_name']}")
+    if item.get("duration_sec"):
+        m, s = divmod(item["duration_sec"], 60)
+        bits.append(f"时长：{m}:{s:02d}")
+    if item.get("published_at"):
+        bits.append(f"发布：{_iso(item['published_at'])}")
+    if item.get("saved_at"):
+        bits.append(f"收藏：{_iso(item['saved_at'])}")
+    if item.get("url"):
+        bits.append(f"[原视频]({item['url']})")
+    if bits:
+        plan.append((None, [" · ".join(bits)], "raw"))
+
+    if provided.get("summary"):
+        plan.append(("摘要", [provided["summary"]], "h2"))
+
+    if provided.get("topics"):
+        plan.append(("主题",
+                     [" · ".join(f"#{t}" for t in provided["topics"])], "h2"))
+
+    if provided.get("key_points"):
+        # 兼容两种形态：字符串数组（旧）与 {point, cites} 数组（新）
+        lines = []
+        for p in provided["key_points"]:
+            if isinstance(p, dict):
+                txt = p.get("point") or ""
+                # cites 可能是 [{id, quote}]，走 cite_ids 只取编号
+                cs = _ex.cite_ids(p.get("cites"))
+                lines.append(f"- {txt}" + (f"　`证据 {', '.join(map(str, cs))}`" if cs else ""))
+            else:
+                lines.append(f"- {p}")
+        plan.append(("知识要点", lines, "h2"))
+
+    # 洞察：每条附证据时间戳（可追溯到字幕块）
+    if provided.get("insights"):
+        by_id = {b["id"]: b for b in blocks}
+        lines = []
+        for it in provided["insights"]:
+            claim = it.get("claim") if isinstance(it, dict) else str(it)
+            if not claim:
+                continue
+            refs = []
+            for cid in (it.get("cites") or []) if isinstance(it, dict) else []:
+                b = by_id.get(cid)
+                if b:
+                    m, s = divmod(int(b["offset_sec"] or 0), 60)
+                    refs.append(f"{m:02d}:{s:02d}")
+            lines.append(f"- {claim}" + (f"  `{' '.join(refs)}`" if refs else ""))
+        if lines:
+            plan.append(("洞察", lines, "h2"))
+
+    # 证据：只列被引用的
+    ev_ids = provided.get("evidence_ids") or []
+    if ev_ids:
+        by_id = {b["id"]: b for b in blocks}
+        lines = []
+        missing = 0
+        for i, bid in enumerate(ev_ids, 1):
+            b = by_id.get(bid)
+            if b:
+                lines.append(f"[{i}] {fmt_loc(b)} {b['text']}")
+            else:
+                # 引用的块在库里已找不到 —— 此前是静默跳过，于是笔记看起来
+                # 「证据完整」而实际少了几条。成因见 seg_boundary：它重建段落块
+                # 时 DELETE + 重插，块 ID 全变，而 derived.cites 仍指向旧 ID。
+                # 实测：238 条有引用的条目里 49% 至少有一条失效。
+                missing += 1
+        if missing:
+            lines.append(f"*（另有 {missing} 条引用在原库中已找不到 —— "
+                         f"块被重建过，引用未同步）*")
+        if lines:
+            plan.append(("证据", lines, "h2"))
+    else:
+        # 没有显式证据时，附高赞评论（截断避免笔记膨胀）
+        top_cm = sorted([b for b in blocks if b["kind"] == KIND_COMMENT],
+                        key=lambda x: -(x.get("weight") or 0))[:5]
+        if top_cm:
+            plan.append(("高赞评论",
+                         [f"- {fmt_loc(b)} {b['text'][:200]}" for b in top_cm], "h2"))
+
+    if provided.get("related"):
+        lines = []
+        for group, names in provided["related"].items():
+            if names:
+                lines.append(f"**{group}**：" + " ".join(f"[[{n}]]" for n in names[:8]))
+                lines.append("")
+        if lines:
+            plan.append(("相关笔记", lines, "h2"))
+
+    return plan
+
+
+def _render_note(ctx: dict, budget: dict, provided: dict,
+                 plan: list, archive_dir: str = None) -> str:
+    """把计划渲染成 Markdown（纯拼接，无业务判断）"""
+    fm = build_frontmatter(ctx["item"], budget, ctx["tags"], ctx["colls"])
+    L = [fm, "", f"# {ctx['item'].get('title') or '未命名'}"]
+
+    vd = budget["visual_dependency"]
+    if vd["coverage"] == "sparse":
+        L += ["", CALLOUT_SPARSE.format(
+            cps=vd["chars_per_sec"]).rstrip()]
+
+    for title, lines, level in plan:
+        if level == "h2":
+            L += ["", f"## {title}", ""]
+        L += lines
+
+    # 我的思考：人写的批注，自动流程永不覆盖（存在 annotation 表）
+    try:
+        from bili_digest.distill import annotate as _an
+        L.append(_an.render_section(ctx["item"]["uid"]))
+    except Exception:
+        L += ["", "## 我的思考", "", "<!-- 写你的判断、疑问、待办 -->"]
+
+    # 写后验收指标（对齐 bili-note 的 score 环节）
+    L += ["", "---", ""]
+    L.append(f"*笔记预算 {budget['word_budget'][0]}~{budget['word_budget'][1]} 字"
+             f"（时长 {budget['duration_sec']}s，原文 {budget['total_chars']} 字，"
+             f"目标压缩比 {budget['compression_target']}:1）*")
+    if vd["warnings"]:
+        L.append(f"*覆盖度 {vd['coverage']}：{'；'.join(vd['warnings'])}*")
+    if archive_dir:
+        L += ["", f"原始材料：`{archive_dir}`"]
+    return "\n".join(L) + "\n"
+
+
+def build_note(con: sqlite3.Connection, item_uid: str,
+               related: dict[str, list[str]] | None = None,
+               summary: str | None = None,
+               key_points: list[str] | None = None,
+               insights: list[dict] | None = None,
+               topics: list[str] | None = None,
+               evidence_ids: list[int] | None = None,
+               archive_dir: str | None = None) -> tuple[str, dict]:
+    """生成一篇 Obsidian 笔记
+
+    三层分工（原实现把三者混在一个 132 行 / 40 分支的函数里）：
+      _collect_note_context  取数据
+      _plan_sections         决定有哪些段（纯逻辑，可单测）
+      _render_note           渲染 Markdown（纯拼接）
+    本函数只做编排。
+
+    summary / key_points / insights 由上游（extract.py）提供；本模块不自己编内容，
+    只负责结构、预算、覆盖度声明与引用编号。
+    """
+    ctx = _collect_note_context(con, item_uid)
+    budget = compute_budget(ctx["item"], ctx["blocks"])
+    provided = {"summary": summary, "key_points": key_points,
+                "insights": insights, "topics": topics,
+                "evidence_ids": evidence_ids, "related": related}
+    plan = _plan_sections(ctx, provided)
+    text = _render_note(ctx, budget, provided, plan, archive_dir)
+    return text, budget
+
+
+def collect_derived(con: sqlite3.Connection, item_uid: str) -> dict:
+    """取该条目的 LLM 提炼结果（供 build_note 的 provided 参数）
+
+    为什么抽到这里：kb.py 与本模块的 CLI 是两条独立入口，此前各取一遍 ——
+    而 CLI 那条【根本没取】，于是它导出的笔记只有预算与覆盖度声明、
+    没有摘要/要点/洞察（实测一条有 2 条洞察、5 条要点的视频导出成空壳）。
+    抽成一处后两条入口共用，不会再分叉。
+    """
+    try:
+        from bili_digest.distill import extract as _ex
+        _ex.ensure_table(con)
+        d = _ex.get_derived(con, item_uid) or {}
+    except Exception:
+        return {}
+
+    # 证据编号：从 insights 的 cites 收集被引用的块（去重保序，限 8 条）
+    #
+    # 渲染侧早就支持 provided["evidence_ids"]（生成带 [n] 编号的「证据」段，
+    # 便于回查原文），但两条入口都没传过 —— 于是它一直走 else 分支只列高赞评论。
+    # 声明里「正文引用用 [n] 编号」这条约定因此从未生效。
+    # 走 cite_ids 而不是自己解 cites：cites 现在可能是
+    # [123, …]（旧）或 [{"id":123,"quote":"…"}, …]（新，带引文）。
+    # 读取逻辑收口到一处，免得又出现「同一逻辑两处实现、其中一处落后」。
+    ids = []
+    for ins in (d.get("insights") or []):
+        for c in _ex.cite_ids(ins.get("cites")):
+            if c not in ids:
+                ids.append(c)
+    d["evidence_ids"] = ids[:8]
+    return d
+
+
+def write_note(con: sqlite3.Connection, item_uid: str, vault: str | Path,
+               subdir: str = "B站", **kw) -> Path:
+    """把笔记写进 Obsidian vault"""
+    vault = Path(vault)
+    outdir = vault / subdir
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    row = con.execute("SELECT title,item_id FROM item WHERE uid=?",
+                      (item_uid,)).fetchone()
+    if not row:
+        raise SystemExit(f"知识库中没有 {item_uid}")
+
+    text, budget = build_note(con, item_uid, **kw)
+    path = outdir / note_filename({"title": row["title"], "item_id": row["item_id"]})
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def suggest_related(con: sqlite3.Connection, item_uid: str,
+                    limit: int = 8) -> dict:
+    """推荐相关笔记（供双链），基于标签与同 UP
+
+    这只是基于元数据的粗关联；语义关联交由检索层（向量）负责。
+    """
+    row = con.execute("SELECT author_uid,author_name FROM item WHERE uid=?",
+                      (item_uid,)).fetchone()
+    out = {"同UP": [], "同标签": []}
+    if not row:
+        return out
+
+    # ★ 双链目标必须与 note_filename 的输出完全一致（去掉 .md 后缀）
+    #
+    # 这里此前是自己拼的 f"{title} [{pid}]"，而 note_filename 早就改成了
+    # 「标题 (pid)」（并把标题里的 [ ] 换成全角）—— 改文件名那次没同步改这里，
+    # 于是笔记里写出 [[标题 [BV号]]]，而磁盘上的文件叫「标题 (BV号).md」：
+    # 【双链是断的】，Obsidian 匹配不到任何文件。
+    # 现在两处都由 note_filename 生成，不会再分叉。
+    def link(title, pid):
+        return note_filename({"title": title, "item_id": pid})[:-3]
+
+    if row["author_uid"]:
+        for r in con.execute(
+                "SELECT i.title,i.item_id FROM item i "
+                "WHERE i.author_uid=? AND i.uid!=? LIMIT ?",
+                (row["author_uid"], item_uid, limit)):
+            out["同UP"].append(link(r[0], r[1]))
+
+    for r in con.execute(
+            "SELECT DISTINCT i.title,i.item_id FROM tag t "
+            "JOIN tag t2 ON t2.name=t.name AND t2.item_uid!=t.item_uid "
+            "JOIN item i ON i.uid=t2.item_uid "
+            "WHERE t.item_uid=? LIMIT ?", (item_uid, limit)):
+        out["同标签"].append(link(r[0], r[1]))
+
+    return out
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="输出 Obsidian 笔记")
+    ap.add_argument("db", nargs="?", default="knowledge.db")
+    ap.add_argument("--vault", required=False, help="Obsidian vault 路径")
+    ap.add_argument("--subdir", default="B站")
+    ap.add_argument("--uid", help="只输出某条")
+    ap.add_argument("--budget", metavar="UID", help="只看预算，不写文件")
+    a = ap.parse_args()
+
+    c = connect(a.db)
+    if a.budget:
+        row = c.execute("SELECT * FROM item WHERE uid=?", (a.budget,)).fetchone()
+        if not row:
+            raise SystemExit("没有该条目")
+        blocks = [{k: r[k] for k in r.keys()} for r in c.execute(
+            "SELECT id,kind,offset_sec,seq,text,author,weight FROM content_block "
+            "WHERE item_uid=?", (a.budget,))]
+        b = compute_budget({k: row[k] for k in row.keys()}, blocks)
+        for k, v in b.items():
+            print(f"  {k:<20} {v}")
+    elif a.uid and a.vault:
+        d = collect_derived(c, a.uid)
+        p = write_note(c, a.uid, a.vault, a.subdir,
+                       related=suggest_related(c, a.uid),
+                       summary=d.get("summary"),
+                       key_points=d.get("key_points"),
+                       insights=d.get("insights"),
+                       topics=d.get("topics"),
+                       evidence_ids=d.get("evidence_ids"))
+        print(f"  已写入 {p}")
+    else:
+        print("用法：--budget UID 查预算；--uid UID --vault PATH 输出笔记")
+    c.close()

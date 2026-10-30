@@ -1,0 +1,1512 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+rag_core —— 检索核心（混合检索：HNSW 向量 + jieba 全文）
+
+为什么这样分层：
+
+  向量路   usearch HNSW
+    暴力扫描是 O(n·d)。按实测锚点外推（2678 条 6.95ms），
+    200 万条会到 5 秒级 —— 不可用。
+    HNSW 是 O(log n·d·ef)：n 从 1 万涨到 200 万，log 只从 13.3 到 20.9，
+    延迟增幅约 1.6 倍。代价是近似召回（95~99%），靠 ef 调节。
+
+  关键词路  SQLite FTS5 + jieba 预分词
+    trigram 对 2 字中文词零召回（实测：枪械/造枪/鲁迅/原神 全为 0），
+    只能靠 LIKE 兜底，而 LIKE 是全表扫描。
+    jieba 预分词后 2 字词正常（0→10），4 字短语召回更好（3→5），
+    且走索引而非全表扫描。
+    不用 tantivy-py：它默认对中文不分词，且 Python 绑定未暴露
+    TokenizerManager，无法注册自定义分词器。
+
+  融合      RRF（Reciprocal Rank Fusion）
+    两路分数量纲不同（距离 vs BM25），RRF 只融合排名，无需校准。
+    叠加字面命中加权：纯语义会被泛化短句淹没（"各说各的"曾挤掉真正相关的）。
+
+  重排      交给 LLM（见 bili_rag.py 的 ask_llm_merged）
+    不下 bge-reranker-base：官方只有 FP32 ONNX（1060.9 MB），
+    且 cross-encoder 的 pair 输入在 CPU(AVX2) 上比 LLM 方案更慢。
+"""
+
+import os as _os
+import sys as _sys
+
+# 分目录后要先挂【仓库根】才能 import 到 paths ——
+# 它负责把各子目录也挂上 sys.path，于是下面的短名导入才成立。
+# （此前脚本插的是自己所在的子目录，那对短名导入没有帮助。）
+from bili_digest import paths  # noqa: E402,F401
+
+
+import math
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+from bili_digest.schema.core_schema import (KIND_COMMENT, KIND_DANMAKU, KIND_META, KIND_SUBTITLE,
+                         connect, now_sec)
+# 无信息块的判据定义在 core_schema（FTS 写入、检查工具都要用同一口径）
+from bili_digest.schema.core_schema import MIN_INFO_CHARS, info_len  # noqa: E402
+from bili_digest.paths import EMBED_MODEL, EMBED_DIM
+
+# ── 检索参数 ──
+# ── 检索参数（已用 calibrate.py 在 9847 块 / 1809 查询上标定）──
+#
+# CANDIDATE_K  每路召回候选数。决定召回硬上界（RRF 只能重排已召回的）。
+#              实测 cand 32→128 使 R@1 +1.77pt，代价 +0.14ms/查询；
+#              128→256 只 +0.39pt 却 +0.26ms，性价比拐点在 128。
+#              对比：换 bge-base 编码慢 2 倍且 R@1 -3pt，故扩候选池远优于换模型。
+CANDIDATE_K = 128
+
+# RRF_K        RRF 平滑常数。
+#
+#   实测（fragment 档 24 条查询，同一套判定，配对检验）：
+#       K=60   nDCG@10 0.9538   ← 现状，也是四个里最高的
+#       K=30            0.9523   Δ-0.0015  p=0.638
+#       K=10            0.9460   Δ-0.0078  p=0.460
+#       K=6             0.9455   Δ-0.0083  p=0.532
+#   全部不显著（p 都 > 0.4，CI 全跨 0），且差值都低于该样本量的可检测下限。
+#
+#   ★ 补测 K=6 是为什么：一期生产级混合检索实战里说「RRF 的 K 取 6，
+#     源自原始论文且默认有效」。而本注释此前只覆盖 k=10/30/60 —— 6 不在范围里。
+#     实测补上之后：K=6 没有优势（反而略低）。所以保留 60。
+#     早先那版注释记的是「k=10/30/60 的 R@1 差异在 0.0006」，
+#     用的是 R@1（饱和档）；这里换 nDCG@10（分辨力更好）测，结论一致。
+RRF_K = 60
+
+# LITERAL_BOOST 字面命中加权 —— 注意：它的实际效果是【开/关】，不是连续权重。
+#
+# 实测（150 条 summary 源查询，两种粒度各跑一遍）：
+#
+#   粒度     boost=0.0   1.0     1.5     2.0     3.0
+#   block    36.0%      97.3%   97.3%   97.3%   —      （R@10）
+#   item     70.7%      98.7%   98.7%   98.7%   98.7%
+#
+# 即 1.0/1.5/2.0/3.0 之间【无差异】—— 它是乘性因子，乘任何正数都保序，
+# 只有乘 0 才会改变排序。所以「调到几」没有意义，只有「开/关」两态。
+#
+# ★ 历史上这里记的「实测 +4.97pt（1.0→1.5）」在当前代码上【复现不出来】：
+#   block 粒度 MRR 只差 0.0011（0.8867 → 0.8878），item 粒度差 0.0000。
+#   已作废，不要再引用那个数。
+#              注意它的作用是「硬性支配」而非「线性加权」：
+#                 RRF 双路 rank1 = 2/(60+1) = 0.03279
+#                 RRF 单路 rank1 = 1/(60+1) = 0.01639
+#                 支配阈值 = 2.00
+#              即 boost≥2.0 后，任何字面命中项必然排在非命中项之前，
+#              分数完全饱和（实测 2.0/3.0/4.0 的 R@1 恒为 0.9237，与推导吻合）。
+#              所以取 2.0：恰好达到支配，再大无意义。
+LITERAL_BOOST = 2.0
+
+# SHORT_CHARS / SHORT_PENALTY  短块降权。
+#
+# 为什么需要：弹幕里大量「666」「Too」「Yukikaze」这类无信息量的短块，
+#   而 LITERAL_BOOST 的作用是「让字面命中硬性支配排序」——
+#   于是这些短块只要碰上一个查询词就冒到前排（实测「我收藏里关于 RAG
+#   都讲了什么」的 top1 是弹幕「Too」）。
+#
+# 为什么不直接删：像「Frida」「RPC」「Hook」这类专有名词本身就很短，
+#   它们是【有效命中】。长度区分不了「噪声短块」与「有效短块」，
+#   所以只能降权 —— 有长块可选时短块排后面，没有长块时它仍能被看到。
+#   这是「硬约束难定，就用软约束」。
+SHORT_CHARS = 12
+
+# 最小信息量：去掉空白与符号后剩下的实义字符数（汉字/字母/数字）下限。
+# 低于此值的块（emoji、单字、纯标点）不参与索引与 FTS ——
+# 它们的向量没有区分度（与任何查询都相近），会在候选池里挤掉真正相关的内容。
+# 实测全库 60289 块里有 2537 块（4.2%）低于 2；而某些查询的 top-10 里
+# 这类块能占到 8/10（查「Obsidian 双链」命中一堆 emoji 评论）。
+# 定义在 core_schema（FTS 写入与检查工具也要用同一口径）。
+
+# ★ 短惩罚的方向有依据，而它的数值【不敏感】—— 两项都是实测出来的
+#
+#   方向（Clarke, "Length Normalization in the Era of Neural Rankers",
+#         EVIA 2019）：
+#     传统检索偏向长文档（更可能相关），而返回「长的无关文档」不受惩罚 ——
+#     虽然用户要花时间扫描。而在相似度可直接从文本算出的排序方式下，
+#     这个做法越来越不合适；该「return precisely the required information
+#     and no more」。所以「长块不加分、短块略降权」的方向是对的。
+#
+#   数值 —— 两次测量，后一次推翻了前一次的结论
+#
+#   ① 旧测（8 条查询 · nDCG@10 · 判定复用缓存）：
+#        1.0(不惩罚) 0.8013 / 0.7·0.55·0.4·0.2 均为 0.8113（四组完全相同）
+#      据此曾写下「数值不敏感，0.2~0.7 无差别」。
+#
+#   ② 新测（40 条改写档查询 · MRR · 配对检验），在 seg_summary 补齐后才有足够样本：
+#        关闭短惩罚(1.0)   Δ-0.0896  p=0.041
+#        加重到 0.3        Δ-0.0941  p=0.028    ← 明显变差
+#        —— 0.3 与 0.55 是有差别的。旧测的「完全相同」是样本太小的结果（8 条）。
+#
+#   → 所以 0.55 保留，理由从「不敏感」改成「实测更优」：
+#     偏离它的两个方向（关掉、加重）都掉约 0.09，Wilcoxon p 在 0.03~0.04。
+#     ★ 但要说清楚它们的【证据强度】：这是同一批查询上的 7 次比较，
+#       用本项目的 benjamini_hochberg 校正后，0 个仍显著（0.028~0.041 → 0.096）。
+#       所以这些差异只能作为【方向性观察】，不是已证实的差异。
+#       与旧测的关系因此是：旧测"测不出"是样本太小（8 条），
+#       新测"看出方向"但未达校正后的显著（40 条）—— 两次都不是"证明有差别"。
+#       现状值保留的理由是【没有证据支持改动】，而非"改动会变差"。
+#
+#   顺带记下 Clarke 那篇指出的、比短惩罚更根本的一件事：
+#   「返回精确的单元，不多不少」。本项目的 -g seg（段级）与按 kind 过滤
+#   正是这个方向；而默认返回仍偏向长块 —— 那才是更值得动的地方，
+#   而不是继续微调这个惩罚系数。
+# ★ 这个惩罚系数在本项目上【没有可测的作用】，保留它是为了不改动历史行为。
+#
+# 实测（2026-10-29，三轮不同口径）：
+#   n=40   口语查询        零差
+#   n=1000 评论查询        零差（0 好 0 坏）
+#   n=597  summary 改写    91.6% vs 基线 91.8%（-0.17pt），配对 3 好 / 4 坏，p=1.0000
+#
+# 上面注释里 Clarke 那篇指出的方向（「返回精确的单元，不多不少」）是对的，
+# 但那个方向该靠【粒度与 kind 过滤】实现，不是靠这个系数微调 —— 实测微调无效。
+# BGE 系列官方要求的查询指令（中文版）。加在 query 前面再编码。
+# 依据与实测见 hybrid() 里 query_embed 处那段注释。
+BGE_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
+
+SHORT_PENALTY = 0.55
+
+# KIND_WEIGHT  按来源给内容分层权重。
+#
+# ★ 一个查过、有解释、且有应对的现象：派生块在检索里被放大 39.8 倍
+#
+#   数据（10 条查询 × top-10，对比库内占比）：
+#     派生块（summary/insights/key_points/audience/seg_summary）：
+#        库内 0.7%  →  命中 26.0%   （放大 36.0×）
+#     meta：库内 0.2% → 命中 11.2%（放大 56×）
+#     danmaku：库内 71% → 命中 17.5%（被 0.45 压住，这个方向是对的）
+#     原始块整体：平均命中占比 68%
+#
+#   曾考虑给派生块降权（理由：Clarke 说要「返回精确的单元」，
+#   而派生块是 LLM 二手加工的）。核查后【决定不改】，三条理由：
+#
+#     ① Clarke 讲的是【长文档内部】无关内容多、用户要逐字扫；
+#        而本项目是【块级检索】—— 块已经切好了，「精确单元」这件事
+#        在架构上已经做到。他的论点在这里不完全适用。
+#     ② 派生块匹配得好【有正当原因】：它们是规范书面语，与用户打字的
+#        语体一致，向量与 BM25 都天然更近。这不是缺陷，是正常行为。
+#     ③ 而「派生 vs 原始」取决于查询意图 —— 想知道【结论】时摘要更好，
+#        想找【那句原话】时原始块更好。实测两类查询各占一边：
+#          具体型（Frida hook / 提取静态变量 / Obsidian 双链）→ 原始块 70~100%
+#          主题型（GTA 交通标志 / 夜之城失业率 / CRT 显示器）→ 原始块 30~40%
+#        系统在跟着意图走，而不是错。
+#
+#   而项目【已经有】回到原始的路，且实测有效：
+#     对三个主题型查询做 kinds 过滤（只留 subtitle/subtitle_seg/danmaku/comment），
+#     三个都取满 10/10 条原始块，且首条正是要的那种精确证据 —— 例如
+#     「夜之城失业率」→ [subtitle_seg]「公布就业数据前 我先给大家补点背景打底
+#     先给大家报几个失业率数值做参照」。
+#
+#   ★ 补：这个决定当时【缺一个验证】——注释里写着「标题档评估已经饱和
+#     （R@1=100%），改阈值无变化。要调它得先有一套能分辨的评估」。
+#     那套评估现在有了（改写档，40 条查询，seg_summary 补齐后样本够用）：
+#
+#         派生块降权 0.7   Δ-0.0025  p=0.317   （基本无差）
+#         派生块提权 1.3   Δ-0.0425  p=0.063   ← 提权是错的
+#         弹幕不降权 1.0   Δ-0.0194  p=0.110   ← 不降是错的
+#         弹幕再降 0.25    Δ+0.0036  p=0.317   （略好，不显著）
+#         评论不降权 1.0   Δ-0.0945  p=0.028   ← 最差，评论确实该降权
+#
+#     即：**七个变体里六个变差或持平**。
+#
+#     ★ 证据强度要说清：这 7 次比较来自同一批查询，而本项目的
+#       benjamini_hochberg 校正后【0 个仍显著】（p 从 0.028~0.041 升到 0.096）。
+#       所以「评论该降权」等结论都只到【方向一致】这一层，不是已证实的差异。
+#       保留现状的理由是「没有证据支持改动」。
+#
+#   → 所以不改 KIND_WEIGHT。这是第三次「验证后决定不造」
+#     （前两次：MMR 的成因不是我以为的那个；pin/restore 的防护已经在场）。
+#     而这三条的共性：**先问「这个现象有没有解释、有没有已有对策」，
+#     再问「要不要加东西」** —— 顺序反了就会造出一堆没必要的机制。
+#
+# 实测依据（对照实验：现状 / 弹幕降权 / 排除弹幕，6 条查询）：
+#   content_block 的分布是 danmaku 42821(71%) / comment 13836(23%) /
+#   subtitle+subtitle_seg 3035(5%) —— 弹幕在数量上占绝对多数。
+#   但 5/6 的查询三种模式结果完全一致，只有一条变了：
+#     某个关于「光刻机光源」的查询，现状 top1 是一条观众调侃弹幕，
+#     降权后 top1 = audience「有观众认为光刻机与空间站一样…」（相关）。
+#   也就是说，弹幕干扰不是普遍问题，而是【在字幕稀缺的条目上】才发作：
+#   那期字幕少，弹幕的数量优势就压过了内容的密度优势。
+#
+# 所以这不是「删掉弹幕」（弹幕有它不可替代的信息 —— 如「15分20秒」这种
+# 定位、以及观众反应本身），而是【按来源的证明力分层】：
+#   内容（字幕/提炼产物）> 评论 > 弹幕
+# 弹幕是「观众对内容的反应」，评论是「观众较完整的表达」，
+# 两者都不该与内容本身平权。
+#
+# ★ 显式写出所有 kind —— 此前只写了两个，其余走默认 1.0。
+#   而「默认恰好等于意图」是靠不住的：读代码的人看不出
+#   「summary 是内容本身」是决定还是漏写。实测也证明了这点 ——
+#   跑 80 条标题档查询，统计【结果里各 kind 的占比】对照【库内占比】：
+#
+#       kind         结果占比   库内占比
+#       comment       37.0%     23.0%
+#       meta          13.5%      0.2%   ← 67 倍放大
+#       key_points    10.8%      0.2%
+#       summary       10.0%      0.2%
+#       danmaku        7.2%     71.0%   ← 10 倍压缩
+#       insights       5.8%      0.2%
+#
+#   派生类（summary/key_points/insights）从 0.2% 放大到 10% 上下，
+#   靠的就是「没写条目 → 默认 1.0」+「提炼产物通常 ≥12 字不被短惩罚」
+#   +「信息密度高、语义匹配好」。这个结果【方向是对的】
+#   （提炼产物本就该比弹幕更常被召回），但过程是隐式的，所以现在写明白。
+#
+#   弹幕的 7.2% 值得单独看：它有 20% 是「有信息」的（用纠错/补充/提问/
+#   专名等代理标记估的，42823 条全量），据此「该占」约 14%（71%×20%），
+#   而实际 7.2% —— 低于该值一半。差额来自短惩罚的叠加：
+#   弹幕中位长度 8 字，而 SHORT_CHARS=12，所以一半以上先 ×0.55，
+#   再 ×0.45（本表的 danmaku 项）→ 实际 0.2475。
+#   但我【不直接改这个数】：标题档评估已经饱和（R@1=100%，改阈值无变化），
+#   测不出改动的好坏。要调它得先有一套能分辨的评估（见 README 的检索基线）。
+KIND_WEIGHT = {
+    # ── 内容本身（信息密度最高，不该与观众反应平权）──
+    "subtitle": 1.0,
+    "subtitle_seg": 1.0,
+    "summary": 1.0,
+    "key_points": 1.0,
+    "insights": 1.0,
+    "audience": 1.0,
+    "growth": 1.0,
+    "meta": 1.0,
+    # 人的批注：与内容同权（不给特权 —— 只有 3 条，给特权无从验证；
+    # 而它本身也是内容，1.0 已经足够让它被检索到）
+    "annotation": 1.0,
+    # ── 观众反应（分层）──
+    "comment": 0.85,
+    "danmaku": 0.45,
+}
+
+
+def cliff(hits: list, min_ratio: float = 0.6, min_keep: int = 2) -> dict:
+    """相关度断崖：找分数排序里的「骤降点」
+
+    为什么用【相邻比值】而不是绝对分数差（一次失败的经验）：
+      assess.py 曾想做「检索质量自评估」，用分数落差 / 覆盖度 / 来源集中度
+      三个信号，实测全线失效。根因是它依赖【绝对相似度】——
+      而中文任意两段文本的余弦相似度都在 0.7~0.9，绝对值没有判别力。
+      相邻比值是【尺度无关】的：不管整体分数高还是低，
+      「第 1 条比第 2 条高一倍」这件事本身就有意义。
+      同一个目标换个可比量，就成了。
+
+    实测 8 条查询的断崖分布：
+      强断崖（比值 0.35~0.48）落在第 2 条后 —— 有【一条突出的结果】
+      弱断崖（比值 0.86~0.87）落在第 3/6 条后 —— 分数齐平
+    → 断崖同时是【两个信号】：
+
+      ① 截断依据  强断崖之后的结果基本是填充，多给一条就是多收一次注意力费
+                  （固定返 8 条是价格不敏感的：不管结果多好都让你扫 8 条）
+      ② 不确定提示  没有断崖（全齐平）说明【库里可能没有真正相关的】——
+                  这是 assess 想做的事，用比值做到了
+
+    返回 {"cut": 建议保留条数, "ratio": 断崖比值, "flat": 是否齐平}
+    """
+    if len(hits) < 2:
+        return {"cut": len(hits), "ratio": None, "flat": True}
+    ss = [(h.get("score") or 0) for h in hits]
+    ratios = []
+    for i in range(len(ss) - 1):
+        ratios.append((ss[i + 1] / ss[i]) if ss[i] else 1.0)
+    mi = min(range(len(ratios)), key=lambda i: ratios[i])
+    r = ratios[mi]
+    # 齐平：最小的相邻比值都不低 → 没有突出的，也没有断层
+    flat = r >= 0.85
+    cut = len(hits)
+    if r < min_ratio:
+        cut = max(mi + 1, min_keep)          # 断崖处截断（保底 min_keep 条）
+    return {"cut": cut, "ratio": round(r, 3), "flat": flat}
+
+# 默认返回条数
+#
+# ★ 这不是「最优召回」的值，是 token 权衡的结果。
+#
+# 实测（597 条 summary 改写查询，CI 宽 4.4pt，McNemar 配对检验）：
+#   top_k=4    85.9%  (-5.86pt)  0 好 / 35 坏  p<0.0001
+#   top_k=8    91.0%  (-0.84pt)  0 好 /  5 坏  p=0.0625
+#   top_k=10   91.8%  (基线)
+#   top_k=16   94.1%  (+2.35pt) 14 好 /  0 坏  p=0.0001   ★ 显著更好
+#
+# 那为什么不取 16：token 从约 2100 涨到约 3171（+51%）。
+# 对「问一句话」够用，对「一次跑几百条」不划算。
+# 所以这里取 8~10 区间，并把 16 作为 --top 16 的显式选择留给调用方。
+#
+# 早先这个常量只有一行「默认返回条数」，没有任何依据 —— TAOCP 式审查
+# 要求每个常量都有出处与证据强度，这里补上。
+DEFAULT_TOP_K = 8
+
+# ── 向量模型 ──
+
+# ── FTS 停用词：虚词会让关键词路召回崩坏 ──
+STOPWORDS = set(
+    "的 了 吗 呢 吧 啊 哦 嗯 是 在 和 与 或 有 没 不 这 那 个 我 你 他 她 它 "
+    "什么 怎么 哪些 哪个 如何 为什么 关于 讨论 相关 一下 一些 这个 那个 "
+    "可以 是否 哪里 哪些 多少".split())
+
+
+# ─────────────────────── 依赖 ───────────────────────
+_cache = {}
+
+
+def deps(need_embed: bool = True):
+    """按需加载依赖；缺 usearch 时退到 numpy 暴力（小规模仍可用）"""
+    # need_embed=False 只跳过【模型】，基础设施（np / usearch / vec_mode）照常准备。
+    #
+    # 原先这里是「if not need_embed: return _cache」—— 直接返回【空】缓存，
+    # 调用方拿不到 np 和 vec_mode，于是没人敢用这个参数（实测 0 个调用点），
+    # 它成了个「传了就崩」的陷阱。
+    #
+    # 后果是实打实的：VectorIndex.__init__ 只需要 np 和 vec_mode，
+    # 却因为调 deps() 把模型也加载了 —— 实测 deps() 1.54 秒 vs Index.load 0.46 秒，
+    # 也就是说「加载索引 1.79 秒」里 1.54 秒其实是在加载一个用不到的东西。
+    _infra_ready = _cache.get("ready")
+    _model_ready = _cache.get("model_ready")
+    if _infra_ready and (_model_ready or not need_embed):
+        return _cache
+    import os
+    os.environ.setdefault("HF_ENDPOINT", paths.HF_ENDPOINT)
+    import numpy as np
+    _cache["np"] = np
+    try:
+        from usearch.index import Index, MetricKind, ScalarKind
+        _cache["usearch"] = (Index, MetricKind, ScalarKind)
+        _cache["vec_mode"] = "hnsw"
+    except ImportError:
+        _cache["vec_mode"] = "numpy"     # 退路：内存暴力
+    _cache["ready"] = True
+    if not need_embed:
+        return _cache
+    try:
+        from fastembed import TextEmbedding
+        # ★ 用 paths.MODELS_DIR，不要自己拼 —— paths.py 开宗明义要求「任何模块
+        #   需要路径从这里 import」。此前这里写的是 Path(__file__).parent / "models"
+        #   即 retrieve/models，而 quality/doctor.py 检查的是 paths.MODELS_DIR
+        #   即 DATA_DIR/models —— 两处不一致会让 doctor 报「模型未下载」而实际能跑，
+        #   反过来也会让人把模型下到 doctor 看不见的地方。
+        from bili_digest import paths as _p
+        _cache["model"] = TextEmbedding(model_name=EMBED_MODEL,
+                                        cache_dir=str(_p.MODELS_DIR))
+    except ImportError as e:
+        raise SystemExit(
+            f"缺少嵌入依赖（{e}）。安装：\n"
+            "  pip install -i https://mirrors.aliyun.com/pypi/simple/ "
+            "--trusted-host mirrors.aliyun.com fastembed usearch"
+        )
+    # 模型这一段是【分开记】的：ready 表示「基础设施就绪」，
+    # model_ready 表示「模型也加载了」。两者分开，need_embed=False 才能复用基础设施
+    # 而不把模型带进来（见上面那段注释）。
+    _cache["model_ready"] = True
+    return _cache
+
+
+# ─────────────────────── 向量索引（usearch，独立文件）───────────────────────
+class VectorIndex:
+    """usearch HNSW 索引
+
+    与 SQLite 的分工：
+      SQLite   存内容与元数据，content_block.id 是权威主键
+      usearch  只存向量，key 直接用 content_block.id
+    两者靠 id 对齐，避免双写不一致。
+    """
+
+    def __init__(self, path: str | Path, dim: int = EMBED_DIM,
+                 # 默认 f16：实测无损且省 44% 空间。
+                 #   6000 块 / 20 条查询：top-10 完全相同 20/20（i8 只 6/20，平均重合 9.0/10）；
+                 #   文件 7.0MB→3.9MB。而 f16 的 Index 对象能读现有的 f32 索引（实测 144253 条 加载成功），
+                 #   所以改默认不会弄坏已有索引；要让它真变小需要重建。
+                 #   要回到旧行为就显式传 dtype="f32"。
+                 dtype: str = "f16", rebuild: bool = False,
+                 readonly: bool = False):
+        # need_embed=False：这个类只用到 np 和 vec_mode，加载模型纯属浪费。
+        # 实测 deps() 1.54 秒 vs Index.load 0.46 秒 —— 也就是「加载索引要 1.79 秒」
+        # 里 1.54 秒是在加载一个用不到的东西。
+        d = deps(need_embed=False)
+        self.np = d["np"]
+        self.dim = dim
+        self.path = Path(path)
+        self.mode = d["vec_mode"]
+        self.dtype_name = dtype
+        self._fallback_vecs = None      # numpy 退路用
+        self._readonly = False          # view(mmap) 模式时为 True
+
+        if self.mode == "hnsw":
+            Index, MetricKind, ScalarKind = d["usearch"]
+            self.sk = {"f32": ScalarKind.F32, "f16": ScalarKind.F16,
+                       "i8": ScalarKind.I8}.get(dtype, ScalarKind.F32)
+            if rebuild and self.path.exists():
+                self.path.unlink()
+            # connectivity(M) 显式设为 32，不用默认的 16。
+            #
+            # 实测（2 万条真实向量，40 个查询，与暴力搜索对照）：
+            #     M     Recall@1   Recall@10   索引内存
+            #     16     97.5%      99.0%      68.3 MB   ← usearch 默认
+            #     32    100.0%     100.0%      68.3 MB   ← 内存不变
+            #     48    100.0%      99.5%      84.3 MB   ← 才明显涨
+            # M=32 是拐点：召回拉满，而内存与建索引时间都没变（实测 0.5s → 0.6s）。
+            #
+            # 注意这是【建索引侧】参数：改它必须重建索引（全量约 20 分钟）。
+            # 查询侧的 expansion_search 是另一回事，那个可即时改（见下方 256 的说明）。
+            self.idx = Index(ndim=dim, metric=MetricKind.Cos, dtype=self.sk,
+                             connectivity=32)
+            if self.path.exists():
+                # readonly=True 用 `view`（mmap），否则 `load`（全读进内存）。
+                #
+                # 实测（144253 条 / 335 MB）：
+                #   load  加载 0.43 秒 · memory 565 MB · 检索 4.41 ms
+                #   view  加载 0.03 秒 · memory   1 MB · 检索 8.56 ms
+                #
+                # 即：mmap 省 0.40 秒加载、省 564 MB 常驻内存，代价是每次检索多 4 ms。
+                # 对「只查一次就退出」的 CLI 明显划算；而 view 是只读的，
+                # 调 add() 会失败 —— 所以只有检索路径传 True，建索引一律走默认的 load。
+                if readonly:
+                    self.idx.view(str(self.path))
+                    self._readonly = True
+                else:
+                    self.idx.load(str(self.path))
+                    self._readonly = False
+            # 搜索时的候选队列 —— 不设的话 usearch 的默认会让召回明显偏低。
+            #
+            # 实测（6 万条真实向量，40 个查询，与精确暴力搜索对照）：
+            #     expansion_search    Recall@1  Recall@10  Recall@50   耗时
+            #     0（默认）            57.5%     82.2%      88.0%      0.23ms
+            #     64                   92.5%     86.7%      89.0%      0.61ms
+            #     256                  92.5%     88.2%      91.5%      2.11ms
+            #     512                  92.5%     88.7%      92.0%      3.82ms
+            #
+            # 默认值的 Recall@1 只有 57.5% —— 意思是「最相近的那条」有 42% 的概率
+            # 根本没进候选池。而候选池是【检索质量的上限】：
+            # 漏进来的东西，后面的 RRF 融合与 LITERAL_BOOST 再精细也补不回来。
+            #
+            # 取 256：召回已接近 plateau（256→512 只多 0.5pt 却多花 1.7ms），
+            # 而 2.11ms 相对检索整体（约 343ms，瓶颈在模型加载）完全可忽略。
+            # 这是纯查询时的参数，不需要重建索引。
+            try:
+                self.idx.expansion_search = 256
+            except Exception:
+                pass
+
+    def clear(self) -> None:
+        """清空索引（内存对象与文件），保留维度 / dtype 设置
+
+        为什么必须单独有这一条：index_chunks 的 rebuild 分支原先用
+          「hasattr 存在才调用」的写法兜底 clear —— 而本类此前【没有 clear】，
+          于是 hasattr 为假、静默什么都不做。
+        后果：--rebuild 只删了文件、没清内存里的 idx，随即 add 撞
+        「Duplicate keys not allowed in high-level wrappers」，全量重建直接失败。
+
+        而 --rebuild 恰恰是项目里【唯一】的孤儿向量回收手段（见
+        build_kb_index 的说明：usearch 是图索引，孤儿向量仍参与建图，
+        实测累积到 6128 条 / 9.2%）。手段坏了，孤儿就只增不减。
+        """
+        if self.mode == "hnsw":
+            Index, MetricKind, ScalarKind = deps(need_embed=False)["usearch"]
+            self.idx = Index(ndim=self.dim, metric=MetricKind.Cos, dtype=self.sk,
+                             connectivity=32)      # 与 __init__ 保持一致，见那里的实测
+        else:
+            self._fallback_vecs = None
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+    @property
+    def size(self) -> int:
+        if self.mode == "hnsw":
+            return len(self.idx)
+        return 0 if self._fallback_vecs is None else len(self._fallback_vecs[0])
+
+    def add(self, keys, vecs) -> None:
+        np = self.np
+        arr = np.asarray(vecs, dtype=np.float32)
+        if self.mode == "hnsw":
+            self.idx.add(np.asarray(keys, dtype=np.uint64), arr)
+        else:
+            if self._fallback_vecs is None:
+                self._fallback_vecs = (np.asarray(keys, dtype=np.uint64), arr)
+            else:
+                self._fallback_vecs = (
+                    np.concatenate([self._fallback_vecs[0], np.asarray(keys, dtype=np.uint64)]),
+                    np.concatenate([self._fallback_vecs[1], arr]))
+
+    def add_many(self, keys, vecs, batch: int = 2000) -> int:
+        """分批加入（大批量时控制内存峰值）"""
+        keys, vecs = list(keys), list(vecs)
+        n = 0
+        for i in range(0, len(keys), batch):
+            self.add(keys[i:i + batch], vecs[i:i + batch])
+            n += len(keys[i:i + batch])
+        return n
+
+    def search(self, query_vec, k: int = 10, with_dist: bool = False):
+        """返回命中的 block_id；with_dist=True 时返回 [(id, 距离), ...]
+
+        距离供调用方判断「绝对相关度」用 —— RRF 只排相对次序，
+        无法回答「库里到底有没有相关内容」。partitioned_search 的
+        min_sim 门控靠的就是这个量。
+        """
+        np = self.np
+        q = np.asarray(query_vec, dtype=np.float32).ravel()
+        if self.mode == "hnsw":
+            r = self.idx.search(q, k)
+            # ★ usearch 在【结果不足 k 条】时，用 (2^64 - 1) 填充 keys ——
+            #   那是它的 sentinel，不是真实 key。tolist() 会把它变成 Python int，
+            #   而它超出 SQLite 的 int64 上限，下游拿去拼 IN (...) 时直接
+            #   OverflowError: Python int too large to convert to SQLite INTEGER。
+            #
+            #   实测：改写档 20 条查询里有 2 条触发（长查询召回到的块少，
+            #   凑不满候选池，于是出现 sentinel）。此前没暴露，是因为
+            #   常用查询都能取满。
+            _SENTINEL = (1 << 64) - 1
+            keys = [b for b in r.keys.tolist() if b != _SENTINEL]
+            if with_dist:
+                dists = [d for b, d in zip(r.keys.tolist(),
+                                           r.distances.tolist())
+                         if b != _SENTINEL]
+                return list(zip(keys, dists))
+            return keys
+        if self._fallback_vecs is None:
+            return []
+        keys, m = self._fallback_vecs
+        # 退路：cosine 暴力（小规模可用，规模大时必须装 usearch）
+        sims = (m @ q) / (np.linalg.norm(m, axis=1) * (np.linalg.norm(q) + 1e-9) + 1e-9)
+        order = np.argsort(-sims)[:k]
+        if with_dist:
+            return [(int(keys[i]), float(1.0 - sims[i])) for i in order]
+        return [int(keys[i]) for i in order]
+
+    def remove(self, keys) -> None:
+        """删除条目（屏蔽或重新采集时用）
+
+        usearch 的 remove 是标记删除，不会立即回收空间；
+        大量删除后建议重建索引（compact）。
+        """
+        if self.mode != "hnsw":
+            return
+        np = self.np
+        try:
+            self.idx.remove(np.asarray(keys, dtype=np.uint64))
+        except Exception:
+            pass
+
+    def save(self) -> None:
+        if self.mode == "hnsw":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.idx.save(str(self.path))
+
+    def compact(self) -> None:
+        """整理索引：回收删除留下的空位，减小体积"""
+        if self.mode == "hnsw":
+            try:
+                self.idx.compact()
+            except Exception:
+                pass
+
+    def memory_mb(self) -> float:
+        if self.mode == "hnsw":
+            return self.idx.memory_usage / 1024 / 1024
+        if self._fallback_vecs is None:
+            return 0.0
+        return self._fallback_vecs[1].nbytes / 1024 / 1024
+
+
+# ─────────────────────── 索引建立 ───────────────────────
+def _keys_path(vindex_path) -> "Path":
+    """key 镜像的路径：与索引同目录同名，后缀换成 .keys.json"""
+    from pathlib import Path as _P
+    return _P(vindex_path).with_suffix(".keys.json")
+
+
+def load_index_keys(vindex_path) -> "set | None":
+    """读 key 镜像（已进索引的 block id 集合）
+
+    为什么需要 key 镜像，而不是直接问索引：
+      实测本版本 usearch 对已 load 的索引，idx.keys 返回「长度正确但内容
+      全是同一个值」的数组（13749 条读出 13749 个 8097）。用它做增量判定
+      必然出错（要么 Duplicate keys，要么索引留洞）。
+      而 vec_state 表只是本地记录，与索引实际内容可能漂移
+      （手工删块后它不会知道）—— 所以它也不能作为判定依据。
+
+      镜像由写入方独占维护，是唯一可信来源。
+
+    返回 None 表示镜像不存在或损坏 —— 调用方应全量重建。
+    """
+    import json
+    p = _keys_path(vindex_path)
+    if not p.exists():
+        return None
+    try:
+        return {int(x) for x in json.loads(p.read_text(encoding="utf-8"))}
+    except (ValueError, TypeError, OSError):
+        return None
+
+
+def save_index_keys(vindex_path, keys) -> None:
+    """写 key 镜像（应在 idx.save() 之后调用）"""
+    import json
+    p = _keys_path(vindex_path)
+    try:
+        p.write_text(json.dumps(sorted(int(x) for x in keys)),
+                     encoding="utf-8")
+    except OSError:
+        pass
+
+
+def short_weight(text: str) -> float:
+    """短块降权系数 —— 抽成函数是为了能被单独测到
+
+    变异测试发现：把 SHORT_CHARS 从 12 改成 500（几乎所有块都算「短」），
+    5/5 条查询的 top-5 全变，而测试毫无反应 —— 说明这条逻辑从没被验证过。
+    内联在 hybrid 里时它只能靠端到端检索来间接体现，抽出来就能直接断言。
+    """
+    return SHORT_PENALTY if len((text or "").strip()) < SHORT_CHARS else 1.0
+
+
+def indexable_count(con: sqlite3.Connection) -> int:
+    """可索引的块数 —— 口径说明，但【当前无人调用】
+
+    ★ 现状（2026-10-30 审计）：零引用。真正在做这个判定的是
+      quality/audit.py:97-105，它自己算了一遍 n_indexable（那边已经读过
+      content_block 的 text，顺路统计，不额外扫表）。
+
+    **所以这里不是「该接没接」，而是「重复实现且不该复用」**：
+      本函数每次要扫全部 147k 行算 info_len（实测约 1.4 秒），
+      audit.py 若改成调它，等于把同一张表再扫一遍。
+
+    保留它只作为「口径的单一表述」，别在这里接调用方。
+
+    原 docstring（口径本身仍然正确）：索引与「是否索引完」的判定都用这个口径
+
+    库里的块数与索引条数【不相等】：无信息块（info_len < MIN_INFO_CHARS）
+    不进索引。判「索引是否完整」必须用可索引块数，否则会永远认为没索引完。
+    """
+    rows = con.execute("SELECT text FROM content_block").fetchall()
+    return sum(1 for r in rows if info_len(r[0]) >= MIN_INFO_CHARS)
+
+
+def index_chunks(con: sqlite3.Connection, vindex: VectorIndex,
+                 only_item: str | None = None, batch: int = 32,
+                 verbose: bool = True, rebuild: bool = False) -> dict:
+    """把 content_block 编码进向量索引 —— **全项目唯一实现**
+
+    已索引判定用 key 镜像（见 load_index_keys 的说明），不用 vec_state 表。
+    此前有两套实现并存且判定来源不同：
+        build_kb_index.build_vec   用 key 镜像
+        rag_core.index_chunks      用 vec_state
+    两条调用路径（refine.step_index 走前者、kb.py index 走后者）混跑时，
+    会出现重复编码（浪费）或漏编码（检索不到新内容）。
+    现已统一到本函数，build_kb_index.build_vec 是它的薄封装。
+
+    rebuild=True 时清空重建（用于索引损坏 / 维度变更 / 回收孤儿向量）。
+
+    batch  编码批大小。**32** 是实测出来的，不是随手设的：
+
+        实测（3000 条真实块，同一台机器连续跑）：
+            batch=32    15.85s   (5.28 ms/条)   ← 最快
+            batch=64    20.16s   (6.72 ms/条)   ← 此前用的默认
+            batch=128   24.72s   (8.24 ms/条)
+        **批次越大反而越慢**（相差 21%）。所以把默认从 64 调到 32。
+
+    ★ 顺带测掉了两个"看起来该优化"的地方：
+        · 逐条 INSERT vec_state → 3000 条只要 0.006s（换成 executemany 是
+          0.004s，差异在噪声里）。不是瓶颈，不必改。
+        · 每批 commit 的开销同理可忽略。
+      也就是说编码本身（5~8 ms/条）才是全部成本，其余都是零头。
+      先 profile 再动手，避免了去优化那两个零头 —— 我原本正是这么打算的。
+    """
+    d = deps()
+    np, model = d["np"], d["model"]
+
+    con.executescript("""
+        CREATE TABLE IF NOT EXISTS vec_state (
+            block_id INTEGER PRIMARY KEY,
+            hash     TEXT,
+            indexed_at INTEGER,
+            text_hash TEXT
+        );
+    """)
+
+    # ★ 带上 kind：text_hash 要用 block_hash(kind, text) 算（不带 offset/seq），
+    #   而 check_index.py 正是拿这个值判断「文本变了但向量没更新」。
+    #
+    #   此前这里只 SELECT id,text,hash，而 INSERT 也只写三列 —— 于是
+    #   vec_state.text_hash 永远是 NULL，而 check_index.py 里那段
+    #   「if not cur: continue」把所有行都跳过了：**那个检查从未生效**。
+    #   列是 check_index 自己 ALTER TABLE 加的，但没有人往里写过值。
+    sql = "SELECT id,text,hash,kind FROM content_block WHERE 1=1"
+    args = []
+    if only_item:
+        sql += " AND item_uid=?"
+        args.append(only_item)
+    rows = con.execute(sql, args).fetchall()
+    # 无信息块不进索引：短文本（emoji / 单字 / 纯标点）的向量落在空间中心附近，
+    # 与任何查询都「相近」，会在候选池里挤掉真正相关的内容。
+    # 判据见 info_len —— 去掉空白与符号后剩下的实义字符数 < MIN_INFO_CHARS。
+    rows = [r for r in rows if info_len(r["text"]) >= MIN_INFO_CHARS]
+
+    have = load_index_keys(vindex.path)
+    if rebuild or have is None:
+        # 镜像不可用（首次 / 损坏）或显式全量：重建索引文件
+        if rebuild or have is None:
+            reason = "显式指定 --rebuild" if rebuild else "无 key 镜像"
+            if verbose:
+                print(f"  [!] {reason}，全量重建")
+            try:
+                from pathlib import Path as _P
+                _P(vindex.path).unlink()
+            except OSError:
+                pass
+            # 直接调用，不加 hasattr 兜底。
+            # 原先写的是 `vindex.clear() if hasattr(vindex, "clear") else None`，
+            # 而 VectorIndex 当时【没有 clear】—— 于是这行静默什么都不做，
+            # 内存里的 idx 留着旧向量，紧接着 add 撞 Duplicate keys，
+            # 全量重建直接失败。而重建是项目里唯一的孤儿回收手段。
+            # 一个 hasattr 兜底把「方法不存在」变成了「看起来成功了」。
+            vindex.clear()
+            have = set()
+            todo = list(rows)
+        else:
+            todo = list(rows)
+    else:
+        todo = [r for r in rows if r["id"] not in have]
+
+    # vec_state 只作为「辅助记录」，不参与判定 —— 与镜像对齐（删掉多余项）。
+    # rebuild 时要先清空：否则它会留着上一轮的记录（实测重建后 vec_state
+    # 仍是 60289 而实际索引 57752，因为无信息块这次没进索引）。
+    if rebuild:
+        con.execute("DELETE FROM vec_state")
+        con.commit()
+    done_ids = {r[0] for r in con.execute("SELECT block_id FROM vec_state")}
+    miss = done_ids - have
+    if miss:
+        con.executemany("DELETE FROM vec_state WHERE block_id=?",
+                        [(i,) for i in miss])
+        con.commit()
+
+    dropped = 0
+    # 回收孤立向量：镜像里有、而库里已删（或已变成无信息块）的 id。
+    # 不回收的话它们会永久累积 —— 增量模式只加不减（todo 只挑镜像里没有的），
+    # 于是 sync_derived 换掉旧块时留下的旧向量会一直占着索引。
+    if not rebuild and have:
+        indexable_ids = {r["id"] for r in rows}
+        stale = have - indexable_ids
+        if stale:
+            try:
+                vindex.remove(sorted(stale))
+                have -= stale
+                dropped = len(stale)
+            except Exception:
+                dropped = 0
+            if dropped and verbose:
+                print(f"    回收孤立向量 {dropped} 条")
+
+    if not todo:
+        # 即使没有新块，也可能刚回收过孤立向量 —— 那也要落盘镜像
+        if dropped:
+            vindex.save()
+            save_index_keys(vindex.path, have)
+        return {"new": 0, "skipped": len(rows),
+                "total": len(have), "seconds": 0.0, "reclaimed": dropped}
+
+    # ★ 按文本长度排序后再分批 —— 否则批内长度方差会让 padding 吃掉全部收益。
+    #
+    # tokenizer 的 padding 策略是 BatchLongest（实测 tokenizer 参数），
+    # 所以一批里只要有一条超长块，整批都要 pad 到那个长度。
+    # 实测（320 块取自本库，长度中位 15 / 最大 602，ms/块）：
+    #
+    #                      batch=16   batch=64
+    #   随机批（改前）         16.28      34.59
+    #   按长度排序后批           4.45      11.10
+    #   batch=1 基线            4.27        —
+    #
+    # 即：排序后 batch=16（4.45）已接近单条（4.27），而随机批是 16.28 —— 3.7 倍。
+    # 折算全量 147482 块：约 40 分钟 -> 11 分钟。
+    #
+    # 为什么不干脆用 batch=1：8~20 字那档实测 batch=32 反而更快（1.91 vs 3.01），
+    # 排序后批处理在短文本上仍有收益，只是长文本尾巴会拖累大 batch。
+    # 排序只影响「向量加入索引的顺序」，不影响任何正确性 —— usearch 按 id 存。
+    todo.sort(key=lambda r: len(r["text"] or ""))
+
+    n = 0
+    t0 = time.time()
+    for i in range(0, len(todo), batch):
+        part = todo[i:i + batch]
+        vecs = np.array(list(model.embed([r["text"] for r in part])),
+                        dtype=np.float32)
+        ids = [r["id"] for r in part]
+        vindex.add_many(ids, vecs, batch=len(ids))
+        from bili_digest.schema.core_schema import block_hash as _bh
+        for r in part:
+            # text_hash 与 check_index 的判据必须同源（都是 block_hash(kind, text)），
+            # 否则会重现历史上那个「同一文本两种 hash」的坑。
+            # ★ 不再写 hash 列。
+            #
+            # 实测：vec_state.hash 与 content_block.hash 100% 相同
+            # （144253/144253），而且【没有任何代码读它】——
+            # 全部读取点只用 block_id 或 text_hash。那 4.6 MB 是只写不读。
+            #
+            # 但没有 ALTER TABLE DROP COLUMN：为一个 2.3% 的空间收益
+            # 去改 201 MB 的表结构不划算。改成不再写入即可，
+            # 老行的值留着（无害，SQLite 的 NULL 语义也不受影响）。
+            con.execute("INSERT OR REPLACE INTO vec_state"
+                        "(block_id,indexed_at,text_hash) VALUES(?,?,?)",
+                        (r["id"], now_sec(), _bh(r["kind"], r["text"])))
+        con.commit()
+        n += len(part)
+        have.update(ids)
+        if verbose:
+            print(f"    已索引 {n}/{len(todo)}  ({time.time()-t0:.1f}s)")
+    vindex.save()
+    # 镜像与索引同写 —— 它是唯一可信的增量判定来源
+    save_index_keys(vindex.path, have)
+    return {"new": n, "skipped": len(rows) - n, "total": len(have),
+            "seconds": round(time.time() - t0, 1)}
+
+
+# ─────────────────────── 全文检索 ───────────────────────
+def fts_tokens(query: str) -> list[str]:
+    """切查询词：jieba 分词 + 去虚词"""
+    from bili_digest.schema.core_schema import has_jieba
+    if has_jieba():
+        from bili_digest.schema.core_schema import _tokenizer
+        # ★ 用 lcut，不用 cut_for_search。
+        #
+        # 曾经改成 cut_for_search（依据知乎《BM25S 中文文档检索效果优化》的推荐），
+        # 在 40 条 LLM 口语查询上测出术语组 +2.5pt，于是采用了。
+        # 后来用 1000 条评论查询重测（区间 1.1pt，能分辨 2pt），结论反转：
+        #   基线 cut_for_search  99.3% (993/1000)
+        #   回滚 jieba.lcut      99.7% (997/1000)   +0.4pt，4 条变好 0 条变差
+        # 原因是 cut_for_search 会把长词切出子词（"入门教程" → "入门"/"教程"/"入门教程"），
+        # 而 FTS 用 AND 连接，词变多 = 条件更严 = 命中更少。
+        # 那 +2.5pt 是 n=40 的噪声（该样本量下区间宽 30pt）。已回滚。
+        toks = [t.strip() for t in _tokenizer().lcut(query)]
+    else:
+        import re
+        toks = re.findall(r"[A-Za-z0-9_\u4e00-\u9fa5]+", query)
+    return [t for t in toks
+            if t and t not in STOPWORDS and (len(t) > 1 or t.isdigit())]
+
+
+def fts_search(con: sqlite3.Connection, query: str, k: int,
+               item_filter: str | None = None) -> list[tuple[int, float]]:
+    """全文检索，返回 [(block_id, bm25)]
+
+    AND 连接（精确优先）；若命中共现字段则用列权重提升。
+    """
+    toks = fts_tokens(query)
+    if not toks:
+        return []
+    mode = con.execute("SELECT v FROM meta_kv WHERE k='fts_mode'").fetchone()
+    mode = mode["v"] if mode else "jieba"
+    # 每个 token 用双引号包成「字符串字面量」再进 MATCH。
+    #
+    # ★ 不包会被 fts5 当语法：token 里的 `-` `*` `^` `:` 都是【操作符】，
+    #   于是「Frida -hook」这类查询直接报 `fts5: syntax error near "-"`。
+    #   而那个错误原先是和「no such column」一起被 except 吞掉、返回空列表的
+    #   —— 也就是说：一部分查询会静默失去关键词那一路，且不容易发现
+    #   （实测：把 except 收窄之后，评估跑到第 11 条查询就崩了）。
+    #   引号里再转义双引号本身（fts5 的字符串字面量用 "" 表示一个 "）。
+    def _q(t: str) -> str:
+        return '"' + t.replace('"', '""') + '"'
+
+    # ★ AND 优先，无结果时降级 OR。
+    #
+    # 原实现只有 AND。对短查询那是「精确优先」，但对**长查询必然恒空**：
+    # 本项目的真实查询中位 12 个词（392 条查询里 83% 超过 8 个词），
+    # 要求一个块同时含全部 12 个词 —— 库里不存在这样的块。
+    #
+    # 实测（200 条 summary 源查询）：
+    #   纯 AND            → 0% 的查询有结果（0/200）
+    #   AND 前 8 词       → 也 0%
+    #   纯 OR             → 100% 有结果
+    # 也就是说 hybrid 的 FTS 这一路**从未真正参与过**，RRF 实际只有向量一路。
+    #
+    # 这解释了一个此前的困惑：把 fts_tokens 从 lcut 改成 cut_for_search
+    # 只造成 0.4pt 差异（22.x 记录）—— 因为那一路本来就不产出任何候选。
+    #
+    # 改成 AND→OR 降级后的整体效果（200 条，block 粒度各取 50，RRF k=60）：
+    #   基线（纯向量）  R@10 93.0%
+    #   + FTS(OR)      R@10 95.5%   +2.5pt
+    #   翻转 9 好 / 4 坏，McNemar p=0.2668 —— **统计上不显著**。
+    #
+    # 所以：修复的理由是「AND 恒空是设计意图未实现」，不是「收益显著」。
+    # 保留 AND 优先是为了短查询仍走精确路径。
+    expr = " AND ".join(_q(t) for t in toks)
+    # 排除无信息块：FTS 走 SQLite，不会自动应用索引侧的长度过滤，
+    # 所以这里要先粗筛（LENGTH，走 SQL）再精筛（info_len，走 Python）。
+    #
+    # ★ LENGTH 必须作用于【原文】，即 JOIN content_block —— block_fts 是 fts5
+    #   虚表，列只有 tok/item_uid/kind，没有 text。此前写成 LENGTH(text)，
+    #   SQL 直接报「no such column: text」，而下方的 except 把它吞成 return []：
+    #   于是从引入那次（c02071a）起，fts_search 恒返回空，hybrid 静默退化为
+    #   纯向量检索 —— 而 check_index 只比对 FTS 的【行数】，发现不了这件事。
+    #   实测：直接 MATCH 命中 192 条的查询，走这个函数得到 0 条。
+    def _run(match_expr: str):
+        # ★ 两阶段查询：先在 FTS 索引里排好序，再只为 top-k 取正文长度。
+        #
+        # 原来的写法把 JOIN 和 bm25 排序混在一条语句里：
+        #   SELECT f.rowid, bm25(...), LENGTH(cb.text)
+        #   FROM block_fts f JOIN content_block cb ...
+        #   WHERE block_fts MATCH ? ORDER BY bm25(...) LIMIT ?
+        # 那会让 SQLite【先 JOIN 全部匹配行、再排序、最后才留 k 行】——
+        # 而匹配行可能是几千到几万行，每行都要读一次长文本算 LENGTH。
+        #
+        # 实测（144253 行 FTS，40 条查询，k=128，中位）：
+        #   仅 MATCH+LIMIT         1.04 ms
+        #   MATCH+bm25 排序        32.96 ms
+        #   MATCH+JOIN+LENGTH       1.31 ms
+        #   全量（原写法）          78.83 ms   <- 组合后比三者都贵
+        #   两阶段（本实现）         36.06 ms   <- 2.2 倍，结果逐行一致
+        #
+        # 参照：navidrome 的 search 也改用同样的两阶段策略（PR #5086），
+        # 理由写的是「避免昂贵的 LEFT JOIN 在高基数结果上的性能惩罚」；
+        # sql.js-httpvfs issue #10 里有 query plan 证据：加了 ORDER BY rank
+        # 之后 FTS5 从 INDEX 0:M2 变成 32:M2，即必须扫全部匹配行才能排序。
+        #
+        # 剩余那 36 ms 基本是 FTS5 自己的 bm25 全量排序，SQL 层面绕不开 ——
+        # 要再快只能换检索结构（如预排序倒排），不在本次范围内。
+        inner = ("SELECT rowid AS rid, bm25(block_fts) AS s FROM block_fts "
+                 "WHERE block_fts MATCH ?" +
+                 (" AND item_uid = ?" if item_filter else "") +
+                 " ORDER BY s LIMIT ?")
+        args = ((match_expr, item_filter, k) if item_filter
+                else (match_expr, k))
+        return con.execute(
+            "SELECT f.rid, f.s, LENGTH(cb.text) FROM (" + inner + ") f "
+            "JOIN content_block cb ON cb.id = f.rid", args).fetchall()
+
+    try:
+        rows = [r for r in _run(expr) if (r[2] or 0) >= MIN_INFO_CHARS]
+        if not rows and len(toks) > 1:
+            # AND 无命中 → 降级 OR（依据见上方注释）
+            or_expr = " OR ".join(_q(t) for t in toks)
+            rows = [r for r in _run(or_expr) if (r[2] or 0) >= MIN_INFO_CHARS]
+        return [(r[0], r[1]) for r in rows]
+    except sqlite3.OperationalError as e:
+        # 不能再静默 return [] —— 那会让 FTS 整条路消失而无人察觉。
+        # 只在「表还没建」这种可预期的情形下安静退出。
+        if "no such table" in str(e):
+            return []
+        raise
+
+
+# ─────────────────────── 混合检索 ───────────────────────
+# 查询侧要剥离的零宽字符：只取【任何语言里都无正字法意义】的三个。
+# 不取 U+200C(ZWNJ) / U+200D(ZWJ) —— 后者是 emoji 序列的组成部分。
+_INVISIBLE_CHARS = ("\u200b", "\ufeff", "\u2060")
+
+
+def normalize_query(q: str) -> str:
+    """查询串归一化（NFKC）—— 只作用于【查询侧】，不做全库归一化
+
+    为什么需要（实测）
+        全角字母输入会让召回【归零】。40 条取自库内 ASCII 片段的查询：
+            原样        R@1 75% · R@10 95%
+            全角化      R@1  0% · R@10  0%
+            全角 + NFKC R@1 75% · R@10 95%
+        根因：jieba 把全角字母逐个切成单字（"ＭＣＰ" → Ｍ C P，
+        而 "MCP" 是一个 token），FTS 路完全失配；向量路也因字符变了而失配。
+
+    为什么只做查询侧、不做语料侧
+        语料里全角字母只有 1 块、全角数字 0 块（数据是抓来的，上游本来就一致），
+        暴露面 0.0%；而全库 NFKC 会改写 41.4% 的块 —— 因为它把中文的
+        「，。！？」转成 ASCII 的 ",.!?"，那是中文文本的常态写法，不是噪声。
+
+    副作用实测
+        对 fragment 档 86 条已判定查询，加 NFKC 前后 nDCG@10 差 +0.0000
+        （86/86 条结果完全相同；其中 6 条查询串被改写，只是中文标点转半角）。
+
+    零宽字符（同一族的第二个来源）
+        NFKC 【不处理】零宽字符，所以它要单独剥离。实测（40 条取自库内
+        ASCII 片段的查询，在查询串中间注入字符）：
+            原样              R@1 75% · R@10 95%
+            中间插 1 个 ZWSP  R@1 58% · R@10 82%
+            每字后插 ZWSP     R@1 48% · R@10 68%
+            注入后剥离        R@1 75% · R@10 95%   ← 完全恢复
+        现实触发场景是「从网页/PDF 复制一段文字来搜」，不是手打。
+
+    只剥离【纯脏】的零宽字符
+        U+200B ZWSP / U+FEFF BOM / U+2060 Word Joiner —— 这三个在任何语言里
+        都没有正字法意义。而 U+200C ZWNJ 与 U+200D ZWJ【保留】：ZWJ 是 emoji
+        序列的组成部分（如 🧚‍♀️），ZWNJ 在波斯语/印地语里是词内字符。
+        宁可少剥几个，也不破坏有意义的序列。
+    """
+    if not q:
+        return q
+    try:
+        import unicodedata
+        q = unicodedata.normalize("NFKC", q)
+    except Exception:
+        return q
+    for ch in _INVISIBLE_CHARS:
+        if ch in q:
+            q = q.replace(ch, "")
+    return q
+
+
+def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
+           top_k: int = DEFAULT_TOP_K, candidate_k: int = CANDIDATE_K,
+           item_filter: str | None = None,
+           kinds: list[str] | None = None,
+           since=None, until=None, time_field: str = "saved_at",
+           recency: float = 0.0, kw_weight: float = 0.0,
+           min_duration: int | None = None, max_duration: int | None = None,
+           min_blocks: int | None = None, max_blocks: int | None = None,
+           no_vector: bool = False, no_fts: bool = False,
+           no_rrf: bool = False, adaptive: bool = False,
+           ) -> list[dict]:
+    """向量 + 全文，RRF 融合
+
+    kw_weight  关键词二部图（keywords.py）的融合权重，0 = 不启用。
+               依据 KET-RAG (KDD 2025)：完整三元组图成本过高，而
+               text-keyword 二部图作为轻量替代能拿到大部分收益，
+               检索时用 θ 平衡「实体路」与「关键词路」。
+               这里用「是否纳入 RRF 融合」+ 权重来近似 θ。
+               默认 0 是因为它改变检索结果，该先对照评测再决定是否默认开。
+
+    RRF score = Σ 1/(RRF_K + rank)；两路分数量纲不同，只融合排名。
+
+    since/until  时间范围（"30d" / "2026-01-01" / "last_week"），按 time_field 过滤
+    recency      0~1，按半衰期给近期内容加权（0 = 不启用）
+                 ★ 实测（40 条普通查询，2026-10）：它【按设计只对时间相关
+                 查询有用】，用在普通查询上会明确变差 ——
+                   recency=0.5 → ΔMRR −0.0590（低于可检测下限，但 CI 不含 0）
+                   recency=1.0 → ΔMRR −0.2034（★超过下限，MRR 0.6375→0.4636）
+                 伤害随参数单调增大。依据 Solving Freshness in RAG
+                 (arXiv 2509.19376)：简单近期先验在新近性任务上很有效，
+                 但作者也明说它 partial and parameter-sensitive。
+                 所以默认 0 是对的；要用请只取小值，且确实是「最近/最新」类查询。
+                 注意这是 RRF 之后的后置加权，会打破 RRF 的尺度不变性；
+                 但实测 LITERAL_BOOST 同类做法收益明显，故保留并显式暴露成参数。
+    """
+    # 查询侧归一化放在最前面：向量路 / FTS 路 / 关键词路 / 字面重排都从这里取 q，
+    # 一处归位即全部受益（见 normalize_query 的实测依据）
+    question = normalize_query(question)
+
+    from bili_digest.retrieve import temporal as _tp
+    # ★ need_embed=not no_vector：向量路关掉时不该加载嵌入模型。
+    #
+    # 实测：原先这里无条件 deps()，而 deps() 会 `from fastembed import TextEmbedding`
+    # —— 那一次导入累计 1.04 秒（其中 fastembed.image 占 0.996 秒，本项目一张图都不嵌）。
+    # 所以即使 --fast（no_vector=True）也照样付这 1 秒，纯属白花。
+    # 用 import 钩子抓到的调用栈：
+    #   kb.py:598 hybrid(...) -> rag_core.py:1083 deps() -> rag_core.py:389 import fastembed
+    d = deps(need_embed=not no_vector)
+    # need_embed=False 时缓存里【没有】model 键（deps 在加载模型之前就返回了），
+    # 所以必须用 .get —— 否则 --fast 会 KeyError。
+    np, model = d["np"], d.get("model")
+
+    # 向量路
+    # 向量路用【净化后的查询】，FTS 路用【原查询】—— 两路的性质不同：
+    #   向量路：按语义相似召回，意图性通用词（收藏/视频/观众/哪些）会稀释语义，
+    #           实测「我收藏里关于 RAG 都讲了什么」不去噪时结果全在讲「收藏」。
+    #   FTS 路：按字面匹配，通用词也是字面线索，去掉反而减少命中。
+    # 这个修复原本只在 aggregate.py 里做（聚合场景），但实测 block/item 粒度的
+    # 「覆盖式查询」同样被噪声主导（top1 是「还真是好传统」这种），
+    # 所以下沉到这里 —— 一致性该建立在共用实现上，不是各模块各自复制。
+    q_vec = question
+    try:
+        # 用 query_terms（基础层）而不是 aggregate（加工层）——
+        # 这里原本 `import aggregate`，造成「基础层 import 加工层」的层次倒置：
+        # rag_core 被 10 个模块依赖，改 aggregate 可能波及整片地基。
+        # 去噪逻辑本身已抽到 query_terms，这里只是换个 import 来源。
+        from bili_digest.retrieve.query_terms import strip_generic as _sg
+        _q2 = _sg(con, question)
+        if _q2 and _q2 != question:
+            q_vec = _q2
+    except Exception:
+        pass          # 词表未建时保持原查询（不影响功能）
+
+    # ── 消融开关：把某一路关掉，用来回答「这个组件到底有没有用」──
+    #
+    # 为什么要有它：此前只有「当前配置」的读数，没有「去掉某个组件会怎样」，
+    # 于是 RRF_K / LITERAL_BOOST / 双路融合这些设计【没有对照】。
+    # 论文级的要求是每个机制都能被单独证伪，所以接口得允许把组件摘掉。
+    #
+    # 三个开关都只影响本函数的行为，不改任何模块级常量；
+    # LITERAL_BOOST / SHORT_PENALTY 那两个常量用 monkeypatch 关（见 tools/ablate.py）。
+    vec_ids = []
+    top_vec_sim = 0.0
+    if not no_vector:
+        # ★ 查询侧加 BGE 指令 —— 注意：这与官方建议【不一致】，是本库实测的偏差。
+        #
+        # 官方模型卡原文：bge-*-v1.5 的发布目的之一是
+        #   「enhance its retrieval ability 【without instruction】」，
+        # 即 v1.5 这一代【不需要】指令。而本项目用的正是 bge-small-zh-v1.5。
+        #
+        # 之所以仍然加，是因为在本库实测有稳定的小幅改善（200 条 summary 源查询）：
+        #   不加指令  R@10 96.7%   MRR 0.8676
+        #   加指令    R@10 98.0%   MRR 0.8932     +1.3pt / +0.0256
+        #   名次方向：26 好 / 9 坏 / 165 不变（净前移 20 位），符号检验 p = 0.0060
+        #   命中翻转只有 3 好 0 坏（p=0.25 不显著）—— 证据在名次方向上。
+        #
+        # 一个可能的原因：本库的查询是【口语化回忆】、文档是【字幕提炼】,
+        # 两侧表达差异大，而指令相当于给查询侧加了一个「这是检索任务」的先验。
+        # 但这只是推测，没有单独验证。
+        #
+        # ★ fastembed 对【这个模型】不注入任何 query/passage 差异 ——
+        #   embed / query_embed / passage_embed 三者输出向量逐元素完全相同
+        #   （实测最大差 0.000e+00），所以指令只能由调用方自己拼。
+        #
+        # 如需回到官方口径，把 BGE_QUERY_INSTRUCTION 置为空串即可。
+        qv = np.array(list(model.query_embed([BGE_QUERY_INSTRUCTION + q_vec]))[0],
+                      dtype=np.float32)
+        # 取向量距离（不只是 id）：融合分只有相对次序，无法回答
+        # 「库里到底有没有相关内容」。
+        # ★ 但这个绝对相似度【不能】用来判断「库里有没有」——
+        #   实测对 zzzqqq / qqqqqqq 这类无意义字符串也给 0.79 / 0.85，
+        #   与真查询（0.65~0.90）完全重叠，分不开。这是各向异性
+        #   （arXiv 2209.00218）造成的：余弦相似度对任何输入都偏高。
+        #   旧注释写的「有内容 0.82 / 无内容 0.55」不成立，已作废。
+        _vec_pairs = vindex.search(qv, candidate_k, with_dist=True)
+        vec_ids = [b for b, _d in _vec_pairs]
+        top_vec_sim = (1.0 - float(_vec_pairs[0][1])) if _vec_pairs else 0.0
+
+    # 全文路
+    fts_ids = []
+    if not no_fts:
+        fts_hits = fts_search(con, question, candidate_k, item_filter)
+        fts_ids = [b for b, _ in fts_hits]
+
+    # ── 按字面支持度自适应调权（可选，默认关）──
+    #
+    # 依据（消融实验，n=40，两组查询）：
+    #   口语查询   只用向量 70.0% · 只用 FTS 0.0% · 混合 70.0%
+    #   术语查询   只用向量 27.5% · 只用 FTS 45.0% · 混合 42.5%
+    #   → 混合对术语查询【让了 2.5pt】：RRF 等权融合把语义路的候选也推进 top-10，
+    #     稀释了字面精确命中。而口语查询上 FTS 路命中恒为 0（实测 40/40），
+    #     所以等权在口语侧没有代价 —— 代价只在术语侧。
+    #
+    # 判据用「FTS 候选数 / candidate_k」而不是 IDF：query_content_terms 把
+    # 「不在词表」当 df=1（idf 最高），于是口语词会被误判成专有名词。
+    # 而字面支持度实测分得很干净：口语 40/40 为 0.000，术语仅 2/40 为 0。
+    #
+    # ★ 权重形态：二分，不是线性插值。
+    #
+    # 第一版写的是 w_vec = 1 - support（support = FTS候选数/128），实测【无效】：
+    #   术语查询的 support 中位只有 0.070（FTS 命中约 9 条），于是 w_vec=0.93，
+    #   和等权几乎一样 —— 结果 R@10 42.5% 原封不动，MRR 还微降 0.0046。
+    #
+    # 原因是分母选错：实测数据是【双峰】而不是连续值 ——
+    #   口语 40/40 的 support 恒为 0（FTS 一条都命中不了）
+    #   术语 38/40 的 support > 0（中位 0.070，p75 0.383）
+    # 既然形状是「有没有」而不是「多不多」，判据就该是二分。
+    #
+    # 有字面命中 → 这是术语查询，压向量权重（0.35，不完全去掉：
+    #   术语在语义上也相关，纯 FTS 会丢那部分）。
+    # 无字面命中 → 口语查询，FTS 本来就没贡献，保持等权（等价于只用向量）。
+    # ★ 默认等权 —— 这是实测的最优选择，不是「还没调」。
+    #
+    # 实测（150 条 summary 源查询，item 粒度）：
+    #   默认等权        R@10 98.7%  top-1 98.0%  MRR 0.9822
+    #   adaptive=True   R@10 96.0%  top-1 95.3%  MRR 0.9556   <- 更差
+    #   no_rrf（单路）   R@10 96.7%  top-1 96.0%  MRR 0.9622
+    #
+    # 也就是 adaptive 不仅输给等权，连「完全不融合的单路」都不如 ——
+    # 因为把向量权重压到 0.35 让融合方向反了。
+    #
+    # 外部印证：Cross-Validated Weighted RRF (arXiv 2608.02112) 在 14,500 条查询上
+    # 做十折交叉验证搜索融合权重，结论是「留一数据集选择每次都选【等权】」，
+    # 并明确支持「双检索器 lexical-transformer 架构」作为稳健默认。
+    #
+    # 另一条独立证据（本库 100 条查询）：「向量独有」的块有 34.0% 来自目标条目，
+    # 而「关键词独有」只有 16.5% —— 所以压低向量权重方向就是错的。
+    w_vec, w_fts = 1.0, 1.0
+    if adaptive and not no_rrf and not no_vector and not no_fts:
+        # 保留这个开关是为了能复现上面的对照，但【不要默认开】。
+        w_vec = 0.35 if fts_ids else 1.0
+        w_fts = 1.0
+
+    scores: dict[int, float] = {}
+    if no_rrf:
+        # 关掉融合：只按「保留下来的那一路」的原始名次排，
+        # 分值与 RRF 同形但不叠加 —— 这样排序与 RRF 可比，只是没有双路加成。
+        only = vec_ids or fts_ids
+        for rank, bid in enumerate(only):
+            scores[bid] = 1.0 / (RRF_K + rank + 1)
+    else:
+        for rank, bid in enumerate(vec_ids):
+            scores[bid] = scores.get(bid, 0.0) + w_vec / (RRF_K + rank + 1)
+        for rank, bid in enumerate(fts_ids):
+            scores[bid] = scores.get(bid, 0.0) + w_fts / (RRF_K + rank + 1)
+
+    # 关键词二部图路（可选）—— KET-RAG 的 Keyword-RAG
+    # 与 FTS 的区别：FTS 返回「包含查询词的块」，二部图还能顺着
+    # 共现关系找到「与该词共同出现的其他词所关联的块」。
+    # 所以它补的是 FTS 拿不到的召回，而不是重复 FTS 的工作。
+    if kw_weight > 0:
+        try:
+            from bili_digest.retrieve import keywords as _kw
+            kw_hits = _kw.search(con, question, k=candidate_k)
+            for rank, (bid, _s) in enumerate(kw_hits):
+                scores[bid] = scores.get(bid, 0.0) + kw_weight / (RRF_K + rank + 1)
+        except Exception:
+            pass          # 词表未建或出错时静默跳过，不影响主链路
+
+    if not scores:
+        return []
+
+    toks = fts_tokens(question)
+    ranked = sorted(scores.items(), key=lambda x: -x[1])[:candidate_k * 2]
+    has_time_filter = bool(_tp.time_range(since, until)[0] or _tp.time_range(since, until)[1])
+
+    # TAOCP 视角：原实现是「循环内单条 SQL」——
+    #   每个候选一次 SELECT（最多 256 次）
+    #   有时间过滤时更差：每个候选再查一次 filter_items（又 256 次）
+    # 实测这构成编排开销的 3.39ms 中的大部分。改成一次 IN 批量取回 +
+    # 一次批量时间判定，复杂度从 O(k) 次往返降为 O(1) 次。
+    ranked_ids = [bid for bid, _ in ranked]
+    if not ranked_ids:
+        return []
+    ph = ",".join("?" * len(ranked_ids))
+    rows_map = {}
+    for r in con.execute(
+            f"SELECT cb.id,cb.item_uid,cb.kind,cb.offset_sec,cb.text,cb.author,"
+            f"cb.weight,i.title,i.url,i.item_id,i.platform,i.author_name,"
+            f"i.saved_at,i.published_at "
+            f"FROM content_block cb JOIN item i ON i.uid=cb.item_uid "
+            f"WHERE cb.id IN ({ph})", ranked_ids):
+        rows_map[r["id"]] = r
+
+    # 时间过滤：对涉及的条目一次性判定（原实现逐条查库）
+    keep_uids = None
+    if has_time_filter:
+        uids = list({rows_map[b]["item_uid"] for b in rows_map})
+        keep_uids = set(_tp.filter_items(con, uids, since, until, time_field))
+
+    # 形式过滤（时长 / 块数）：与时间过滤同构 —— 一次判定，主循环里筛。
+    # 补这个是因为「形式」是用户会用的线索（「那个很长的教程」
+    # 「那个弹幕特别多的视频」），而数据一直在 item.duration_sec 里、
+    # 只是没有查询入口。块数则用子查询一次算完（不逐条查库）。
+    if any(v is not None for v in (min_duration, max_duration,
+                                   min_blocks, max_blocks)):
+        from bili_digest.retrieve import form_filter as _ff
+        uids = list({rows_map[b]["item_uid"] for b in rows_map})
+        form_keep = _ff.form_filter(con, uids, min_duration, max_duration,
+                                    min_blocks, max_blocks)
+        keep_uids = form_keep if keep_uids is None else (keep_uids & form_keep)
+
+    out, seen = [], set()
+    # 被滤记录：每层过滤各记一个计数与前几条样本。
+    #
+    # 为什么要有：五层过滤（块不存在 / kind / 条目 / 时间形式 / 去重）此前
+    # 一条都不记录，于是「为什么这条没出来」只能靠猜 —— 而过滤会误删，
+    # 需要能定位。这来自一期工程分享里的务实提醒。
+    # 只记计数与样本、不记全部 id：它要回答「哪一层在起作用」，
+    # 而不是提供完整清单（那会让返回值膨胀，且返回值是给用户看的）。
+    dropped = {}
+
+    def _drop(_why: str, _bid: int) -> None:
+        d = dropped.setdefault(_why, {"n": 0, "sample": []})
+        d["n"] += 1
+        if len(d["sample"]) < 3:
+            d["sample"].append(_bid)
+
+    for bid, sc in ranked:
+        row = rows_map.get(bid)
+        if row is None:
+            _drop("not_in_db", bid)
+            continue
+        if kinds and row["kind"] not in kinds:
+            _drop("kind", bid)
+            continue
+        if item_filter and row["item_uid"] != item_filter:
+            _drop("item", bid)
+            continue
+
+        # 时间过滤：按指定字段，缺值视为不命中（不能用 COALESCE(0) 否则旧内容会漏）
+        if keep_uids is not None and row["item_uid"] not in keep_uids:
+            _drop("time_or_form", bid)
+            continue
+        # 去重：同文本只留最高分（弹幕刷屏与重复评论极常见）
+        key = row["text"][:40]
+        if key in seen:
+            _drop("dup", bid)
+            continue
+        seen.add(key)
+
+        boost = LITERAL_BOOST if (toks and any(t in row["text"] for t in toks)) else 1.0
+
+        # 短块降权（不是删除）—— 实测弹幕里大量「666」「Too」「Yukikaze」这类
+        # 无信息量的短块，因为 LITERAL_BOOST 的支配效果容易冒到前排；
+        # 但又不能按长度删：像「Frida」「RPC」这类专有名词本身就很短，
+        # 它们是有效命中。所以只能降权 —— 有长块可选时短块排后面，
+        # 没有长块时它仍能被看到。
+        sw = short_weight(row["text"])
+
+        # 来源分层权重（弹幕 < 评论 < 内容）—— 见 KIND_WEIGHT 的说明
+        kw = KIND_WEIGHT.get(row["kind"], 1.0)
+
+        # 近期加权：recency=0 时完全不启用（保持 RRF 原始行为）
+        # recency>0 时按半衰期插值，0.5 表示新旧各占一半权重
+        #
+        # ★ 这里原本写的是 `_tp.recency_weight(ts)`，而 ts 【从未定义】——
+        #   也就是说 recency 这条路一走就 NameError。它此前没被触发过，
+        #   因为默认 recency=0.0（短路掉了），而没人试过传正值。
+        #   我是在写评估工具、想用 recency 扰动做「多路入池」时才撞上的。
+        #   修：从行里取时间戳，按 time_field 选字段（与 since/until 的
+        #   过滤字段保持一致，否则「按发布时间过滤、按收藏时间加权」会自相矛盾）。
+        rw = 1.0
+        if recency > 0:
+            ts = (row["saved_at"] if time_field == "saved_at"
+                  else row["published_at"])
+            rw = (1.0 - recency) + recency * _tp.recency_weight(ts)
+
+        out.append({
+            "block_id": row["id"], "item_uid": row["item_uid"],
+            "kind": row["kind"], "offset_sec": row["offset_sec"],
+            "text": row["text"], "author": row["author"], "weight": row["weight"],
+            "title": row["title"], "url": row["url"], "item_id": row["item_id"],
+            "platform": row["platform"], "uploader": row["author_name"],
+            "saved_at": row["saved_at"], "published_at": row["published_at"],
+            "score": sc * boost * rw * sw * kw,
+        })
+    out.sort(key=lambda x: -x["score"])
+    res = out[:top_k]
+    # 查询级的向量相似度：融合分只有相对次序（实测有/无内容的融合分
+    # 完全重叠）；而下面这个量【同样分不开】—— 实测无意义字符串也在 0.59~0.85。
+    # 见本文件另一处注释与 failed_directions.md。
+    # 放在首条上（它描述的是整个查询，不是某一条）。
+    if res:
+        extra = {"query_vec_sim": round(top_vec_sim, 4)}
+        if dropped:
+            extra["dropped"] = dict(sorted(dropped.items(),
+                                           key=lambda x: -x[1]["n"]))
+        res[0] = dict(res[0], **extra)
+    return res
+
+
+def auto_top_k(question: str, base: int = DEFAULT_TOP_K) -> int:
+    """按问题复杂度动态定 top-k
+
+    固定值会漏掉关键长评（实测：一条讲透路线的长评曾因固定 top-8 被挤掉）。
+
+    ★ 2026-10 复核「加大 k 会不会只是灌噪声」：
+        8 条查询，比较前 8 条与第 9~24 条的语义相似度（对查询本身）。
+        落差平均 +0.057（逐条 0.018~0.111），而判据线是 0.15 ——
+        也就是说后段【语义上仍贴近】，不是噪声。
+        对照 Know Before You Fetch（arXiv 2606.29959）里「k=10 比 k=5 更差」：
+        那是把 k 个 passage 塞进 prompt 的场景，干扰会直接伤害生成；
+        本项目是把结果列给用户看，多出来的只是列表更长。两者不可照搬。
+        同条目占比也会随 k 下降（k=8 时 53.1% → k=24 时 34.9%），
+        说明加大 k 确实在引入别的条目，而不是堆同一视频的相邻段。
+    """
+    import re
+    k = base
+    marks = len(re.findall(r"[、和及与]|还是|或者", question))
+    k += min(marks, 3) * 3
+    if re.search(r"为什么|原因|关系|区别|对比|分别|各自", question):
+        k += 4
+    if len(question) > 24:
+        k += 3
+    if len(question) > 40:
+        k += 3
+    return max(base, min(k, base * 3, 24))
+
+
+def heuristic_rerank(hits: list[dict], question: str) -> list[dict]:
+    """启发式重排（无 LLM 时用）
+
+    维度：字面重合 / 长度归一 / 赞数对数压缩 / 来源权重。
+    字幕与长评的内容密度高于短弹幕，给轻微加成。
+    """
+    toks = fts_tokens(question)
+    for h in hits:
+        t = h["text"]
+        lit = sum(1 for x in toks if x in t) / max(len(toks), 1)
+        n = len(t)
+        if n < 10:
+            ls = n / 10 * 0.5
+        elif n <= 200:
+            ls = 1.0
+        else:
+            ls = max(0.6, 1.0 - (n - 200) / 800)
+        # weight 对评论可能为 None（未采集到赞数）——
+        # 此前直接 max(likes, 1) 会在 None > 1 上崩：
+        #   TypeError: '>' not supported between instances of 'int' and 'NoneType'
+        # 实测：kb.py search 一个库里查不到的词时触发整条检索崩掉，
+        # 而用户侧只看到 traceback、看不到「没找到」这句本该有的提示。
+        likes = (h["weight"] or 0) if h["kind"] == KIND_COMMENT else 0
+        social = min(math.log10(max(likes, 1) + 1) / 2.0, 1.0)
+        src = {KIND_SUBTITLE: 1.15, KIND_COMMENT: 1.05,
+               KIND_META: 1.10, KIND_DANMAKU: 1.0}.get(h["kind"], 1.0)
+        h["rerank"] = (lit * 1.0 + ls * 0.35 + social * 0.25 + 0.10) * src
+    hits.sort(key=lambda x: -x["rerank"])
+    return hits
+
+
+def fmt_hit(h: dict) -> str:
+    """格式化为带定位的一行"""
+    if h["kind"] in (KIND_SUBTITLE, KIND_DANMAKU) and h["offset_sec"] is not None:
+        m, s = divmod(int(h["offset_sec"]), 60)
+        tag = "字幕" if h["kind"] == KIND_SUBTITLE else "弹幕"
+        return f"[{tag} {m:02d}:{s:02d}] {h['text']}"
+    if h["kind"] == KIND_COMMENT:
+        return f"[评论 👍{int(h['weight'] or 0)} {h['author'] or '匿名'}] {h['text']}"
+    return f"[{h['kind']}] {h['text']}"
+
+
+def rebuild_all(con: sqlite3.Connection, vindex_path: str | Path,
+                 # 默认 f16：实测无损且省 44% 空间。
+                 #   6000 块 / 20 条查询：top-10 完全相同 20/20（i8 只 6/20，平均重合 9.0/10）；
+                 #   文件 7.0MB→3.9MB。而 f16 的 Index 对象能读现有的 f32 索引（实测 144253 条 加载成功），
+                 #   所以改默认不会弄坏已有索引；要让它真变小需要重建。
+                 #   要回到旧行为就显式传 dtype="f32"。
+                dtype: str = "f16", verbose: bool = True) -> dict:
+    """全量重建：FTS + 向量索引
+
+    用于分词方案变更或索引损坏后的恢复。
+    """
+    from bili_digest.schema.core_schema import ensure_fts, index_block
+    mode = ensure_fts(con, force=True)
+    if verbose:
+        print(f"  FTS 重建，方案 {mode}")
+
+    n = 0
+    for r in con.execute("SELECT id,text,item_uid,kind FROM content_block"):
+        index_block(con, r["id"], r["text"], r["item_uid"], r["kind"])
+        n += 1
+    con.commit()
+    if verbose:
+        print(f"  已重建全文索引 {n} 条")
+
+    vi = VectorIndex(vindex_path, dtype=dtype, rebuild=True)
+    st = index_chunks(con, vi, verbose=verbose)
+    return {"fts_mode": mode, "fts_blocks": n, **st}
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="检索核心工具")
+    ap.add_argument("db", nargs="?", default="knowledge.db")
+    ap.add_argument("--index", metavar="VEC_PATH", help="建/更新向量索引")
+    ap.add_argument("--rebuild", metavar="VEC_PATH", help="全量重建 FTS + 向量")
+    ap.add_argument("--dtype", default="f16", choices=["f32", "f16", "i8"])
+    ap.add_argument("--search", metavar="QUERY", help="试检索")
+    ap.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
+    a = ap.parse_args()
+
+    c = connect(a.db)
+    if a.rebuild:
+        r = rebuild_all(c, a.rebuild, dtype=a.dtype)
+        print(f"  完成 {r}")
+    elif a.index:
+        vi = VectorIndex(a.index, dtype=a.dtype)
+        print(f"  向量索引后端 {vi.mode}，当前 {vi.size} 条")
+        r = index_chunks(c, vi)
+        print(f"  完成 {r}  内存 {vi.memory_mb():.1f}MB")
+    elif a.search:
+        vi = VectorIndex("vectors.usearch")
+        if not vi.size:
+            raise SystemExit("向量索引为空，先跑 --index")
+        hits = hybrid(c, vi, a.search, top_k=a.top_k)
+        for i, h in enumerate(hits, 1):
+            print(f"  [{i}] {fmt_hit(h)}")
+    else:
+        print(__doc__)
+    c.close()
