@@ -1193,11 +1193,31 @@ def cmd_highlights(a):
 
 
 def cmd_popularity(a):
-    """热度（popularity.py）—— 用播放/点赞/弹幕数排序"""
+    """热度（popularity.py）—— 用播放/点赞/弹幕数排序
+
+    两种形态，用途不同：
+      不给 uid  在【全库】里排前 --top 条 —— 独立提问「家底里哪些值得看」
+      给了 uid  在【这几个】里排          —— 跟着搜索结果、或几个候选比一比
+    """
     import popularity as pop
     from paths import bili_uid
     con = db_of(a)
     try:
+        if not a.uids:
+            rows = pop.top(con, by=a.by, n=a.top)
+            total = con.execute("SELECT COUNT(*) FROM item").fetchone()[0]
+            print("  全库按 %s 排前 %d 条（库内共 %d 条）" % (a.by, len(rows), total))
+            if a.by in ("like", "reply"):
+                n_have = sum(1 for r in con.execute("SELECT extras FROM item")
+                             if pop._parse_extras(r[0]).get(a.by) is not None)
+                print("  注：%s 只有 %d 条有数据，其余缺值排在最后（缺值不等于 0）"
+                      % (a.by, n_have))
+            print()
+            for r in rows:
+                print("  %-14s 播放=%-10s 点赞=%-8s 弹幕=%-8s  %s" % (
+                    r["uid"].split(":")[-1], r.get("play"), r.get("like"),
+                    r.get("danmaku"), (r.get("title") or "")[:38]))
+            return
         uids = [u if ":" in u else bili_uid(u) for u in a.uids]
         for u, v in pop.rank(con, uids, by=a.by):
             s = pop.stats_of(con, u)
@@ -1369,8 +1389,9 @@ def main():
 
     p = sub.add_parser("popularity",
                        help="热度：用库里的播放/点赞/弹幕数排序（这些字段一直在，只是没过）")
-    p.add_argument("uids", nargs="+")
+    p.add_argument("uids", nargs="*", help="条目 uid 或 BV 号；不给则排全库")
     p.add_argument("--by", default="play", choices=["play", "like", "reply", "danmaku"])
+    p.add_argument("--top", type=int, default=20, help="不给 uid 时取前多少条")
     p.set_defaults(fn=cmd_popularity)
 
     p = sub.add_parser("expand", help="展开一个块的上下文（粗索引→细证据）")

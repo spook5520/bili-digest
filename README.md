@@ -40,18 +40,19 @@ python quality/doctor.py          # 自检，会告诉你还缺什么
 ## 🚀 快速开始
 
 ```bash
-python kb.py init && python kb.py import      # 建库并导入收藏夹
-python kb.py fetch --limit 20                 # 抓内容（字幕/弹幕/评论）
-python kb.py derive --limit 20                # LLM 提炼
-python kb.py search "你的问题"                 # 搜
+# 1. 建库并导入收藏夹（此时只有标题，还不能按内容搜）
+python kb.py init                                 # 建库（含 FTS）
+python ingest/bili_shelf.py sync                  # 收藏夹 → shelf.db
+python ingest/import_collections.py               # shelf.db → knowledge.db
+
+# 2. 抓内容 + 提炼（断点续跑；收尾自动切段并建索引）
+python ingest/batch_refine.py --batch 20 --max 60
+
+# 3. 按内容搜
+python kb.py search "你的问题"
 ```
 
 首次搜索会下载嵌入模型（约 90MB），之后 🔒 **离线可用**。
-也可以用一条命令跑完抓取 + 提炼（断点续跑）：
-
-```bash
-python ingest/batch_refine.py --batch 20 --max 60
-```
 
 > 💡 `--batch` 是**每批**条数，`--max` 才是本次总数 —— 不配 `--max` 会一直跑到队列空。
 
@@ -97,13 +98,18 @@ KB_LLM_KEY=<key>
 ### 抓取
 
 ```bash
-kb.py fetch --limit 20                 # 批量
-kb.py fetch --uid bilibili:BVxxxx      # 单条
-kb.py fetch --sources meta,sub         # 精简模式（省请求、降风控）
+kb.py fetch bilibili:BVxxxx                    # 单条（默认抓字幕/弹幕/评论）
+kb.py fetch bilibili:BVxxxx --meta-only        # 只取元数据，不抓内容
+kb.py fetch bilibili:BV1xxx bilibili:BV1yyy    # 一次多条
 ```
 
-按需选素材：`meta` 元数据 · `sub` 字幕 · `dm` 弹幕 · `reply` 评论。
-触发风控（HTTP 412）时批处理会自适应冷却，可连抓数十条。
+`fetch` 是**单条 / 小批**工具：没有条数上限参数，也不带风控退避。要批量就交给 `ingest/batch_refine.py` —— 它才是有退避、断点续跑、
+边抓边提炼的入口（见上一节）。
+
+素材选择（`meta` 元数据 · `sub` 字幕 · `dm` 弹幕 · `reply` 评论）在
+`ingest/bili_digest.py` 层可用，但 `kb.py fetch` 只暴露「全抓 / 只抓元数据」两态；
+`batch_refine.py` 固定用 `meta,sub,reply` —— 不含弹幕，因为短视频常无字幕，而评论的信息密度比弹幕稳。
+触发风控（HTTP 412）时批处理自适应冷却，实测可连抓 60 条。
 
 ### 提炼
 
@@ -253,14 +259,18 @@ python distill/quiz.py --due      # 只出到期的题
 
 ## 🗂️ 数据来源
 
-四种 B站来源，统一写进 `shelf.db` 再由 `import` 带进知识库：
+四种 B站来源，统一写进 `shelf.db`，再由 `import_collections.py` 带进知识库：
 
 ```bash
-kb.py import                           # 收藏夹
-python ingest/bili_shelf.py toview     # 稍后再看
+python ingest/bili_shelf.py sync                  # 收藏夹
+python ingest/bili_shelf.py toview                # 稍后再看
 python ingest/bili_shelf.py seasons --up <MID>    # 某 UP 的视频合集
 python ingest/bili_shelf.py articles --up <MID>   # 某 UP 的专栏
+python ingest/import_collections.py               # 以上四种 → knowledge.db（幂等）
 ```
+
+`kb.py import --digest <目录>` 是另一回事：它导入旧的 `bili-digest-out/` 单视频产物，
+不读 `shelf.db`。
 
 ## 📄 许可与隐私
 

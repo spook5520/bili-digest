@@ -2,11 +2,15 @@
 """
 popularity —— 用库里已有的热度数据（播放/点赞/弹幕数）排序和筛选
 
-为什么需要：盘家底时发现 item.extras 里躺着这些字段，而【检索完全不看】：
+为什么需要：盘家底时发现 item.extras 里躺着这些字段，而【检索完全不看】。
+当时的覆盖（补抓之前，留作背景）：
     play / view    366 + 293 + 107 条有
     like            73 条有
     reply_count     73 条有
     danmaku_count  366 条有
+现覆盖（1271 条实测）：play 1271 · danmaku 1189 · reply 96 · like 62。
+play 已是全量，所以它适合当默认排序键；like / reply 仍只有个位数百分比，
+按它们排出来的「top」实际是「有该项数据的那几十条里的 top」。
 
 于是「哪个视频讲这个讲得最好」只能按语义相似度排 ——
 而相似度和「值不值得看」是两件事：一条弹幕讲得再贴切，
@@ -31,14 +35,15 @@ if _ROOT not in _sys.path:
 import paths  # noqa: E402,F401
 
 
-def stats_of(con, uid: str) -> dict:
-    """取一个条目的热度指标（缺值返回 None，不填 0）"""
+def _parse_extras(raw) -> dict:
+    """从一段 extras JSON 取热度指标（缺值给 None，不填 0）
+
+    抽成独立函数是为了让 top() 能复用：top 要扫全库，若逐条走 stats_of
+    会打 1271 次 SQL；改成一次取回 extras、本地解析，只打一次。
+    """
     import json as _json
-    r = con.execute("SELECT extras FROM item WHERE uid = ?", (uid,)).fetchone()
-    if not r:
-        return {}
     try:
-        ex = _json.loads((r[0] if not hasattr(r, "keys") else r["extras"]) or "{}")
+        ex = _json.loads(raw or "{}")
     except Exception:
         return {}
 
@@ -60,6 +65,14 @@ def stats_of(con, uid: str) -> dict:
             "tags": ex.get("tags") or None}
 
 
+def stats_of(con, uid: str) -> dict:
+    """取一个条目的热度指标（缺值返回 None，不填 0）"""
+    r = con.execute("SELECT extras FROM item WHERE uid = ?", (uid,)).fetchone()
+    if not r:
+        return {}
+    return _parse_extras(r[0] if not hasattr(r, "keys") else r["extras"])
+
+
 def rank(con, uids: list, by: str = "play") -> list:
     """把一批 uid 按热度排 —— 缺值的排在最后（而不是当 0）
 
@@ -71,6 +84,30 @@ def rank(con, uids: list, by: str = "play") -> list:
         rows.append((u, s.get(by)))
     rows.sort(key=lambda x: (x[1] is None, -(x[1] or 0)))
     return rows
+
+
+def top(con, by: str = "play", n: int = 20) -> list:
+    """全库按热度排前 n —— 回答「哪些视频值得看」
+
+    与 rank 的分工：
+      rank  在【给定的这批 uid】里排 —— 跟着搜索结果走
+      top   在【整个库】里排       —— 独立提问「家底里哪些值得看」
+
+    数据源是同一份 item.extras，只是形态不同，所以共用 _parse_extras。
+
+    缺值一律排最后、不参与比较 —— 与 rank 同一条规矩：
+    没有播放量不等于播放量为 0（填 0 会让「没数据」和「真的很低」长得一样）。
+
+    实测覆盖（1271 条）：play 1271 · danmaku 1189 · reply 96 · like 62。
+    play 是全的，适合当默认排序键；like/reply 只覆盖个位数百分比，
+    按它们排出来的「top」实际是「有该项数据的那几十条里的 top」。
+    """
+    rows = con.execute("SELECT uid, title, extras FROM item").fetchall()
+    out = []
+    for r in rows:
+        out.append({"uid": r[0], "title": r[1] or "", **_parse_extras(r[2])})
+    out.sort(key=lambda x: (x.get(by) is None, -(x.get(by) or 0)))
+    return out[:n] if n and n > 0 else out
 
 
 def boosted_score(base: float, stats: dict, weight: float = 0.3) -> float:
