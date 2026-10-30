@@ -242,7 +242,7 @@ def main():
     con = sqlite3.connect(str(DB))
     con.row_factory = sqlite3.Row
     vi = _load_index()
-    model = TextEmbedding(model_name=EMBED_MODEL, cache_dir=str(HERE / "models"))
+    model = TextEmbedding(model_name=EMBED_MODEL, cache_dir=str(paths.MODELS_DIR))
 
     t0 = time.time()
     hits = search(con, vi, model, a.query, a.top_k, item_filter=a.item)

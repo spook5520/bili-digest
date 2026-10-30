@@ -690,7 +690,7 @@ def main():
         vi = ps._load_index()
         from fastembed import TextEmbedding
         model = TextEmbedding(model_name=EMBED_MODEL,
-                              cache_dir=str(HERE / "models"))
+                              cache_dir=str(paths.MODELS_DIR))
     else:
         vi = rc.VectorIndex(str(VEC))
 

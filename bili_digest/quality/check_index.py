@@ -546,8 +546,8 @@ def main():
         if not r.get("consistent") or g.get("orphans"):
             print("\n  重建索引…")
             import subprocess
-            rc = subprocess.run([sys.executable, str(HERE / "build_kb_index.py")],
-                                cwd=str(HERE))
+            rc = subprocess.run([sys.executable, "-m", "bili_digest.tools.build_kb_index"],
+                                cwd=str(paths.HERE))
             if rc.returncode == 0:
                 print("\n  重建后复检：")
                 r2 = check()

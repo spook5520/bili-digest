@@ -135,7 +135,7 @@ def refresh(con=None, verbose: bool = True, force: bool = False) -> dict:
         if force or kst["kw_stale"]:
             missing_before = kst["kw_missing"]       # 先存一份，重建后会被刷新掉
             root0 = Path(_ROOT)
-            rc_kw = _run([sys.executable, str(root0 / "retrieve" / "keywords.py"),
+            rc_kw = _run([sys.executable, "-m", "bili_digest.retrieve.keywords",
                           "--build"], timeout=900)
             kw_rebuilt = rc_kw == 0
             kst = keyword_staleness(con)
@@ -154,8 +154,8 @@ def refresh(con=None, verbose: bool = True, force: bool = False) -> dict:
         # 顺序不能反：社区划分依赖边。走 CLI 而不是直接调函数 ——
         # 那两个入口的 CLI 已经在用，参数验证过。
         root = Path(_ROOT)      # _ROOT 是 str，拼接要用 Path
-        rc1 = _run([sys.executable, str(root / "graph" / "graph.py"), "--build"])
-        rc2 = _run([sys.executable, str(root / "retrieve" / "community.py"), "--run"])
+        rc1 = _run([sys.executable, "-m", "bili_digest.graph.graph", "--build"])
+        rc2 = _run([sys.executable, "-m", "bili_digest.retrieve.community", "--run"])
         n_edge = con.execute("SELECT COUNT(*) FROM edge").fetchone()[0]
         n_comm = con.execute("SELECT COUNT(DISTINCT comm_id) FROM community").fetchone()[0]
         out = {

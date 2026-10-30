@@ -47,7 +47,7 @@ if sys.platform == "win32":
 HERE = Path(__file__).parent
 # 仓库根 —— 分目录后 HERE 是子目录，凡是需要「以项目为工作目录」的地方用 ROOT。
 # 判据：子进程的 cwd、需要相对项目根解析的路径。
-ROOT = HERE.parent
+ROOT = paths.HERE   # 包化后 HERE 的祖先深度变了，用 paths.HERE 而不是数 parent
 
 from bili_digest.schema.core_schema import (KIND_META, connect, log_job, now_sec, upsert_item)
 from bili_digest.quality.lifecycle import DISCARD_THRESHOLD, KEEP_THRESHOLD, sweep
@@ -209,7 +209,7 @@ def step_fetch(bvid: str, timeout: int = 300,
             shutil.copy2(raw, bak)
         except OSError:
             pass
-    cmd = [PY, str(HERE / "fetcher.py"), bvid,
+    cmd = [PY, "-m", "bili_digest.ingest.fetcher", bvid,
            f"--sources={sources}", "--strip-ad"]
     try:
         # ★ cwd 必须是【仓库根】，不是 HERE。

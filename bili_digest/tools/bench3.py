@@ -264,7 +264,7 @@ def main():
     want = a.models.split(",")
     if "small" in want:
         from fastembed import TextEmbedding
-        m = TextEmbedding(model_name=EMBED_MODEL, cache_dir=str(HERE / "models"))
+        m = TextEmbedding(model_name=EMBED_MODEL, cache_dir=str(paths.MODELS_DIR))
         np_ = lambda x: __import__("numpy").array(x, dtype="float32")
         results.append(evaluate("bge-small", lambda t: np_(list(m.embed(t))),
                                 lambda t: np_(list(m.embed(t))), blocks, cases, interfere))
