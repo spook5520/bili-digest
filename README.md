@@ -279,7 +279,7 @@ python ingest/import_collections.py               # 以上四种 → knowledge.d
 ## 🧪 测试与自检
 
 ```bash
-python -m unittest test_core      # 381 条；有库约 60 秒，空库约 5 秒
+python -m unittest test_core      # 380 条；有库约 60 秒，空库约 20 秒
 python tools/smoke_cli.py         # 子命令冒烟：14 条只读命令真跑 + 16 条只验 --help
 ```
 

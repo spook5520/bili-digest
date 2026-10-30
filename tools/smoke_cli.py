@@ -83,6 +83,21 @@ HELP_ONLY = [
 ]
 
 
+def _has_library() -> bool:
+    """库里有没有内容 —— 空库时只读命令没有可断言的输出，跳过而不是报假失败"""
+    try:
+        from core_schema import connect
+        from paths import DB
+        con = connect(DB)
+        try:
+            return con.execute(
+                "SELECT COUNT(*) FROM content_block").fetchone()[0] > 0
+        finally:
+            con.close()
+    except Exception:
+        return False
+
+
 def run(args, timeout):
     t0 = time.time()
     try:
@@ -104,6 +119,10 @@ def main():
 
     fails = []
     rows = []
+
+    if not _has_library():
+        print("  库里没有内容（空库）：只验 --help，跳过只读命令的输出断言\n")
+        READONLY.clear()
 
     for name, args, pat, tmo in READONLY:
         if a.filter and a.filter not in name:

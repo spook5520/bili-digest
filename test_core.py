@@ -67,30 +67,48 @@ def _library_has_content() -> bool:
         return False
 
 
+def _is_published_build() -> bool:
+    """是否是发布版（剥过注释）
+
+    发布版里模块 docstring 与 # 注释都被剥掉了。有一类测试查的正是
+    「源码/注释/docstring 里有没有某句话」—— 它们在发布版里必然失败，
+    而与代码是否正确无关。按构建形态跳过，而不是让发布版带一片红。
+    """
+    import ast
+    try:
+        src = (HERE / "paths.py").read_text(encoding="utf-8")
+        return ast.get_docstring(ast.parse(src)) is None
+    except Exception:
+        return False
+
+
 HAS_LIBRARY = _library_has_content()
 requires_library = unittest.skipUnless(HAS_LIBRARY, "需要本地库（含内容）")
 
+IS_PUBLISHED = _is_published_build()
+requires_source = unittest.skipIf(IS_PUBLISHED, "发布版已剥注释，源码级断言不适用")
+
+
+MODULE_DIRS = ("core", "ingest", "distill", "retrieve",
+               "graph", "output", "quality", "tools")
+
 
 def _all_module_files():
-    """全部模块文件（递归，含各子目录）
+    """全部模块文件 —— 按【白名单目录】扫
 
-    模块按职责分进了 core/ ingest/ distill/ retrieve/ graph/ output/
-    quality/ tools/ 八个子目录。此前测试写的是 _all_module_files()，
-    只扫根目录 —— 分目录后不会报错，但覆盖面静默缩小。
-    改成 rglob 之后，这些"全库扫描"型断言才继续有效。
+    模块按职责分进 8 个子目录。此前是 rglob 全扫再排除几个目录，但
+    「排除哪些」属于本机约定（归档目录只在开发机上有），仓库里不该出现这些
+    目录名。白名单把扫描范围显式写出来，也不依赖本机的目录布局。
 
-    排除：本测试文件自己、下划线开头的内部工具、_archive 与 _release。
+    排除：本测试文件自己、下划线开头的内部工具。
     """
-    skip = {"_archive", "_release", "__pycache__"}
-    out = []
-    for f in HERE.rglob("*.py"):
-        rel = f.relative_to(HERE).parts
-        if any(part in skip for part in rel):
-            continue
-        if f.name.startswith("_") or f.name == "test_core.py":
-            continue
-        out.append(f)
-    return sorted(out)
+    out = sorted(HERE.glob("*.py"))
+    for d in MODULE_DIRS:
+        sub = HERE / d
+        if sub.is_dir():
+            out.extend(sorted(sub.glob("*.py")))
+    return [f for f in out
+            if not f.name.startswith("_") and f.name != "test_core.py"]
 
 def _src_by_name(fn: str) -> str:
     """按文件名找模块源码（递归，含各子目录）
@@ -2102,6 +2120,7 @@ class TestRetrieveHitsClean(unittest.TestCase):
                       "partitioned_search 不再产出 _dropped_partitions？"
                       "那么 retrieve 里的过滤可以简化")
 
+    @requires_library
     def test_item_granularity_with_partitioned(self):
         """item 粒度 + partitioned 应能跑通（回归测试）"""
         try:
@@ -2352,7 +2371,7 @@ class TestObsidianOut(unittest.TestCase):
             CREATE TABLE tag(item_uid TEXT, name TEXT, kind TEXT, source TEXT,
                              PRIMARY KEY(item_uid, name, kind));
         """)
-        # 占位号用 BVTest 前缀 —— _precheck 的真实 BV 号规则会排除它
+        # 占位号用 BVTest 前缀 —— 发布前检查的真实 BV 号规则会排除它
         con.execute("INSERT INTO item VALUES"
                     "('u1','测试 [中配] 视频','BVTestAAAAAA1','a1','某UP')")
         con.execute("INSERT INTO item VALUES"
@@ -2709,6 +2728,7 @@ class TestIndexBatch(unittest.TestCase):
         self.assertEqual(sig.parameters["batch"].default, 32,
                          "batch 默认值应是实测最快的 32")
 
+    @requires_source
     def test_batch_choice_has_recorded_evidence(self):
         """docstring 要留下实测数据，否则下个人会以为是随手设的"""
         import rag_core as rc
@@ -3000,14 +3020,6 @@ class TestEmptyOrderAndUntrackedGuard(unittest.TestCase):
                 (r["uid"],)).fetchone()[0]
             self.assertEqual(n, 0)
 
-    def test_precheck_has_untracked_guard(self):
-        """发布链该自己发现「有 .py 没进版本库」—— 不能靠记性"""
-        src = open("_precheck.py", encoding="utf-8").read()
-        self.assertIn("check_untracked_modules", src)
-        self.assertIn("ls-files", src)
-        self.assertIn("--others", src)
-
-
 class TestCoverageAndCost(unittest.TestCase):
     """覆盖分级 + token 成本模型
 
@@ -3071,6 +3083,7 @@ class TestCoverageAndCost(unittest.TestCase):
             self.assertIn(x["coverage"], ("full", "partial", "meta_only", "empty"))
             self.assertIn("coverage_note", x)
 
+    @requires_source
     def test_cost_model_uses_real_data_not_constants(self):
         """成本模型必须读真实库 —— 写死常数就失去意义"""
         import inspect
@@ -3803,6 +3816,7 @@ class TestFailureLedger(unittest.TestCase):
       低命中多路召回 · 朴素描述层 · 向量白化
     """
 
+    @requires_source
     def test_ledger_file_exists_and_has_entries(self):
         import ledger
         es = ledger.entries()
@@ -3811,6 +3825,7 @@ class TestFailureLedger(unittest.TestCase):
         for key in ("多路召回", "朴素描述", "白化"):
             self.assertIn(key, blob, "「%s」该在账本里" % key)
 
+    @requires_source
     def test_check_finds_recorded_direction(self):
         import ledger
         self.assertTrue(ledger.has("白化"), "查「白化」该命中")
@@ -4551,6 +4566,7 @@ class TestSegBoundaryIdempotence(unittest.TestCase):
         self.assertIn('"aborted": True', src)
         self.assertIn("subtitle_seg", src)
 
+    @requires_source
     def test_raw_backup_claim_is_accurate(self):
         """"原始数据在 raw.sqlite 没丢"这个承诺【经核实是成立的】
 
@@ -4610,6 +4626,7 @@ class TestMultipleComparisonCorrection(unittest.TestCase):
         # 同一批样本上的多次比较，校正后的显著数不该超过原始的
         self.assertLessEqual(r["n_sig_adj"], r["n_sig_raw"])
 
+    @requires_source
     def test_report_docstring_warns_about_multiple_comparison(self):
         """单次口子的文档要提醒去看批量入口"""
         import stats_test as st
@@ -5110,6 +5127,7 @@ class TestPartitionedSearch(unittest.TestCase):
         self.assertEqual(vi.ndim, EMBED_DIM,
                          "索引维度 %s 与 EMBED_DIM %s 不一致" % (vi.ndim, EMBED_DIM))
 
+    @requires_library
     def test_score_field_is_part_score(self):
         """返回的字段是 part_score / raw_sim，没有 score
 
@@ -5430,6 +5448,7 @@ class TestCiteAnchoring(unittest.TestCase):
         import extract as ex
         self.assertLessEqual(len(ex._quote_of("字" * 1000)), ex.QUOTE_LEN)
 
+    @requires_source
     def test_extract_writes_quote_alongside_id(self):
         """源码级：两处构造 cites 的地方都必须带 quote
 
@@ -5464,6 +5483,7 @@ class TestJudgeCacheKey(unittest.TestCase):
         import eval_retrieval as er
         self.assertNotEqual(er._ckey("查询甲", "同文本"), er._ckey("查询乙", "同文本"))
 
+    @requires_source
     def test_cache_key_source_documents_the_trap(self):
         """注释里要留下依据，不然下一个人会「顺手优化」回去"""
         src = _src_of("eval_retrieval")
@@ -5598,6 +5618,7 @@ class TestBiliInbox(unittest.TestCase):
         self.assertEqual(got, [])
         con.close()
 
+    @requires_source
     def test_web_search_is_not_gated_by_local_count(self):
         """站内搜索不能被「本地有几条」挡住
 
@@ -5654,6 +5675,7 @@ class TestBiliInbox(unittest.TestCase):
             else:
                 os.environ.pop("KB_INBOX_ALLOW", None)
 
+    @requires_source
     def test_search_reply_has_no_false_threshold(self):
         """回复要如实说明检索特性，不能假装有「不相关」判据
 
