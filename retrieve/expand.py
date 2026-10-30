@@ -137,6 +137,31 @@ def context_of_hit(con, hit: dict, n: int = 2) -> dict:
     return around(con, int(bid), n)
 
 
+def render(result: dict) -> list:
+    """把 around() 的结果渲染成文本行 —— CLI 与直接跑模块共用这一份
+
+    为什么抽出来：此前 `kb.py expand` 与 `python retrieve/expand.py` 各写一遍，
+    而 kb.py 那份遇到 note 就 return，于是 `kb.py expand` 从不显示上下文，
+    同一个功能两种行为。note 是附注，不是「跳过」的信号。
+    """
+    if result.get("error"):
+        return ["  %s" % result["error"]]
+    lines = ["  《%s》  %s" % ((result.get("title") or "")[:44],
+                             (result.get("uid") or "").split(":")[-1])]
+    if result.get("note"):
+        lines.append("  %s" % result["note"])
+    blocks = result.get("blocks") or []
+    if blocks:
+        lines.append("")
+    for b in blocks:
+        t = b.get("offset_sec")
+        stamp = ("%02d:%02d" % (int(t) // 60, int(t) % 60)
+                 if t is not None else "--:--")
+        lines.append("  %s [%s] %s" % ("▶" if b.get("is_anchor") else " ",
+                                       stamp, str(b.get("text") or "")[:110]))
+    return lines
+
+
 def main():
     import argparse
     import paths as _p
@@ -149,17 +174,8 @@ def main():
     a = ap.parse_args()
     con = connect(DB)
     try:
-        r = around(con, a.block_id, a.n)
-        if r.get("error"):
-            print("  %s" % r["error"])
-            return
-        print("  《%s》  %s" % (r["title"][:40], r["uid"].split(":")[-1]))
-        print()
-        for b in r["blocks"]:
-            mark = "▶" if b["is_anchor"] else " "
-            t = b["offset_sec"]
-            stamp = "%02d:%02d" % (int(t) // 60, int(t) % 60) if t is not None else "--:--"
-            print("  %s [%s] %s" % (mark, stamp, b["text"][:110]))
+        for line in render(around(con, a.block_id, a.n)):
+            print(line)
     finally:
         con.close()
 

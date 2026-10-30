@@ -1008,24 +1008,17 @@ def cmd_synth(a):
 
 
 def cmd_expand(a):
-    """展开一个块的上下文（expand.py）—— 粗索引定位后回到细证据"""
+    """展开一个块的上下文（expand.py）—— 粗索引定位后回到细证据
+
+    渲染走 expand.render —— 与 `python retrieve/expand.py` 共用一份实现，
+    避免同一功能在两处各写一遍（那边曾经正常、这边遇 note 就 return，
+    于是 kb.py expand 从不显示上下文）。
+    """
     import expand as _expand
     con = db_of(a)
     try:
-        r = _expand.around(con, a.block_id, a.n)
-        if r.get("error"):
-            print("  %s" % r["error"])
-            return
-        print("  《%s》  %s" % (r["title"][:44], r["uid"].split(":")[-1]))
-        if r.get("note"):
-            print("  %s" % r["note"])
-            return
-        print()
-        for b in r["blocks"]:
-            mark = "▶" if b["is_anchor"] else " "
-            t = b["offset_sec"]
-            stamp = "%02d:%02d" % (int(t) // 60, int(t) % 60) if t is not None else "--:--"
-            print("  %s [%s] %s" % (mark, stamp, b["text"][:110]))
+        for line in _expand.render(_expand.around(con, a.block_id, a.n)):
+            print(line)
     finally:
         con.close()
 
