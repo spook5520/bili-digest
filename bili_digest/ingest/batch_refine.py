@@ -145,7 +145,7 @@ def run(batch: int, cooldown: int, max_total: int = 0,
     # 风控要退避，缺凭据要立刻停（退避再多也没用，只会白等）。
     # 实测：无凭据时 B站客户端启发式把失败判成风控，冷却一路翻倍到 900s。
     try:
-        from bili_digest.ingest import bili_digest as _bd
+        from bili_digest.ingest import fetcher as _bd
         _bd.load_credential()
     except SystemExit as e:
         print(f"\n  [!] 抓取需要 B站登录态，而当前没有：\n{e}")

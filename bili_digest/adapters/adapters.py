@@ -16,7 +16,7 @@ adapters —— 平台适配层
   list_collections()    列收藏夹 → list[dict]
   fetch_collection(id)  取收藏夹内容 → list[dict]
 
-已实现：BilibiliAdapter（复用 bili_digest.py / bili_shelf.py 的既有函数，
+已实现：BilibiliAdapter（复用 fetcher.py / bili_shelf.py 的既有函数，
         不重写采集逻辑，避免重复维护两套解析）
 未实现：YouTubeAdapter / ZhihuAdapter（占位，接口已定）
 
@@ -104,7 +104,7 @@ class BilibiliAdapter(Adapter):
     platform = "bilibili"
 
     def __init__(self, cred: dict | None = None):
-        from bili_digest.ingest import bili_digest as bd
+        from bili_digest.ingest import fetcher as bd
         from bili_digest.ingest import bili_shelf as bs
         self.bd, self.bs = bd, bs
         self.cred = cred or bd.load_credential()

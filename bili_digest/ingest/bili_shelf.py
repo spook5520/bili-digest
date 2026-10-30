@@ -102,7 +102,7 @@ def load_credential(explicit: str | None = None) -> dict:
     优先级：explicit 参数 → KB_BILI_HIVE → KB_BILI_SESSDATA。
     解析逻辑与 bili_digest 共用（同一套 hive 格式）。
     """
-    from bili_digest.ingest import bili_digest as _bd
+    from bili_digest.ingest import fetcher as _bd
     import os
 
     if explicit:

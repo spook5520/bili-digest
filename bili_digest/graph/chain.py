@@ -378,7 +378,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=2, help="展开轮数")
     a = ap.parse_args()
 
-    from bili_digest.ingest import bili_digest as bd
+    from bili_digest.ingest import fetcher as bd
     ck = bd.cookie_header(bd.load_credential())
     c = Chain(ck, budget=a.budget, cooldown=a.cooldown)
 

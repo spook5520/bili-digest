@@ -71,7 +71,7 @@ def allowed_talkers() -> set:
         # 复用 bili_digest._env_file_value（项目里已有的 .env 读取实现）——
         # 不再写第三份 .env 解析（extract._load_env_file 是唯一实现）。
         try:
-            from bili_digest.ingest.bili_digest import _env_file_value
+            from bili_digest.ingest.fetcher import _env_file_value
             raw = (_env_file_value("KB_INBOX_ALLOW") or "").strip()
         except Exception:
             pass
@@ -734,7 +734,7 @@ def main() -> int:
     a = ap.parse_args()
 
     from bili_digest.ingest import bili_shelf as bs
-    from bili_digest.ingest import bili_digest as bd
+    from bili_digest.ingest import fetcher as bd
     cred = bd.load_credential()
 
     if a.check:

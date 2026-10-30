@@ -142,7 +142,7 @@ def main():
     # [5] 凭据
     print("\n  ── 凭据 ──")
     try:
-        from bili_digest.ingest import bili_digest as bd
+        from bili_digest.ingest import fetcher as bd
         cred = bd.load_credential()
         s = cred.get("sessdata") or ""
         has_uid = bool(cred.get("dedeuserid"))

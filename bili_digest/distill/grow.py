@@ -102,7 +102,7 @@ def main():
     ap.add_argument("--uid", default=None, help="只查某一条")
     a = ap.parse_args()
 
-    from bili_digest.ingest import bili_digest as bd
+    from bili_digest.ingest import fetcher as bd
     from bili_digest.schema.core_schema import connect
     from bili_digest.paths import DB
 

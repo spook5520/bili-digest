@@ -137,7 +137,7 @@ def main():
 
     # ── ① 发现 ──
     say("① 发现（chain 展开）")
-    from bili_digest.ingest import bili_digest as bd
+    from bili_digest.ingest import fetcher as bd
     from bili_digest.graph import chain as ch
     ck = bd.cookie_header(bd.load_credential())
     c = ch.Chain(ck, budget=a.budget, cooldown=3.0, verbose=not a.quiet)

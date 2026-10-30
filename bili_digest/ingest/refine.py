@@ -209,12 +209,12 @@ def step_fetch(bvid: str, timeout: int = 300,
             shutil.copy2(raw, bak)
         except OSError:
             pass
-    cmd = [PY, str(HERE / "bili_digest.py"), bvid,
+    cmd = [PY, str(HERE / "fetcher.py"), bvid,
            f"--sources={sources}", "--strip-ad"]
     try:
         # ★ cwd 必须是【仓库根】，不是 HERE。
         #
-        # 为什么：bili_digest.py 的输出根目录基于 cwd 解析，而模块分目录后
+        # 为什么：fetcher.py 的输出根目录基于 cwd 解析，而模块分目录后
         # HERE 变成了 ingest/ —— 于是输出漂移到 ingest/bili-digest-out/，
         # 而 step_import 找的是根目录那份 DIGEST_DIR，报「raw.sqlite 不存在」。
         # 实测：一批 8 条全部采集成功、入库全失败、库外多了 8 个目录。
