@@ -98,10 +98,14 @@ KB_LLM_KEY=<key>
 ### 抓取
 
 ```bash
-kb.py fetch bilibili:BVxxxx                    # 单条（默认抓字幕/弹幕/评论）
-kb.py fetch bilibili:BVxxxx --meta-only        # 只取元数据，不抓内容
-kb.py fetch bilibili:BV1xxx bilibili:BV1yyy    # 一次多条
+kb.py fetch BVxxxxxxxxxx                       # 单条（默认抓字幕/弹幕/评论）
+kb.py fetch bilibili:BVxxxxxxxxxx              # 两种写法都认（平台前缀会被剥掉）
+kb.py fetch BVTestExample BVxxxxxxxxxx         # 一次多条
+kb.py fetch BVTestExample --meta-only          # 只取元数据，不抓内容
 ```
+
+> ⚠️ `--meta-only` 只写 `item` 表（标题 / 时长 / 封面），**不产生任何内容块** ——
+> 这样建出来的条目检索不到，要等之后正常抓一次才有内容。
 
 `fetch` 是**单条 / 小批**工具：没有条数上限参数，也不带风控退避。要批量就交给 `ingest/batch_refine.py` —— 它才是有退避、断点续跑、
 边抓边提炼的入口（见上一节）。

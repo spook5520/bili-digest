@@ -71,7 +71,10 @@ def cmd_fetch(a):
     import adapters
     con = db_of(a)
     ad = adapters.get_adapter(a.platform)
-    for iid in a.ids:
+    for raw in a.ids:
+        # 两种写法都认（裸 BV 号 / bilibili:BVxxx）—— 前缀不能进 API 请求，
+        # 否则 bvid=bilibili:BVxxx 会得到 -400「请求错误」（实测）。
+        iid = cs.bare_id(raw)
         try:
             r = adapters.import_item(con, ad, iid, fetch_content=not a.meta_only)
             print(f"  {iid}: {r}")
@@ -1326,7 +1329,8 @@ def main():
     p.set_defaults(fn=cmd_mark)
 
     p = sub.add_parser("fetch", help="采集条目（联网）")
-    p.add_argument("ids", nargs="+")
+    p.add_argument("ids", nargs="+",
+                   help="BV 号或 bilibili:BVxxx 两种写法都行")
     p.add_argument("--platform", default="bilibili")
     p.add_argument("--meta-only", action="store_true", help="只取元数据不抓内容")
     p.set_defaults(fn=cmd_fetch)

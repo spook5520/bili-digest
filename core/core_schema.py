@@ -100,6 +100,19 @@ def parse_uid(uid: str) -> tuple[str, str]:
     return platform, item_id
 
 
+def bare_id(raw: str) -> str:
+    """从 uid 或裸 id 取出 item_id —— 对外请求只能用裸 id
+
+    实测：`?bvid=bilibili:BVxxx` 返回 -400「请求错误」，
+    而检索结果里显示的就是带前缀的 uid，从那里复制过来会直接抓取失败。
+    所以任何「把 id 拼进 URL」的地方都该先过这个函数。
+
+    parse_uid 的 partition 语义正好合用：没有冒号时 item_id 为空，回落到原串。
+    """
+    platform, item_id = parse_uid(raw)
+    return item_id or platform
+
+
 # ─────────────────────── 建库与迁移 ───────────────────────
 SCHEMA_VERSION = 1
 
