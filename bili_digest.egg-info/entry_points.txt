@@ -1,0 +1,3 @@
+[console_scripts]
+kb = bili_digest.cli.main:main
+kb-mcp = bili_digest.mcp.server:main

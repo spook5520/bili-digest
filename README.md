@@ -33,9 +33,13 @@ python -m bili_digest popularity --by play                # 哪个视频更值�
 ## 📦 安装
 
 ```bash
-pip install fastembed usearch jieba numpy
-python -m bili_digest.quality.doctor          # 自检，会告诉你还缺什么
+pip install -e .                 # 装进当前环境，同时注册 kb / kb-mcp 两个命令
+python -m bili_digest.quality.doctor   # 自检，会告诉你还缺什么
 ```
+
+不想装也行，`python -m bili_digest <子命令>` 与 `kb <子命令>` 等价。
+可选依赖按需装：`.[login]` 扫码登录、`.[review]` 间隔重复排期、
+`.[tokenizer]` 换切词引擎（省约 1.1 秒启动）、`.[mcp]` MCP server。
 
 ## 🚀 快速开始
 
