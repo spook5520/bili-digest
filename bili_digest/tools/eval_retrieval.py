@@ -140,6 +140,39 @@ def ndcg(gains: list, k: int = 10) -> float:
     return dcg / idcg if idcg else 0.0
 
 
+# ── 自进化：可分析的负样本 ──
+#
+# judge_cache 的键是 md5(q+text)，只有 32 位十六进制 —— 它能用于「同一个 (q,text)
+# 会不会再出现」的去重判断，但没法回答「0 分的块长什么样」（哪个 kind、多长、
+# 什么来源）。而 11766 条判定里 58.6% 是 0 分，这批负样本一直躺着没用。
+#
+# 这里单独落一份带原文与元数据的 jsonl，供 quality/flywheel 挖失败模式。
+# 依据 Adaptive Data Flywheel（NVIDIA, EACL 2026）：负样本是资产，不是垃圾 ——
+# 他们靠 3 个月 495 个负样本定位出 routing 与 query-rephrasal 两类失败模式，
+# 针对性改进后把 70B 模型换成 8B 仍达 96% 准确率。
+FLYWHEEL = Path(".cache/flywheel.jsonl")
+
+
+def _now_sec() -> int:
+    """时间戳统一走 core_schema.now_sec（项目有一条架构护栏禁止直接 time.time()）
+    """
+    from bili_digest.schema.core_schema import now_sec
+    return now_sec()
+
+
+def _flywheel_log(rows: list) -> None:
+    """把判定连原文与元数据落一行（追加写；失败不影响评估主流程）"""
+    if not rows:
+        return
+    try:
+        FLYWHEEL.parent.mkdir(parents=True, exist_ok=True)
+        with FLYWHEEL.open("a", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + chr(10))
+    except OSError:
+        pass
+
+
 def context_precision(gains: list, k: int = 10, rel: int = 2) -> float:
     """RAGAS 的 context precision@k —— **块级**指标
 
@@ -287,12 +320,19 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
         for bid, text, _u in pool:
             hkey = _ckey(q, text)
             if hkey not in cache:
-                need.append((hkey, text))
+                # 多带 bid 与 uid：判定完要落一份带原文与元数据的记录
+                # （judge_cache 的键是 md5，拿不到原文，没法做失败模式分析）
+                need.append((hkey, text, bid, _u))
         if need:
-            labels = judge_batch(q, [t for _, t in need])
-            for (hkey, _t), lab in zip(need, labels):
+            labels = judge_batch(q, [t for _k, t, _b, _u in need])
+            _fly = []
+            for (hkey, _t, _b, _u), lab in zip(need, labels):
                 if lab is not None:
                     cache[hkey] = lab
+                    _fly.append({"q": q, "text": _t[:400], "score": lab,
+                                 "block_id": _b, "item_uid": _u,
+                                 "ts": _now_sec()})
+            _flywheel_log(_fly)
             judged += len(need)
         gains = []
         for bid, text, _u in pool:
