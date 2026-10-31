@@ -148,6 +148,27 @@ def cmd_question(a):
     from bili_digest.distill import annotate
     annotate.ensure_table(con)
 
+    if getattr(a, "add", None):
+        # ★ 手动登记长期问题 —— 这是「输出决定输入」的入口。
+        #
+        # 此前 open_question 只能由 synth --questions 由 LLM 从材料里推。
+        # 但费曼那套「12 个最爱问题」的主语是【人】：脑中常备 12 个最想解决的
+        # 问题，捕捉时拿它们对照。LLM 从已有材料推出来的问题，恰恰回答不了
+        # 「我该抓什么」—— 因为它只看得见已经抓到的东西。
+        #
+        # 来源：库内《小心效率陷阱：为什么你不需要第二大脑》(bilibili:BV1p7E2zAE9m)
+        # 的提炼 ——「「现在存储未来使用」只有在信息能对应到已定义的项目时才成立，
+        # 否则存进笔记和留在互联网上没区别」。
+        cur = con.execute(
+            "INSERT INTO open_question(item_uid, question, how, status, created_at) "
+            "VALUES(NULL, ?, '用户登记（长期问题）', 'open', ?)",
+            (a.add.strip(), int(__import__("time").time())))
+        con.commit()
+        print(f"  ✓ 已登记问题 #{cur.lastrowid}：{a.add.strip()[:60]}")
+        print("    之后 kb ingest 收尾会拿新抓的内容对照它")
+        con.close()
+        return
+
     if a.resolve or a.drop:
         qid = a.resolve or a.drop
         st = "answered" if a.resolve else "dropped"

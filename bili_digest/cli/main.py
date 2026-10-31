@@ -65,7 +65,8 @@ def main():
 
     sub.add_parser("init", help="建库").set_defaults(fn=cmd_init)
 
-    p = sub.add_parser("question", help="待验证问题的池子（由 synth --questions 产出）")
+    p = sub.add_parser("question", help="问题池：我长期想回答的问题（费曼的「12 个最爱问题」）")
+    p.add_argument("--add", metavar="问题", help="登记一个长期问题 —— 之后抓来的内容会自动对照它")
     p.add_argument("--resolve", type=int, help="标记某问题已解决")
     p.add_argument("--drop", type=int, help="放弃某问题")
     p.add_argument("-v", "--verbose", action="store_true", help="显示「为什么答不了」")

@@ -155,6 +155,7 @@ def run(batch: int, cooldown: int, max_total: int = 0,
     print(f"  待抓取 {len(todo)} 条，每批 {batch} 条，批间冷却 {cooldown}s")
     t0 = time.time()
     processed = 0
+    batch_uids = []                # 本轮处理过的条目（供收尾对照「长期问题池」）
     cur_cooldown = cooldown        # 自适应冷却：遇风控翻倍，顺利则逐步收回
     dead_batches = 0               # 连续「整批零成功」的批次数
     # ★ 记住「上次风控发生时的冷却值」（ATB 的 last_congestion_rate 思路）
@@ -190,6 +191,7 @@ def run(batch: int, cooldown: int, max_total: int = 0,
         processed += got
         for bv, _t in chunk:
             state["done"].append(bv)
+            batch_uids.append("bilibili:" + bv)
         save_state(state)
 
         # 风控感知：批失败率高或触发中止 → 冷却翻倍（上限 15 分钟）
@@ -249,6 +251,22 @@ def run(batch: int, cooldown: int, max_total: int = 0,
             for _x in _acts:
                 print("    · %-14s %s" % (_x["id"], _x["why"]))
             print("    跑 kb selfheal 可自动修（零成本且可逆的那几条）")
+    except Exception:
+        pass
+
+    # ── 输出决定输入：拿新内容对照「我长期想回答的问题」──
+    #
+    # 依据库内《小心效率陷阱：为什么你不需要第二大脑或者个人知识库？》
+    # 的提炼：「现在存储未来使用」只有在信息能对应到已定义的项目时才成立，
+    # 否则存进笔记和留在互联网上没区别。它给的解法是费曼的「12 个最爱问题」。
+    #
+    # 放在这里而不是 selfheal 里：selfheal 管「数据坏了没」，这个管
+    # 「新到的内容跟我关心的事有没有关系」—— 两个不同的问题。
+    try:
+        from bili_digest.quality import agenda as _ag
+        _m = _ag.match_content(con, batch_uids)
+        for _ln in _ag.render(_m):
+            print(_ln)
     except Exception:
         pass
 
