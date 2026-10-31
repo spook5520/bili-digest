@@ -36,6 +36,11 @@ from bili_digest.cli.helpers import db_of
 
 
 def cmd_fetch(a) -> None:
+    if getattr(a, "queue", False):
+        return _fetch_queue(a)
+    if not a.ids:
+        print("  给一个或多个 BV 号；只看队列用：kb fetch --queue")
+        return
     from bili_digest.adapters import adapters
     con = db_of(a)
     ad = adapters.get_adapter(a.platform)
@@ -101,3 +106,48 @@ def cmd_refine(a) -> None:
     from bili_digest.ingest import refine as rf
     st = rf.run(a)
     print(f"\n  {json.dumps(st, ensure_ascii=False)}")
+
+
+def _fetch_queue(a) -> None:
+    """抓取队列预览 —— 只读，不抓不写
+
+    为什么要有这个而不是「又一个排序」：排序只有 pick_queue 一处实现（单一真相源），
+    这里只把「为什么是这几条」算出来给人看。
+    实测依据（2026-11-01）：538 个空壳里标题命中开放问题的是 0 条 ——
+    相关性维度对这批数据零区分度；而 empty 序的时长维度已经在工作。
+    所以缺的不是新排序，是**看得懂的依据**。
+    """
+    from bili_digest.ingest import refine as R
+    con = db_of(a)
+    try:
+        q = R.queue_preview(con, limit=a.limit, order=a.order)
+        if not q["items"]:
+            print("  抓取队列为空（没有待抓条目，或都被屏蔽库过滤掉了）")
+            return
+        ORDER_CN = {
+            "saved": "按收藏时间",
+            "hot": "按播放量",
+            "short": "按时长升序",
+            "empty": "补空壳：块数升序 → 180~1800 秒优先 → 时长升序",
+            "value": "按与开放问题的相关性（候选全空壳时会退化，会自己报）",
+        }
+        print("  抓取队列 · 顺序 %s（%s）" % (a.order, ORDER_CN.get(a.order, "?")))
+        print()
+        print("    #  条目                        时长    块数  同UP已抓  标题")
+        for i, x in enumerate(q["items"], 1):
+            print("   %2d  %-24s %4ds %5d %8s  %s" % (
+                i, x["uid"].split(":")[-1], x["duration_sec"], x["blocks"],
+                x["same_up"] or "-", (x["title"] or "")[:30]))
+        print()
+        print("  前 %d 条预估抓取耗时约 %.0f 秒（按 20 秒/条估，不含冷却）"
+              % (q["n_queue"], q["est_sec"]))
+        band = sum(1 for x in q["items"] if x["in_band"])
+        print("  其中 %d/%d 条落在 180~1800 秒（empty 序认为性价比最高的一档）"
+              % (band, q["n_queue"]))
+        print()
+        print("  依据：块数（0=空壳）、时长档、同 UP 已抓条数。")
+        print("        相关性问题不在这个队列里 —— 实测 538 个空壳标题命中开放问题是 0 条，"
+              "排序按它等于没排。")
+        print("  真抓：python -m bili_digest.ingest.batch_refine --order %s" % a.order)
+    finally:
+        con.close()

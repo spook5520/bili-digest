@@ -56,6 +56,7 @@ from bili_digest.cli.commands.admin import cmd_why, cmd_harvest, cmd_bases, cmd_
 from bili_digest.cli.commands.asr import cmd_asr
 from bili_digest.cli.commands.budget import cmd_budget
 from bili_digest.cli.commands.status import cmd_status
+from bili_digest.cli.commands.gate import cmd_gate
 
 
 def main() -> int:
@@ -93,10 +94,18 @@ def main() -> int:
     p.set_defaults(fn=cmd_mark)
 
     p = sub.add_parser("fetch", help="采集条目（联网）")
-    p.add_argument("ids", nargs="+",
+    # nargs="*" 而不是 "+"：--queue 是只读预览，不需要给 id；
+    # 非 queue 时的空列表校验放在 cmd_fetch 里（argparse 的 required 会先拦住）
+    p.add_argument("ids", nargs="*",
                    help="BV 号或 bilibili:BVxxx 两种写法都行")
     p.add_argument("--platform", default="bilibili")
     p.add_argument("--meta-only", action="store_true", help="只取元数据不抓内容")
+    p.add_argument("--queue", action="store_true",
+                   help="只看抓取队列（不抓）：前 N 条 + 为什么是它们 + 预估耗时")
+    p.add_argument("--order", default="empty",
+                   choices=["saved", "hot", "short", "empty", "value"],
+                   help="队列顺序（默认 empty=补空壳）")
+    p.add_argument("--limit", type=int, default=10, help="--queue 列几条（默认 10）")
     p.set_defaults(fn=cmd_fetch)
 
     p = sub.add_parser("import", help="导入已抓取的 raw.sqlite")
@@ -314,6 +323,15 @@ def main() -> int:
     p.add_argument("--no-index", action="store_true", help="只写块，不建向量索引")
     p.add_argument("--dry", action="store_true", help="只看时长/估算/依赖，不下载不转写")
     p.set_defaults(fn=cmd_asr)
+
+    p = sub.add_parser("gate",
+                       help="认识论晋升门：validated / provisional / reject（默认只读）")
+    p.add_argument("--tier", default="knowledge", help="看哪个档（默认 knowledge）")
+    p.add_argument("--apply", action="store_true",
+                   help="写库（还要 --yes）")
+    p.add_argument("--revert", metavar="BATCH", help="撤销某个批次（还要 --yes）")
+    p.add_argument("--yes", action="store_true", help="确认写库")
+    p.set_defaults(fn=cmd_gate)
 
     p = sub.add_parser("status",
                        help="统一状态视图：整体怎么样、下一步该做哪一件（复用 health/budget/harvest/gate）")

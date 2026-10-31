@@ -371,6 +371,43 @@ def step_index(verbose=False) -> dict:
         return {"error": f"{type(e).__name__}: {str(e)[:70]}"}
 
 
+def queue_preview(con, limit: int = 10, order: str = "empty") -> dict:
+    """抓取队列的**只读预览** —— 不改排序，只把「为什么是这几条」显示出来
+
+    ★ 为什么是预览而不是新队列（实测依据，2026-11-01）：
+      538 个空壳里，标题命中开放问题（agenda 判据 overlap>=2）的是 **0 条** ——
+      问题池 3 条讲的都是技术方向，而空壳标题里一个相关词都没有。
+      也就是说「按你关心的问题排抓取队列」在这批数据上零区分度；
+      而 value 序（已有的相关排序）自己就会报「候选全是空壳，标题不可信，先抓了再看」。
+      时长维度 empty 序已经做了（180~1800 秒优先 + 时长升序），
+      新增一个队列只会重复它。
+
+      真正的缺口是**可判断性**：empty 序挑出前 10 条，人看不出「为什么是它们」。
+      所以这里只把依据算出来显示，排序仍然只有 pick_queue 一处实现（单一真相源）。
+    """
+    rows = pick_queue(con, limit, order=order)
+    out = []
+    for r in rows:
+        uid = r["uid"]
+        nb = con.execute("SELECT COUNT(*) FROM content_block WHERE item_uid=?",
+                         (uid,)).fetchone()[0]
+        same_up = con.execute("""
+            SELECT COUNT(*) FROM item j WHERE j.author_uid=(
+              SELECT author_uid FROM item WHERE uid=?) AND j.uid<>?
+              AND EXISTS(SELECT 1 FROM content_block b WHERE b.item_uid=j.uid)
+            """, (uid, uid)).fetchone()[0]
+        dur = r["duration_sec"] or 0
+        out.append({
+            "uid": uid, "title": r["title"] or "", "duration_sec": dur,
+            "blocks": nb,
+            "in_band": 180 <= dur <= 1800,
+            "same_up": same_up,
+        })
+    return {"order": order, "items": out,
+            "n_queue": len(out),
+            "est_sec": round(len(out) * 20, 1)}
+
+
 def pick_queue(con, limit: int, order: str = "saved",
                respect_block: bool = True) -> list[dict]:
     """挑待提炼的条目（cache 且无 derived 记录）
