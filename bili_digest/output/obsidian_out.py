@@ -640,6 +640,21 @@ def write_moc(con: sqlite3.Connection, vault: str | Path, min_members: int = 3,
              "## 相关视频（%d）" % cnt, ""]
         for t, pid in members:
             L.append("- [[%s]]" % note_filename({"title": t, "item_id": pid})[:-3])
+        # 主题之间互链：共享成员 >= 3 的算「相关主题」。
+        # 没有这一层，42 个 MOC 就是 42 个互不相连的孤岛，Graph View 里
+        # 只能看到「视频 → 主题」的单层星形；有了它，主题之间也成网，
+        # 才是 GraphRAG 意义上的层次结构（实体 → 社区 → 上层社区）。
+        rel = con.execute(
+            "SELECT m2.topic, COUNT(*) c FROM topic_member m1 "
+            "JOIN topic_member m2 ON m2.item_uid = m1.item_uid "
+            "AND m2.topic != m1.topic WHERE m1.topic = ? "
+            "GROUP BY m2.topic HAVING c >= 3 ORDER BY c DESC LIMIT 6",
+            (topic,)).fetchall()
+        rel = [(t, c) for t, c in rel if t in topics]
+        if rel:
+            L += ["", "## 相关主题", ""]
+            L.append(" · ".join(f"[[{safe(t)}]]（共 {c}）" for t, c in rel))
+
         p = out / (safe(topic) + ".md")
         p.write_text("\n".join(L) + "\n", encoding="utf-8")
         written += 1
