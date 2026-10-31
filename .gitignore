@@ -107,3 +107,6 @@ _retest_*.json
 _reimport_all.py
 _stat_review.py
 _dist.py
+
+# 工作包账本（给子智能体看的内部文档，与 DEVELOPMENT.md 同类，不进公开仓库）
+AGENTS-PLAN.md
