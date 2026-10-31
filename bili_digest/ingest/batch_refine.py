@@ -233,6 +233,25 @@ def run(batch: int, cooldown: int, max_total: int = 0,
     print("  建索引…", refine.step_index())
     print(f"\n  ✓ 完成。本轮处理 {processed} 条，总用时 {(time.time()-t0)/60:.1f} 分钟")
 
+    # ── 自进化：收尾自查 ──
+    #
+    # MAPE 的最后一环是「触发」。此前 selfheal 要人想起来敲，闭环实际没闭上。
+    # 挂在批处理收尾是最自然的位置：刚写完一批数据，正是该检查一致性的时刻。
+    #
+    # 只出提示、不自动改。理由：批处理是无人值守的长任务，此时静默改数据
+    # （尤其重提炼这种覆盖性动作）风险太大。要不要自动修是产品决定，
+    # 不该由一个后台任务替用户做。
+    try:
+        from bili_digest.quality import selfheal as _sh
+        _acts = _sh.plan()
+        if _acts:
+            print("\n  ── 自查（发现 %d 项可自愈）──" % len(_acts))
+            for _x in _acts:
+                print("    · %-14s %s" % (_x["id"], _x["why"]))
+            print("    跑 kb selfheal 可自动修（零成本且可逆的那几条）")
+    except Exception:
+        pass
+
 
 def main():
     import argparse
