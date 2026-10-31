@@ -487,6 +487,14 @@ def cmd_search(a):
 
     gran = getattr(a, "granularity", "block")
 
+    # 观众反应（评论/弹幕）的开关：两个粒度此前默认不一致 —— block 含、
+    # item 排除，而 item 那个开关（include_audience_blocks）没暴露到 CLI。
+    # 统一成 --audience：不给就跟各自原默认，给了就覆盖。
+    # 注意必须在这里定义：item 粒度在 block 分支之前就 return 了。
+    _aud = getattr(a, "audience", None)
+    if _aud is None and getattr(a, "content_only", False):
+        _aud = "exclude"
+
     # ── 形式参数的合法性 ──
     # min > max 时 form_filter 会【静默返回空】—— 界面照常显示
     # 「形式 时长 10~5分」与「命中 0 条」，用户很容易读成「库里没有」。
@@ -543,6 +551,8 @@ def cmd_search(a):
             kw["time_field"] = a.time_field
         if getattr(a, "deep", False):
             print("  深查：改写查询中（每查询一次 LLM 调用）…")
+        if _aud == "include":
+            kw["include_audience_blocks"] = True
         hits = rv.retrieve(con, vi, a.query, granularity=gran, top_k=a.top_k,
                            mode=mode, model=model,
                            termify=getattr(a, "deep", None), **kw)
@@ -622,7 +632,7 @@ def cmd_search(a):
                 "insights", "audience", "seg_summary", "meta")
     if seg_mode:
         _kinds = ["subtitle_seg"]
-    elif getattr(a, "content_only", False):
+    elif _aud == "exclude":
         _kinds = list(_CONTENT)
     else:
         _kinds = a.kinds.split(",") if a.kinds else None
@@ -1494,7 +1504,10 @@ def main():
     p.add_argument("--uid", help="限定单个条目")
     p.add_argument("--kinds", help="限定内容块类型，逗号分隔")
     p.add_argument("--content-only", action="store_true",
-                   help="只返回内容本身（字幕段/摘要/要点/洞察），不混评论与弹幕")
+                   help="同 --audience exclude（只返回内容本身，不混评论与弹幕）")
+    p.add_argument("--audience", choices=["include", "exclude"],
+                   help="观众反应（评论/弹幕）：include 纳入、exclude 排除。"
+                        "不给则各粒度按原默认（block 含、item 排除）")
     p.add_argument("--since", help="起始时间：7d / 30d / last_week / 2026-01-01")
     p.add_argument("--until", help="结束时间，省略表示到现在")
     p.add_argument("--time-field", default="saved_at",
