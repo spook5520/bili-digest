@@ -83,11 +83,13 @@ CREATE TABLE IF NOT EXISTS gate_audit (
 
 
 def _ensure(con) -> None:
+    """只在 apply 时建审计表
+
+    ★ 不给 lifecycle 加 epistemic 列：那是【测量结果】，可重算；
+      tier 才是【状态】。两份真相就是零份真相 —— 状态存库、测量每次现算，
+      审计表只记「某时刻判过什么」，不承担当前状态。
+    """
     con.execute(_DDL_AUDIT)
-    cols = [r[1] for r in con.execute("PRAGMA table_info(lifecycle)")]
-    if "epistemic" not in cols:
-        # 可逆：revert 只把它写回 NULL，不删列（SQLite 删列要重建表）
-        con.execute("ALTER TABLE lifecycle ADD COLUMN epistemic TEXT")
     con.commit()
 
 
@@ -237,7 +239,7 @@ def apply(con, tier: str = "knowledge",
         if r["verdict"] not in verdicts:
             continue
         prev = con.execute(
-            "SELECT tier,epistemic,reason FROM lifecycle WHERE item_uid=?",
+            "SELECT tier,reason FROM lifecycle WHERE item_uid=?",
             (r["uid"],)).fetchone()
         from_tier = prev[0] if prev else None
         if r["verdict"] == "reject":
@@ -245,17 +247,17 @@ def apply(con, tier: str = "knowledge",
             axis, from_value, to_value = "tier", from_tier, to_tier
             reason = "；".join(f[2] for f in r["fails"] if f[1] == "hard")
         elif r["verdict"] == "provisional":
+            # 不改 tier：不可验证是认识论判断，不是经济判断。
+            # 只落审计 —— 状态仍只有 tier 一份，这里记的是「判过一次」。
             to_tier = from_tier
-            axis = "epistemic"
-            from_value = prev[1] if prev else None
+            axis = "verdict"
+            from_value = None
             to_value = "provisional"
             reason = "；".join(f[2] for f in r["fails"])
         else:
-            # validated 也写：不写的话 epistemic 只能区分「provisional」与
-            # 「未评估」，评估过并通过的状态不可读 —— 可观测性缺一块
             to_tier = from_tier
-            axis = "epistemic"
-            from_value = prev[1] if prev else None
+            axis = "verdict"
+            from_value = None
             to_value = "validated"
             reason = "过全部门"
         changed.append({"uid": r["uid"], "verdict": r["verdict"],
@@ -263,7 +265,7 @@ def apply(con, tier: str = "knowledge",
         if dry_run:
             continue
         metrics = dict(r["metrics"])
-        metrics["prev_reason"] = prev[2] if prev else None
+        metrics["prev_reason"] = prev[1] if prev else None
         con.execute(
             "INSERT INTO gate_audit(item_uid,axis,from_value,to_value,gate,"
             "reason,metrics,rule_version,batch,decided_at) "
@@ -272,10 +274,10 @@ def apply(con, tier: str = "knowledge",
              (r["fails"][0][0] if r["fails"] else "all"), reason,
              json.dumps(metrics, ensure_ascii=False), RULE_VERSION, batch,
              now_sec()))
-        con.execute("UPDATE lifecycle SET tier=?, epistemic=?, reason=? "
-                    "WHERE item_uid=?",
-                    (to_tier, (None if axis == "tier" else to_value),
-                     ("gate-" + RULE_VERSION + " " + reason)[:200], r["uid"]))
+        if axis == "tier":
+            con.execute("UPDATE lifecycle SET tier=?, reason=? WHERE item_uid=?",
+                        (to_tier, ("gate-" + RULE_VERSION + " " + reason)[:200],
+                         r["uid"]))
     if not dry_run:
         con.commit()
     return {"batch": batch, "changed": changed, "dry_run": dry_run,
@@ -307,9 +309,7 @@ def revert(con, batch: str) -> dict:
         if r[2] == "tier":
             con.execute("UPDATE lifecycle SET tier=? WHERE item_uid=?",
                         (r[3], r[1]))
-        else:
-            con.execute("UPDATE lifecycle SET epistemic=? WHERE item_uid=?",
-                        (r[3], r[1]))
+        # axis='verdict' 的记录不改状态，撤销只需标记 reverted_at
         con.execute("UPDATE gate_audit SET reverted_at=? WHERE id=?", (now, r[0]))
         done += 1
     con.commit()

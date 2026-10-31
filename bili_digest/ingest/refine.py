@@ -546,9 +546,26 @@ def refine(limit: int = 5, order: str = "saved", do_extract: bool = True,
           "extracted": 0, "promoted": 0, "discarded": 0, "failed": 0}
     th = throttle or FetchThrottle()
 
+    from bili_digest.quality import budget as _bg
+
     for i, r in enumerate(queue, 1):
         bvid, uid = r["item_id"], r["uid"]
         print(f"\n  [{i}/{len(queue)}] {bvid}  {str(r['title'])[:42]}")
+
+        # 自主动作预算 —— 链式动作（抓取 → 切段 → 索引）只在这个入口记一次账。
+        #
+        # 为什么拦入口而不是每个下游：下游没有独立的授权语义，它们只是同一次
+        # 动作的阶段；每段都扣会让额度随实现细节漂移 —— 同样抓 40 条，
+        # 切不切段、索引几次会得到不同成本，预算值就失去可比性。
+        # 下游该管的是「规模」（全量重建走 rebuilds 维度，由 selfheal 与
+        # kb index 各自的入口负责），不是「这次动作是否被授权」。
+        try:
+            _bg.check(con, actor="refine", step="refine:fetch",
+                      llm=1 if do_extract else 0)
+        except _bg.BudgetStop as e:
+            print(f"  [预算] 停在 {bvid}：{str(e).splitlines()[0]}")
+            st["blocked"] = str(e).splitlines()[0]
+            break
 
         # 0) 跨视频节流：bili_digest 内部只限速单视频内的请求，
         #    不加这一层会连续触发 412（实测第 4 个就开始失败）
@@ -598,6 +615,14 @@ def refine(limit: int = 5, order: str = "saved", do_extract: bool = True,
         con.commit()
         log_job(con, bili_uid(bvid), "refine", "ok", f"blocks={n_blocks}",
                 actor="refine", rows=n_blocks, reversible=True)
+
+    # 被预算拦下时，整条链都不该继续：抓取、切段、索引是同一次动作的三段，
+    # 只拦第一段而让后两段照跑，等于「停了」这件事没发生 —— 实测过这个失误：
+    # 拦住 fetch 之后，do_index 仍会把全库切段 + 建索引跑一遍。
+    if st.get("blocked"):
+        print("\n  [预算] 已停在抓取阶段：本轮不切段、不建索引、不重评")
+        con.close()
+        return st
 
     # 5) 全库重评 + 索引
     print()

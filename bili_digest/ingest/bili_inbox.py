@@ -314,11 +314,28 @@ def compose_reply(title: str, d: dict) -> str:
     return "\n".join(lines)[:REPLY_LIMIT]
 
 
-def _reply(cred: dict, m: dict, text: str, dry: bool, th) -> bool:
-    """统一回复入口 —— 私信走私信、@ 走评论，免得每处都写一遍分支"""
-    if m["kind"] == "dm":
-        return send_dm(cred, m["talker"], text, dry, th)
-    return reply_at(cred, m, text, dry, th)
+def _reply(con, cred: dict, m: dict, text: str, dry: bool, th) -> bool:
+    """统一回复入口 —— 私信走私信、@ 走评论，免得每处都写一遍分支
+
+    ★ 这里同时是【唯一的对外动作出口】，所以预算闸与记账都放在这一处，
+      不散到四个调用点（规则性：约束写成规则，不是每个调用点的 if）。
+
+      只对【真发】扣额度：演练不改外部状态，扣额度会让「先看一眼」
+      变成有成本的试探，人就不敢演练了 —— 而演练正是最该鼓励的动作。
+
+      reversible=False：发出去的消息撤不回来。账本要如实标这一条，
+      否则「可撤销」这个词会用在一个不可撤销的动作上。
+    """
+    from bili_digest.quality import budget as _bg
+    if not dry:
+        _bg.check(con, actor="inbox", step="inbox_reply", inbox=1)
+    sent = (send_dm(cred, m["talker"], text, dry, th) if m["kind"] == "dm"
+            else reply_at(cred, m, text, dry, th))
+    if not dry:
+        _bg.record(con, actor="inbox", step="inbox_reply",
+                   status="ok" if sent else "fail", rows=0, reversible=False,
+                   detail=f"{m['msg_id']} {m['kind']}")
+    return sent
 
 
 def summarize_existing(con, bvid: str) -> tuple:
@@ -595,7 +612,7 @@ def handle_once(con, cred: dict, dry: bool = True, verbose: bool = True,
                 if not pitems or not (0 <= i < len(pitems)):
                     text = ("没有可选的候选（或已过期）。\n\n"
                             "先发一句话让我检索，再回序号。")
-                    sent = _reply(cred, m, text, dry, th)
+                    sent = _reply(con, cred, m, text, dry, th)
                     record(con, m["msg_id"], m["kind"], m["talker"], None,
                            "dry" if dry else ("ok" if sent else "failed"), text)
                     st["ok"] += 1
@@ -613,7 +630,7 @@ def handle_once(con, cred: dict, dry: bool = True, verbose: bool = True,
                     fth.note(not err, err)
                 if not text:
                     text = "这条没能处理：%s" % err
-                sent = _reply(cred, m, text, dry, th)
+                sent = _reply(con, cred, m, text, dry, th)
                 record(con, m["msg_id"], m["kind"], m["talker"], bvid,
                        "dry" if dry else ("ok" if sent else "failed"), text)
                 st["ok"] += 1
@@ -654,7 +671,7 @@ def handle_once(con, cred: dict, dry: bool = True, verbose: bool = True,
                         text = "没找到可用素材：%s" % r.get("note", "")
                 except Exception as e:
                     text = "研究失败：%s: %s" % (type(e).__name__, str(e)[:60])
-                sent = _reply(cred, m, text, dry, th)
+                sent = _reply(con, cred, m, text, dry, th)
                 record(con, m["msg_id"], m["kind"], m["talker"], None,
                        "dry" if dry else ("ok" if sent else "failed"), text)
                 st["ok"] += 1
@@ -668,7 +685,7 @@ def handle_once(con, cred: dict, dry: bool = True, verbose: bool = True,
             text, items = search_reply(con, q)
             if items:
                 save_pending(con, m["talker"], q, items)
-            sent = _reply(cred, m, text, dry, th)
+            sent = _reply(con, cred, m, text, dry, th)
             record(con, m["msg_id"], m["kind"], m["talker"], None,
                    "dry" if dry else ("ok" if sent else "failed"), text)
             st["ok"] += 1
@@ -696,8 +713,7 @@ def handle_once(con, cred: dict, dry: bool = True, verbose: bool = True,
             if verbose:
                 print("    ✗ " + err)
             continue
-        sent = (send_dm(cred, m["talker"], text, dry, th) if m["kind"] == "dm"
-                else reply_at(cred, m, text, dry, th))
+        sent = _reply(con, cred, m, text, dry, th)
         record(con, m["msg_id"], m["kind"], m["talker"], bvid,
                "dry" if dry else ("ok" if sent else "failed"), text)
         st["ok"] += 1
