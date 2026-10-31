@@ -1241,6 +1241,19 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     # 所以它补的是 FTS 拿不到的召回，而不是重复 FTS 的工作。
     if kw_weight > 0:
         try:
+            # 边默认不物化（见 keywords.build 的 edges 参数，为省 76 MB 而改）。
+            # 没建边时 keywords.search 会返回空 —— 那会让这条融合路【静默失效】，
+            # 调用方只会看到「加了 kw_weight 却没变化」。显式说破。
+            _n_edges = con.execute(
+                "SELECT COUNT(*) FROM keyword_block").fetchone()[0]
+            if not _n_edges:
+                import sys as _sys
+                print("  [提示] kw_weight>0 但 keyword_block 为空 —— "
+                      "先跑 keywords --build --edges 物化边",
+                      file=_sys.stderr)
+        except sqlite3.OperationalError:
+            pass
+        try:
             from bili_digest.retrieve import keywords as _kw
             kw_hits = _kw.search(con, question, k=candidate_k)
             for rank, (bid, _s) in enumerate(kw_hits):

@@ -281,6 +281,9 @@ def main():
     import argparse
     ap = argparse.ArgumentParser(description="关键词二部图")
     ap.add_argument("--build", action="store_true")
+    ap.add_argument("--edges", action="store_true",
+                    help="同时物化 keyword_block 边（约 97 万行 / 45 MB，"
+                         "只在用 kw_weight 或 community 时需要）")
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("--search", help="试搜一个查询")
     ap.add_argument("--min-df", type=int, default=2)
@@ -292,7 +295,7 @@ def main():
     con.row_factory = __import__("sqlite3").Row
 
     if a.build:
-        r = build(con, min_df=a.min_df)
+        r = build(con, min_df=a.min_df, edges=a.edges)
         print(f"  {r}")
     if a.stats:
         stats(con)
