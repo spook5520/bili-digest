@@ -1050,9 +1050,28 @@ def main() -> int:
     # 原先串行：字幕 + 弹幕 + 评论 + 广告逐个等待，耗时是四者之和；
     # 它们的瓶颈都是网络往返，串行等于把延迟累加。
     # 注意：并发时各源的 verbose 输出会交错，所以统一在抓完后打印。
+    # ★ 专栏（cv 号）走另一条 API：它没有字幕轨，正文要从 /x/article/view 取。
+    #
+    # 此前 bili_shelf.sync_up_articles 只写 video/membership 表（标题、summary、
+    # 播放量），而正文抓取函数 fetch_article_text 写好了却零引用 —— 于是专栏进了库
+    # 但一个内容块都没有，检索里完全不可见（实测库里那条专栏块数为 0）。
+    #
+    # 接在这里而不是 sync 阶段：sync 只搬元数据、不该出网；正文属于「采集」，
+    # 与字幕/评论/弹幕同级，正好由 sources 控制。
+    _is_cv = str(bvid).lower().startswith("cv")
+    if _is_cv and "sub" in sources:
+        try:
+            from bili_digest.ingest import bili_shelf as _shelf
+            # 注意传 cred（dict）不是 ck（cookie 字符串）——
+            # fetch_article_text 走 request_json(cred=...)，与 fetch_subtitle 的
+            # 签名（ck: str）不同。这里传错过一次，TypeError 会在抓取时才暴露。
+            subs = _shelf.fetch_article_text(cred, str(bvid)[2:])
+        except Exception as e:
+            print(f"  [!] 专栏正文抓取失败: {type(e).__name__}: {str(e)[:60]}")
+
     jobs = {}
     with ThreadPoolExecutor(max_workers=4) as ex:
-        if "sub" in sources:
+        if "sub" in sources and not _is_cv:
             jobs["sub"] = ex.submit(fetch_subtitle, meta, ck, False)
         if "dm" in sources:
             jobs["dm"] = ex.submit(fetch_danmaku, meta, ck, False)
