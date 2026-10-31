@@ -635,9 +635,29 @@ def write_moc(con: sqlite3.Connection, vault: str | Path, min_members: int = 3,
             "ORDER BY i.saved_at DESC", (topic,)).fetchall()
         if not members:
             continue
+        # 速览：微软 GraphRAG 的 community report 是 Title/Summary/Rating/Findings
+        # 四段（靠 LLM 生成）。本项目不调 LLM，所以只做【能算出来的】那部分：
+        # 规模、时间跨度、高频标签、代表主题。这四项已经能让读者判断
+        # 「这批视频是什么、什么时候的、值不值得翻」。
+        # saved_at 存的是 Unix 时间戳，必须让 SQLite 转 —— 直接取会得到
+        # 1773019 这种数字，读者完全无法判断那是哪一年。
+        stat = con.execute(
+            "SELECT date(MIN(i.saved_at),'unixepoch','localtime') a, "
+            "date(MAX(i.saved_at),'unixepoch','localtime') b FROM topic_member m "
+            "JOIN item i ON i.uid=m.item_uid WHERE m.topic=?", (topic,)).fetchone()
+        tags = con.execute(
+            "SELECT t.name, COUNT(*) c FROM topic_member m "
+            "JOIN tag t ON t.item_uid=m.item_uid WHERE m.topic=? "
+            "GROUP BY t.name HAVING c >= 2 ORDER BY c DESC LIMIT 4", (topic,)).fetchall()
         L = ["---", "type: moc", "topic: %s" % yaml_escape(topic),
-             "members: %d" % cnt, "---", "", "# %s" % topic, "",
-             "## 相关视频（%d）" % cnt, ""]
+             "members: %d" % cnt, "---", "", "# %s" % topic, "", "## 速览", ""]
+        span = ""
+        if stat and stat[0] and stat[1]:
+            span = " · %s ~ %s" % (stat[0], stat[1])
+        L.append("**%d 条视频**%s" % (cnt, span))
+        if tags:
+            L.append("**高频标签**：" + " · ".join("%s(%d)" % (n, c) for n, c in tags))
+        L += ["", "## 相关视频（%d）" % cnt, ""]
         for t, pid in members:
             L.append("- [[%s]]" % note_filename({"title": t, "item_id": pid})[:-3])
         # 主题之间互链：共享成员 >= 3 的算「相关主题」。
