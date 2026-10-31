@@ -97,6 +97,9 @@ def note_filename(item: dict) -> str:
     title = (item.get("title") or "未命名").strip()
     title = re.sub(r'[\\/:*?"<>|]', "_", title)
     title = title.replace("[", "【").replace("]", "】")
+    # 控制字符必须清掉：NUL 会让 write_text 抛 ValueError: embedded null
+    # character。实测 1271 条里 1 条的 B站标题含 \x00（"…看\x00\x00简介"）。
+    title = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", title)
     title = re.sub(r"\s+", " ", title).strip()
     if len(title) > 80:
         title = title[:80].rstrip()
@@ -331,7 +334,13 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
             if not claim:
                 continue
             refs = []
-            for cid in (it.get("cites") or []) if isinstance(it, dict) else []:
+            # cites 有两种格式：[123] 或 [{'id':123,'quote':'…'}]（新格式带引文）。
+            # 直接 by_id.get(cid) 在新格式下变成 get(dict) →
+            # TypeError: unhashable type: 'dict' —— 实测 5/10 条导出直接失败。
+            # 走 cite_ids 归一化（项目里读取 cites 的唯一入口）。
+            from bili_digest.distill import extract as _ex2
+            _cs = (it.get("cites") or []) if isinstance(it, dict) else []
+            for cid in _ex2.cite_ids(_cs):
                 b = by_id.get(cid)
                 if b:
                     m, s = divmod(int(b["offset_sec"] or 0), 60)

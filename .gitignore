@@ -1,3 +1,6 @@
+# ── 导出的 Obsidian vault（1271 篇笔记，可随时重建）──
+_vault/
+
 # ── 构建产物 ──
 # pip install -e / build 会在源码树里生成这些，不该入库
 *.egg-info/
