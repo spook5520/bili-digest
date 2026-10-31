@@ -82,7 +82,7 @@ KB_LLM_KEY=<key>
 
 | 变量 | 默认 | 说明 |
 | :--- | :--- | :--- |
-| `KB_DATA_DIR` | 脚本目录 | 库 / 索引 / 模型 / 抓取产物 |
+| `KB_DATA_DIR` | 项目根 | 库 / 索引 / 模型 / 抓取产物 |
 | `KB_BILI_SESSDATA` | — | B站登录态 |
 | `KB_BILI_HIVE` | — | 客户端登录态文件（能拿到 DedeUserID） |
 | `KB_LLM_BASE` | `https://api.deepseek.com/v1` | LLM 端点 |
@@ -93,7 +93,7 @@ KB_LLM_KEY=<key>
 | `KB_HF_ENDPOINT` | `https://hf-mirror.com` | 模型下载镜像 |
 | `KB_AD_SERVER` | `https://bsbsb.top` | 广告段数据源，留空则跳过 |
 | `KB_VAULT` | 自动浅扫 | Obsidian vault 路径 |
-| `KB_CONTEXT_TARGET` | 脚本目录 `kb-context.md` | 提示词片段写入目标 |
+| `KB_CONTEXT_TARGET` | 项目根 `kb-context.md` | 提示词片段写入目标 |
 
 </details>
 
@@ -111,13 +111,15 @@ python -m bili_digest fetch BVTestExample --meta-only          # 只取元数据
 > ⚠️ `--meta-only` 只写 `item` 表（标题 / 时长 / 封面），**不产生任何内容块** ——
 > 这样建出来的条目检索不到，要等之后正常抓一次才有内容。
 
-`fetch` 是**单条 / 小批**工具：没有条数上限参数，也不带风控退避。要批量就交给 `python -m bili_digest.ingest.batch_refine` —— 它才是有退避、断点续跑、
-边抓边提炼的入口（见上一节）。
+`fetch` 是**单条 / 小批**工具：没有条数上限参数，也不带风控退避。
+要批量就交给 `python -m bili_digest.ingest.batch_refine` —— 它才是有退避、
+断点续跑、边抓边提炼的入口（见上一节）。
 
 素材选择（`meta` 元数据 · `sub` 字幕 · `dm` 弹幕 · `reply` 评论）在
-`python -m bili_digest.ingest.bili_digest` 层可用，但 `python -m bili_digest fetch` 只暴露「全抓 / 只抓元数据」两态；
-`batch_refine.py` 固定用 `meta,sub,reply` —— 不含弹幕，因为短视频常无字幕，而评论的信息密度比弹幕稳。
-触发风控（HTTP 412）时批处理自适应冷却，实测可连抓 60 条。
+`python -m bili_digest.ingest.fetcher` 层可用，但 `fetch` 子命令只暴露
+「全抓 / 只抓元数据」两态。`batch_refine` 固定用 `meta,sub,reply` —— 不含弹幕，
+因为短视频常无字幕，而评论的信息密度比弹幕稳。触发风控（HTTP 412）时批处理
+自适应冷却，实测可连抓 60 条以上。
 
 ### 提炼
 
@@ -248,7 +250,8 @@ python -m bili_digest.distill.quiz --due      # 只出到期的题
   "mcpServers": {
     "bili_kb": {
       "command": "python",
-      "args": ["D:/path/to/bili-digest/python -m bili_digest.mcp.server"]
+      "args": ["-m", "bili_digest.mcp.server"],
+      "cwd": "D:/path/to/bili-digest"
     }
   }
 }
