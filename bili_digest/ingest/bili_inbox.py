@@ -150,22 +150,6 @@ def record(con, msg_id, kind, talker, bvid, status, reply) -> None:
     con.commit()
 
 
-def parse_bvid(*texts) -> str | None:
-    """从消息文本 / 分享卡片里找 BV 号
-
-    两种来源都要认：
-      · 纯文本里直接写的链接或 BV 号
-      · 分享视频卡片（msg_type=7）的 content 里带 bvid/url
-    """
-    for t in texts:
-        if not t:
-            continue
-        m = BV_RE.search(str(t))
-        if m:
-            return m.group(1)
-    return None
-
-
 def parse_video_ref(*texts) -> tuple:
     """解析视频引用 —— 返回 ("bv", "BV…") / ("av", "123…") / (None, None)
 
