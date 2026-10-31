@@ -24,6 +24,7 @@ obsidian_out —— 把知识库条目输出为 Obsidian Markdown 笔记
 """
 
 import os as _os
+import re
 import sys as _sys
 
 # 分目录后要先挂【仓库根】才能 import 到 paths ——
@@ -177,8 +178,13 @@ def compute_budget(item: dict, blocks: list[dict]) -> dict:
     }
 
 
+# 采集/处理过程留下的标记，不是内容标签。放进 frontmatter 的 tags 会污染
+# Dataview 查询（实测 any_austin 35 次、字幕串轨已清理 9 次，都是批次或处理标记）。
+_TECH_TAG = re.compile(r"^(any_|kb_)|已清理|已修复|串轨|重建")
+
+
 def build_frontmatter(item: dict, budget: dict, tags: list[str],
-                      collections: list[str]) -> str:
+                      collections: list[str], topics: list = None) -> str:
     """生成 YAML frontmatter（键名固定，便于 Dataview 查询）"""
     lines = ["---"]
     lines.append(f"uid: {yaml_escape(item['uid'])}")
@@ -204,6 +210,11 @@ def build_frontmatter(item: dict, budget: dict, tags: list[str],
         lines.append("collections:")
         for c in collections:
             lines.append(f"  - {yaml_escape(c)}")
+    # 主题单列一个字段：正文里的 #标签 虽然 Obsidian 认，但不进 properties，
+    # Dataview 查 tags 时看不到它。要能按主题查询，必须写进 frontmatter。
+    if topics:
+        lines.append("topics:" + "".join(
+            "\n  - " + yaml_escape(t) for t in topics))
     if tags:
         lines.append("tags:")
         for t in tags:
@@ -244,7 +255,8 @@ def _collect_note_context(con: sqlite3.Connection, item_uid: str) -> dict:
         "SELECT id,kind,offset_sec,seq,text,author,weight FROM content_block "
         "WHERE item_uid=?", (item_uid,))]
     ctx["tags"] = [r[0] for r in con.execute(
-        "SELECT name FROM tag WHERE item_uid=?", (item_uid,))]
+        "SELECT name FROM tag WHERE item_uid=?", (item_uid,))
+        if not _TECH_TAG.search(r[0])]
     ctx["colls"] = [r[0] for r in con.execute(
         "SELECT c.name FROM collection c JOIN collection_member m "
         "ON m.collection_id=c.id WHERE m.item_uid=?", (item_uid,))]
@@ -375,7 +387,8 @@ def _append_top_comments(plan: list, blocks: list, limit: int = 5) -> None:
 def _render_note(ctx: dict, budget: dict, provided: dict,
                  plan: list, archive_dir: str = None) -> str:
     """把计划渲染成 Markdown（纯拼接，无业务判断）"""
-    fm = build_frontmatter(ctx["item"], budget, ctx["tags"], ctx["colls"])
+    fm = build_frontmatter(ctx["item"], budget, ctx["tags"], ctx["colls"],
+                          provided.get("topics"))
     L = [fm, "", f"# {ctx['item'].get('title') or '未命名'}"]
 
     vd = budget["visual_dependency"]
