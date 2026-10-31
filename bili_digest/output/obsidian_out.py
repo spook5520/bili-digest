@@ -286,6 +286,17 @@ def _collect_note_context(con: sqlite3.Connection, item_uid: str) -> dict:
             "SELECT topic FROM topic_member GROUP BY topic HAVING COUNT(*) >= 3")}
     except sqlite3.OperationalError:
         ctx["moc_topics"] = set()
+    # 同项目的新版：旧的那篇要在顶部标出来（见 output/supersede.py）
+    #
+    # ★ 在这里预算成 ready-to-render 的行，而不是在 _plan_sections 里现算 ——
+    #   那个函数没有 con（它是纯逻辑、可单测的），现算会 NameError，
+    #   而外面一层 except 会把它吞掉，表现为「功能静默不生效」。
+    try:
+        from bili_digest.output import supersede as _sp
+        _hit = _sp.find(con, item_uid)
+        ctx["supersede_lines"] = _sp.render_lines(con, _hit) if _hit else []
+    except Exception:
+        ctx["supersede_lines"] = []
     return ctx
 
 
@@ -317,6 +328,10 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
 
     # 复习段放在摘要之前：复习的第一步是「先别看下面」，所以它必须在所有
     # 给答案的段落之上。挪到文末就等于让人先把答案读完再自测 —— 那是无效复习。
+    # 旧版提示：放在元信息之后、复习之前 —— 读者一打开就知道自己看的是旧做法
+    if ctx.get("supersede_lines"):
+        plan.append((None, ctx["supersede_lines"], "raw"))
+
     if provided.get("review", True):
         from bili_digest.output import review_sheet as _rv
         rl = _rv.build_review_section(ctx, provided)
