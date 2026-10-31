@@ -290,8 +290,11 @@ def main() -> int:
 
     p = sub.add_parser("asr", help="按需转写：给无字幕条目补字幕（默认只转前 30 分钟）")
     p.add_argument("uid", nargs="?", help="条目 uid 或 BV 号")
+    p.add_argument("--queue", action="store_true",
+                   help="优先级队列：该先转哪几条（命中问题 > 有观众反应 > 只有标题）"
+                        "，附每条与合计的预估机时")
     p.add_argument("--list", action="store_true",
-                   help="列出「有内容但无字幕」的条目（按时长升序，便宜的先转）")
+                   help="列出「有内容但无字幕」的条目（纯按时长升序，不做相关性匹配）")
     p.add_argument("--limit", type=int, default=20, help="--list 列几条（默认 20）")
     p.add_argument("--model", default="small",
                    help="whisper 模型（tiny/base/small/medium；默认 small）")

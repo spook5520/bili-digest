@@ -329,8 +329,26 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
     total = con.execute("SELECT COUNT(*) FROM content_block").fetchone()[0]
     by_kind = {r[0]: r[1] for r in con.execute(
         "SELECT kind, COUNT(*) FROM content_block GROUP BY kind ORDER BY -COUNT(*)")}
+
+    # ★ 切段之后必须修引用 —— 这是 id 复用的直接后果。
+    #
+    # content_block.id 是 INTEGER PRIMARY KEY（无 AUTOINCREMENT），这里的做法是
+    # 「删旧段落块 → 插新段落块」，被删的号会被新块复用。于是 derived.cites 里
+    # 存的旧 block_id 指向了【别的块】—— 不是悬空，是错指。实测一次全量重建
+    # 波及 436 个条目 / 7151 条引用 / 803 个 derived 行。
+    #
+    # 修复代价 1.33 秒（全库实测），所以直接在这里做，不留给人记得跑。
+    # 不修的后果很隐蔽：笔记里的证据段看着有引用，其实指向别处；
+    # 曾有 2 条的时间戳是文本回查巧合命中的假值。
+    cites_fixed = 0
+    try:
+        from bili_digest.quality import fix_cites as _fc
+        cites_fixed = int(_fc.repair(con).get("cites_fixed") or 0)
+    except Exception as e:
+        print(f"  [!] 引用修复失败（不影响切段结果）：{type(e).__name__}: {str(e)[:50]}")
+
     con.close()
-    return {"segments": made, "items": n_items,
+    return {"segments": made, "items": n_items, "cites_fixed": cites_fixed,
             "params": {"pause": pause, "jump": jump,
                        "min_chars": min_chars, "max_chars": max_chars},
             "drop_lines": drop_lines, "incremental": incremental,

@@ -61,6 +61,9 @@ if sys.platform == "win32":
 
 # ── 内容块类型（新平台接入时在此登记，避免散落的字符串字面量）──
 KIND_SUBTITLE = "subtitle"      # 字幕 / 转写
+# 段落块：subtitle 切分后的产物，参与检索；原始行块在 drop_lines 后被删，
+# 所以派生物（derived.cites）的引用绝大多数落在它上面。
+KIND_SUBTITLE_SEG = "subtitle_seg"
 KIND_DANMAKU = "danmaku"        # 弹幕（B站特有，其他平台可为空）
 KIND_COMMENT = "comment"        # 评论 / 回复
 KIND_BODY = "body"              # 正文（图文/专栏/文章）

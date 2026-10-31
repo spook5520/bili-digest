@@ -22,6 +22,72 @@ def cmd_asr(a) -> None:
     try:
         av = A.available()
 
+        if a.queue:
+            max_sec = None if a.all else (a.max_minutes or 30) * 60
+            q = A.queue(con, limit=a.limit, max_sec=max_sec)
+            if not q["items"]:
+                print("  没有可转的条目（有内容但无字幕的都已经转过了）")
+                return
+            print("  ASR 队列 · 候选 %d 条 · 开放问题 %d 条（命中 %d 条）" % (
+                q["n"], q["questions"], q["matched"]))
+            print("  排序：命中问题 > 有观众反应 > 只有标题 > 短片(<120s，实测多无语音)；"
+                  "同档内按时长升序")
+            print()
+            print("   优先  条目                              限后/原始  预估    档  依据")
+            for i, x in enumerate(q["items"], 1):
+                if x["hits"]:
+                    _qid, _q, words = x["hits"][0]
+                    why = "#%d %s" % (_qid, "、".join(words))
+                elif x["tier"] == "P":
+                    why = "弹幕%d/评论%d" % (x["n_danmaku"], x["n_comment"])
+                else:
+                    why = "无观众反应"
+                label = (x["uid"].split(":")[-1] + " " + x["title"])[:34]
+                # 截断的条目把原始时长一并写出 —— 「只转前 30 分钟」这个决定
+                # 必须能看见被砍掉多少，否则「30m00s」看起来就像它本来这么长
+                span = "%dm%02ds" % (x["eff_sec"] // 60, x["eff_sec"] % 60)
+                if x["clipped"]:
+                    span += "/%dm" % (x["duration_sec"] // 60)
+                    span = span.ljust(10) + "*"
+                print("   %2d   %-34s %-10s %6.1fm  %s  %s" % (
+                    i, label, span, x["est_min"], x["tier"], why))
+            print()
+            if any(x["clipped"] for x in q["items"]):
+                print("  * 整条超过 %.0f 分钟：默认只转前 %.0f 分钟（预估按 30 分钟算）；"
+                      "整条转 kb asr <uid> --all" % (a.max_minutes, a.max_minutes))
+            print("  前 %d 条合计预估 %.1f 分钟机时（按 2.6x 实时、限长后的音频算）" % (
+                len(q["items"]), q["total_min"]))
+            print("  全部 %d 条：音频 %.1f 小时（限长前 %.1f 小时）→ 转写约 %.1f 小时机时"
+                  % (q["n"], q["audio_sec"] / 3600.0, q["audio_sec_raw"] / 3600.0,
+                     q["total_all_min"] / 60.0))
+            print("  这就是「批量跑一遍」的代价 —— 所以只排队不批量")
+            if q["over_clip"]:
+                print("  [!] 候选里有 %d 条超过 %.0f 分钟：默认只转前 %.0f 分钟；"
+                      "整条转用 --all" % (q["over_clip"], a.max_minutes, a.max_minutes))
+            print()
+            print("  建议先做这三条（判断依据跟着每条走）：")
+            for i, x in enumerate(q["items"][:3], 1):
+                parts = []
+                if x["hits"]:
+                    _qid, _q, words = x["hits"][0]
+                    parts.append("命中你登记的问题 #%d（%s）" % (_qid, "、".join(words)))
+                if x["tier"] == "P":
+                    parts.append("有观众反应（弹幕 %d / 评论 %d），不是无人看的空条"
+                                 % (x["n_danmaku"], x["n_comment"]))
+                elif x["tier"] == "M":
+                    parts.append("只有标题，转完信息量最少")
+                parts.append("限后 %ds，约 %.1f 分钟" % (x["eff_sec"], x["est_min"]))
+                print("    %d. %s" % (i, x["uid"]))
+                print("       %s" % "；".join(parts))
+            print("  依据：问题相关性用 agenda 的关键词重叠（泛词按 keyword.df>100 滤掉），"
+                  "档位看有无弹幕/评论，成本按 时长/2.6 折算。")
+            if q["questions"] < 5:
+                print("  注：问题池只有 %d 条，「命中问题」这一档的区分度就取决于你登记了多少；"
+                      "登记得少，队列会退化成「按时长升序」。" % q["questions"])
+            print("  下一步：kb asr %s（先转第一条），或 kb question --add 登记问题再跑 --queue"
+                  % (q["items"][0]["uid"].split(":")[-1],))
+            return
+
         if a.list:
             rows = A.candidates(con, limit=a.limit,
                                 hi=int((a.max_minutes or 30) * 60))

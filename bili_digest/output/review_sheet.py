@@ -288,8 +288,12 @@ def _anchors(ctx: dict, provided: dict, limit: int = 4, min_len: int = 10) -> li
             b = blocks.get(cid)
             if not q and b:
                 q = str(b.get("text") or "").strip()
-            if b is None and q:
-                b = _find_by_text(blist, q)
+            # 指针失效、或指到的块没有时间轴（评论 / 弹幕之外的派生物），
+            # 再按引文回查一次 —— 锚点的用处是跳回视频，没有时间戳等于没有
+            if (b is None or b.get("offset_sec") is None) and q:
+                nb = _find_by_text(blist, q)
+                if nb is not None:
+                    b = nb
             if len(q) < min_len or q in seen:
                 continue
             seen.add(q)

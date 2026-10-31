@@ -46,7 +46,7 @@ if sys.platform == "win32":
         pass
 
 from bili_digest.schema.core_schema import (KIND_COMMENT, KIND_DANMAKU, KIND_SUBTITLE,
-                         connect)
+                         KIND_SUBTITLE_SEG, connect)
 
 # ── 预算表：按时长分档给出笔记字数区间 ──
 # (时长上限秒, 笔记字数下限, 上限, 压缩比目标)
@@ -242,11 +242,19 @@ def _iso(ts) -> str:
 
 
 def fmt_loc(block: dict) -> str:
-    """证据定位串"""
+    """证据定位串
+
+    ★ subtitle_seg 必须算进来。段落块是切分后的主力块（drop_lines 之后原始
+      字幕行会被删），而一段引用绝大多数落在它上面 —— 只认 subtitle 的话，
+      修好引用之后证据段会大面积没有时间戳，等于「可回查」只回查了半截。
+      段落块的 offset_sec 是段首，精度到段（常 30~120 秒），所以标签用「段落」。
+    """
     kind = block["kind"]
-    if kind in (KIND_SUBTITLE, KIND_DANMAKU) and block.get("offset_sec") is not None:
+    if kind in (KIND_SUBTITLE, KIND_SUBTITLE_SEG, KIND_DANMAKU) \
+            and block.get("offset_sec") is not None:
         m, s = divmod(int(block["offset_sec"]), 60)
-        tag = "字幕" if kind == KIND_SUBTITLE else "弹幕"
+        tag = {KIND_SUBTITLE: "字幕", KIND_SUBTITLE_SEG: "段落",
+               KIND_DANMAKU: "弹幕"}.get(kind, "段落")
         return f"[{tag} {m:02d}:{s:02d}]"
     if kind == KIND_COMMENT:
         w = int(block.get("weight") or 0)
@@ -373,7 +381,7 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
         for i, bid in enumerate(ev_ids, 1):
             b = by_id.get(bid)
             if b:
-                lines.append(f"[{i}] {fmt_loc(b)} {b['text']}")
+                lines.append(f"[{i}] {fmt_loc(b)} {_clip(b['text'])}")
             else:
                 # 引用的块在库里已找不到 —— 此前是静默跳过，于是笔记看起来
                 # 「证据完整」而实际少了几条。成因见 seg_boundary：它重建段落块
@@ -408,6 +416,16 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
             plan.append(("相关笔记", lines, "h2"))
 
     return plan
+
+
+def _clip(text, limit: int = 240) -> str:
+    """证据正文截断
+
+    段落块（subtitle_seg）常 400~800 字，整段贴进「证据」等于在笔记里放第二份
+    正文，读者反而找不到重点。时间戳在，回原文即可 —— 这里只留能辨认的头部。
+    """
+    t = " ".join(str(text or "").split())
+    return t if len(t) <= limit else t[:limit].rstrip() + "……"
 
 
 def _append_top_comments(plan: list, blocks: list, limit: int = 5) -> None:

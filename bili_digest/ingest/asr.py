@@ -264,25 +264,108 @@ def _drop_asr_blocks(con, item_uid: str) -> int:
         (item_uid,))
 
 
-def index_headroom() -> int | None:
-    """向量索引还剩多少个空位（capacity - size）；不可判定时返回 None
+TIER_CN = {"Q": "命中问题", "P": "有观众反应", "M": "只有标题",
+           "S": "短片（实测多无语音）"}
 
-    ★ 为什么单条命令要关心这个（实测）：
-      usearch 的 capacity 是有限值，本库当前 capacity=158455、size=158449，
-      只剩 6 位。此时 add 新向量会【长时间不返回】—— 两次复现，每次 5 分钟
-      以上，进程 CPU 满载却没有任何进度输出，也不报错。
-      这不是 ASR 特有的问题：任何新增块走向量索引的路径都会撞上。
-      单条命令能做的是在动手前看一眼容量，装不下就明说 ——
-      块已经进了 FTS，全文那一路照样能检索，缺的只是向量那一路召回。
-      恢复向量检索要把索引重建（kb index --rebuild，全量约 20 分钟）。
+# 短片门槛：实测依据（9 条真实条目，同一模型同一台机器）
+#   16s 0段 · 20s 1段/1字 · 20s 0段 · 58s 0段 · 62s 0段 · 102s 0段
+#   117s 0段 · 124s 25段/521字 · 253s 135段/1362字
+# 即「短于 2 分钟」这一档 6/6 产出为 0~1 字，而 124s 那条正常。
+# 样本小（n=9），所以这只是一条【沉降规则】不是硬排除：短片仍留在队列里，
+# 只是排在最后并标明原因 —— 想转哪条仍可手动指定。
+SHORT_SEC = 120
+
+
+def queue(con, limit: int = 10, max_sec: float | None = DEFAULT_MAX_SEC,
+          min_overlap: int = 2) -> dict:
+    """该先转哪几条 —— 分档 + 成本，不用加权和
+
+    ★ 为什么分档而不是打分（加权和在这里没有可标定的数据）：
+      问题池只有 3 条、命中样本个位数，任何「相关性 0.6 + 时长 0.4」的权重
+      都是拍的。分档的每一档都能一句话说清，且排序结果可复现。
+      与 agenda 模块的判断一致：这一步只用来【排先后】，不承诺「转了就有用」。
+
+    排序（三档，同档内按限长后的预估耗时升序 —— 便宜的先做）：
+      Q  命中开放问题（agenda.match_content，overlap >= 2，泛词已滤）
+      P  无字幕但有弹幕/评论（partial：观众反应说明有人看）
+      M  只有标题和简介（meta_only：最后做，转完信息量也最少）
+
+    Q 档内部按命中数降序 —— 同时命中原问题的两个词比只命中一个更可能是同一话题。
+
+    每项都带 est_min（限长后的预估）与 clipped（是否被 30 分钟上限截断），
+    「该转多久」的答案跟着条目走，不在别处另算一套。
     """
+    from bili_digest.quality import agenda as ag
+
+    rows = candidates(con, limit=100000, lo=1, hi=10 ** 9)
+    uids = [r["uid"] for r in rows]
+    if not uids:
+        return {"items": [], "n": 0, "total_min": 0.0, "questions": 0,
+                "matched": 0, "max_sec": max_sec, "over_clip": 0}
+
+    # 真实时长与观众反应：都批量取，避免逐条 3 次 SQL（检索侧踩过这个坑）
+    real_dur, n_dm, n_cm = {}, {}, {}
+    for i in range(0, len(uids), 400):
+        part = uids[i:i + 400]
+        ph = ",".join("?" * len(part))
+        for uid, mx in con.execute(
+                "SELECT item_uid, MAX(offset_sec) FROM content_block "
+                "WHERE item_uid IN (%s) GROUP BY item_uid" % ph, part):
+            real_dur[uid] = mx or 0
+        for uid, kind, n in con.execute(
+                "SELECT item_uid, kind, COUNT(*) FROM content_block "
+                "WHERE item_uid IN (%s) AND kind IN ('danmaku','comment') "
+                "GROUP BY item_uid, kind" % ph, part):
+            (n_dm if kind == "danmaku" else n_cm)[uid] = n
+
     try:
-        from bili_digest.paths import VEC
-        from bili_digest.retrieve import rag_core as rc
-        idx = rc.VectorIndex(VEC).idx
-        return int(idx.capacity) - int(idx.size)
+        matches = ag.match_content(con, uids, min_overlap=min_overlap)
     except Exception:
-        return None
+        # 问题池缺表 / derived 缺表时降级为「没有匹配」——
+        # 队列是给人看优先级用的，不该因为这一步不可用就整条命令失败。
+        matches = []
+    hit = {}
+    for m in matches:
+        hit.setdefault(m["item_uid"], []).append(m)
+
+    items = []
+    for r in rows:
+        uid = r["uid"]
+        dur = float(real_dur.get(uid) or 0)
+        if dur < float(r["duration_sec"] or 0):
+            dur = float(r["duration_sec"] or 0)
+        eff = min(dur, max_sec) if max_sec else dur
+        qs = hit.get(uid, [])
+        has_aud = bool(n_dm.get(uid) or n_cm.get(uid))
+        tier = "Q" if qs else ("P" if has_aud else "M")
+        if tier != "Q" and dur < SHORT_SEC:
+            tier = "S"
+        items.append({
+            "uid": uid, "title": r["title"] or "", "duration_sec": int(dur),
+            "eff_sec": int(eff), "clipped": bool(max_sec and dur > max_sec),
+            "est_min": estimate(eff)["est_min"], "tier": tier,
+            "tier_cn": TIER_CN[tier], "n_q": len(qs),
+            "hits": [(x["qid"], x["question"], x["overlap"][:3]) for x in qs][:3],
+            "n_danmaku": int(n_dm.get(uid, 0)), "n_comment": int(n_cm.get(uid, 0)),
+        })
+
+    rank = {"Q": 0, "P": 1, "M": 2, "S": 3}
+    items.sort(key=lambda x: (rank[x["tier"]], -x["n_q"], x["est_min"], x["uid"]))
+    top = items[:max(1, int(limit))]
+    return {
+        "items": top,
+        "n": len(items),
+        "total_min": round(sum(x["est_min"] for x in top), 1),
+        "total_all_min": round(sum(x["est_min"] for x in items), 1),
+        # 音频总量两个口径：限长前（真实素材量）与限长后（实际要转的量）。
+        # 两者差得越多，说明限时长这条策略掐掉的越多 —— 这一项要能看见。
+        "audio_sec": sum(x["eff_sec"] for x in items),
+        "audio_sec_raw": sum(x["duration_sec"] for x in items),
+        "questions": len(ag.open_questions(con)),
+        "matched": len({m["item_uid"] for m in matches}),
+        "max_sec": max_sec,
+        "over_clip": sum(1 for x in items if x["clipped"]),
+    }
 
 
 def index_backlog(con) -> int:
@@ -463,7 +546,9 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
         f"（{tr['speed']:.1f}x 实时，模型加载 {tr['load_sec']:.1f}s）")
 
     if not tr["segments"]:
-        out["error"] = "转写没有产出任何语音段（可能是纯音乐/无人声）"
+        mark_empty(con, item_uid, model)
+        out["error"] = ("转写没有产出任何语音段（纯音乐/无人声）—— 已记入 "
+                        "item.extras.asr_empty_at，队列不再推荐它")
         if not keep_audio:
             _cleanup(c["path"], out)
         return out
@@ -485,37 +570,31 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
     out["write"] = {**w, "replaced": dropped}
 
     # ⑤ 索引
+    #
+    # ★ 这一步唯一要防的是【并发写索引】，不是容量：
+    #   实测 usearch 在 capacity 满时自己扩容（158455 → 262144），单条 add 0.0 秒；
+    #   而两个 bili_digest index 进程同时跑时，idx.add 会长时间不返回
+    #   （>5 分钟、CPU 满载、无报错），两边都没能 save。
+    #   所以别在批量抓取/建索引的同时跑单条 ASR。
     if index and w["blocks"]:
-        room = index_headroom()
-        # 判据用 <=（不是 <）：索引正好被填满时，下一次 add 就要扩容 ——
-        # 而实测扩容这一步会挂住，所以「刚好装得下」也要拒绝。
-        if room is not None and room <= w["blocks"]:
-            # 容量已满：实测 add 会长时间不返回（>5 分钟、CPU 满载、无报错），
-            # 所以宁可不做 —— 块已在 FTS 里，全文那一路照样能搜到。
-            log(f"  [4/4] 向量索引只剩 {room} 个空位，装不下本次 {w['blocks']} 块 —— "
-                f"跳过向量索引（块已进 FTS，全文仍可检索）")
-            log("        usearch 容量上限已到，实测此时 add 长时间不返回；"
-                "要恢复向量检索得重建索引：kb index --rebuild（全量约 20 分钟）")
-            out["index_skipped"] = {"headroom": room, "blocks": w["blocks"]}
-        else:
-            try:
-                stale = changed_ids(old, w.get("ids") or [], w.get("texts") or [])
-                if stale:
-                    log(f"        {len(stale)} 块文本变了（id 被复用），从索引剔除后重编码")
-                    reindex_blocks(stale, log=log)
-                elif old:
-                    log("        文本与上次一致，跳过重编码（向量仍然正确）")
-                backlog = index_backlog(con)
-                if backlog > max(50, 10 * w["blocks"]):
-                    log(f"        库里另有 {backlog} 块等着索引 —— build_vec 是全库增量"
-                        f"入口，会一并补上，可能几分钟（赶时间：--no-index）")
-                from bili_digest.tools import build_kb_index as bi
-                r = bi.build_vec(con, verbose=False, rebuild=False)
-                out["index"] = r
-                log(f"  [4/4] 增量索引 {r.get('indexed', 0)} 条 {r.get('seconds', 0):.1f}s")
-            except Exception as e:                   # 索引失败不该抹掉已写入的块
-                out["index_error"] = f"{type(e).__name__}: {str(e)[:120]}"
-                log(f"  [4/4] 索引失败：{out['index_error']}（块已写入，可手动 kb index）")
+        try:
+            stale = changed_ids(old, w.get("ids") or [], w.get("texts") or [])
+            if stale:
+                log(f"        {len(stale)} 块文本变了（id 被复用），从索引剔除后重编码")
+                reindex_blocks(stale, log=log)
+            elif old:
+                log("        文本与上次一致，跳过重编码（向量仍然正确）")
+            backlog = index_backlog(con)
+            if backlog > max(50, 10 * w["blocks"]):
+                log(f"        库里另有 {backlog} 块等着索引 —— build_vec 是全库增量"
+                    f"入口，会一并补上，可能几分钟（赶时间：--no-index）")
+            from bili_digest.tools import build_kb_index as bi
+            r = bi.build_vec(con, verbose=False, rebuild=False)
+            out["index"] = r
+            log(f"  [4/4] 增量索引 {r.get('indexed', 0)} 条 {r.get('seconds', 0):.1f}s")
+        except Exception as e:                   # 索引失败不该抹掉已写入的块
+            out["index_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+            log(f"  [4/4] 索引失败：{out['index_error']}（块已写入，可手动 kb index）")
     else:
         log("  [4/4] 跳过索引")
 
@@ -533,6 +612,25 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
     return out
 
 
+def mark_empty(con, item_uid: str, model: str) -> None:
+    """记下「这条转过、但没有语音」—— 否则下次队列还把它排在前面
+
+    实测：9 条真实条目里 6 条（16~117 秒）转写产出 0~1 字。
+    不记这一笔，队列每一轮都会把同一批空条目推上来，重复付下载 + 转写成本，
+    而界面上只看到「转写没有产出任何语音段」这一行。
+    记在 item.extras（不改表结构）：asr_empty_at / asr_empty_model。
+    真想再试就 --force（--force 不查这个标记，skeleton 里也没把它当字幕）。
+    """
+    try:
+        con.execute(
+            "UPDATE item SET extras = json_set(COALESCE(extras,'{}'), "
+            "'$.asr_empty_at', ?, '$.asr_empty_model', ?) WHERE uid=?",
+            (now_sec(), model, item_uid))
+        con.commit()
+    except Exception:
+        pass
+
+
 def _cleanup(wav: Path, out: dict) -> None:
     """删中间产物 —— 音频只是中转，留着白占空间"""
     try:
@@ -543,7 +641,7 @@ def _cleanup(wav: Path, out: dict) -> None:
         pass
 
 
-def candidates(con, limit: int = 30, lo: int = 15, hi: int = 1800) -> list[dict]:
+def candidates(con, limit: int = 30, lo: int = 1, hi: int = 1800) -> list[dict]:
     """「有内容但没字幕」的条目，按时长升序 —— 也就是「转起来最便宜的先来」
 
     为什么按时长升序而不是价值排序：ASR 的成本与时长线性，
@@ -555,6 +653,9 @@ def candidates(con, limit: int = 30, lo: int = 15, hi: int = 1800) -> list[dict]
         WHERE NOT EXISTS (SELECT 1 FROM content_block s WHERE s.item_uid = i.uid
                           AND s.kind IN ('subtitle','subtitle_seg')
                           AND json_extract(COALESCE(s.extras,'{}'),'$.producer') IS NOT 'asr')
+          -- 试过但无语音的条目直接排除：实测 9 条里 6 条是这样，
+          -- 不排除的话队列每轮都会把同一批空条目重新推上来。
+          AND json_extract(COALESCE(i.extras,'{}'),'$.asr_empty_at') IS NULL
         GROUP BY i.uid
         HAVING n > 0 AND i.duration_sec BETWEEN ? AND ?
         ORDER BY i.duration_sec
