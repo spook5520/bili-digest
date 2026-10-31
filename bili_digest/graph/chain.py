@@ -367,7 +367,7 @@ class Chain:
         return self.seen
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="从线索泛化展开")
     ap.add_argument("--seed", required=True, help="线索：BV号 / 关键词")
     ap.add_argument("--kind", default="video",

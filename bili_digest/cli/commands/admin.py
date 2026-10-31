@@ -35,7 +35,7 @@ DEFAULT_VEC = str(cs_paths.VEC)
 from bili_digest.cli.helpers import db_of, _as_uid
 
 
-def cmd_harvest(a):
+def cmd_harvest(a) -> None:
     """从产出结构反推缺口（选题 / 孤立笔记 / 批注覆盖）
 
     与 kb health 的分工：health 查「已抓的数据一致不一致」，
@@ -46,7 +46,7 @@ def cmd_harvest(a):
     for ln in _hv.render(_hv.gaps(con, thin_topic=a.thin)):
         print(ln)
 
-def cmd_bases(a):
+def cmd_bases(a) -> None:
     """生成 Obsidian Bases 视图（表格 + 图谱）
 
     与 kb moc 的分工：MOC 是【写死的导航页】（主题 → 成员，人读）；
@@ -58,7 +58,7 @@ def cmd_bases(a):
     print("  已写入 %s" % p)
     print("  表格视图 Obsidian 内置即可用；图谱视图需社区插件 Base Graph")
 
-def cmd_selfheal(a):
+def cmd_selfheal(a) -> None:
     """自愈：发现 → 动作 → 执行 → 验证（MAPE 的 Plan + Execute）
 
     为什么不并进 health：health 只读不写（秒级、随时可跑），自愈会改数据。
@@ -77,7 +77,7 @@ def cmd_selfheal(a):
     for ln in _sh.render(acts, results, ver):
         print(ln)
 
-def cmd_moc(a):
+def cmd_moc(a) -> None:
     """为主题生成 MOC 枢纽笔记（Obsidian Graph View 的星形中心）
 
     视频笔记之间互链形成的是「点对点」的网；真正的知识网络是
@@ -95,7 +95,7 @@ def cmd_moc(a):
         print("视频笔记的「主题」段会链到这些节点 —— 用 kb note 重新导出即可生效")
 
 
-def cmd_init(a):
+def cmd_init(a) -> None:
     con = db_of(a)
     mode = cs.ensure_fts(con)
     print(f"  已建库 {a.db}")
@@ -104,7 +104,7 @@ def cmd_init(a):
     con.close()
 
 
-def cmd_block(a):
+def cmd_block(a) -> None:
     con = db_of(a)
     if a.action == "add":
         cs.add_block_rule(con, a.kind, a.value, a.label, a.reason)
@@ -129,7 +129,7 @@ def cmd_block(a):
     con.close()
 
 
-def cmd_retier(a):
+def cmd_retier(a) -> None:
     con = db_of(a)
     r = lc.sweep(con, apply=a.apply)
     print(f"  扫描 {r['total']} 条")
@@ -143,7 +143,7 @@ def cmd_retier(a):
     con.close()
 
 
-def cmd_question(a):
+def cmd_question(a) -> None:
     """待验证问题的池子 —— 由 `kb.py synth --questions` 产出，人来标记已解决
 
     为什么该有独立入口（一次博弈论审视的结论）：
@@ -225,7 +225,7 @@ def cmd_question(a):
     con.close()
 
 
-def cmd_mark(a):
+def cmd_mark(a) -> None:
     """给条目打/去「重要」标记 —— marked 维度（权重 0.20）的写入路径"""
     from bili_digest.quality import lifecycle as lc
     con = db_of(a)
@@ -245,7 +245,7 @@ def cmd_mark(a):
     con.close()
 
 
-def cmd_pick(a):
+def cmd_pick(a) -> None:
     """记一次「采纳」—— 检索后哪条真的有用。
 
     这是本项目唯一的【真实反馈信号】：它同时说明「这条对」与
@@ -343,7 +343,7 @@ def cmd_pick(a):
     con.close()
 
 
-def cmd_note(a):
+def cmd_note(a) -> None:
     from bili_digest.output import obsidian_out as oo
     con = db_of(a)
     if a.list:
@@ -398,7 +398,7 @@ def cmd_note(a):
     con.close()
 
 
-def cmd_index(a):
+def cmd_index(a) -> None:
     con = db_of(a)
     # --rebuild：清空重建。
     #
@@ -438,7 +438,7 @@ def cmd_index(a):
     con.close()
 
 
-def cmd_adapter(a):
+def cmd_adapter(a) -> None:
     from bili_digest.adapters import adapters
     print("  已注册平台：")
     for name in adapters.ADAPTERS:
@@ -452,7 +452,7 @@ def cmd_adapter(a):
         print(f"    {name:<10} {state}")
 
 
-def cmd_blocksuggest(a):
+def cmd_blocksuggest(a) -> None:
     """屏蔽增强（block_plus.py）—— 逻辑与参数都委托，本函数只负责建连接"""
     from bili_digest.distill import block_plus as bp
     con = db_of(a)
@@ -463,7 +463,7 @@ def cmd_blocksuggest(a):
         con.close()
 
 
-def cmd_lateon(a):
+def cmd_lateon(a) -> None:
     """晚交互重排缓存：构建 / 查看状态
 
     只在被显式调用时才构建 —— 模型 1.25 GB，不能让它成为「默认要下」的东西。
@@ -490,7 +490,7 @@ def cmd_lateon(a):
         con.close()
 
 
-def cmd_weights(a):
+def cmd_weights(a) -> None:
     """源权重（source_weight.py）—— 逻辑委托"""
     from bili_digest.quality import source_weight as sw
     con = db_of(a)
@@ -501,7 +501,7 @@ def cmd_weights(a):
         con.close()
 
 
-def cmd_annotate(a):
+def cmd_annotate(a) -> None:
     """我的思考（annotate.py）—— 逻辑委托"""
     from bili_digest.distill import annotate as an
     con = db_of(a)

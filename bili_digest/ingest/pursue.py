@@ -105,7 +105,7 @@ def known_carriers(cand: dict) -> set:
     return out
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="一条龙：线索 → 发现 → 入库 → 提炼 → 建边")
     ap.add_argument("--seed", help="线索：BV 号")
     ap.add_argument("--keyword", help="线索：关键词")

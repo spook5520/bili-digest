@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS open_question (
 """
 
 
-def ensure_table(con):
+def ensure_table(con) -> None:
     con.executescript(DDL)
     con.commit()
 
@@ -283,7 +283,7 @@ def list_notes(con, limit: int = 20):
         print(f"             {r['text'][:100]}")
 
 
-def add_cli_args(p, *, with_db: bool = True):
+def add_cli_args(p, *, with_db: bool = True) -> None:
     """声明 CLI 参数；kb.py 复用此定义，保证两边一致"""
     if with_db:
         p.add_argument("--db", default=str(DB))
@@ -331,7 +331,7 @@ def run(a, con) -> dict:
     return {}
 
 
-def main(argv=None):
+def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="我的思考（批注双向同步）")
     add_cli_args(ap)

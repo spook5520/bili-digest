@@ -996,7 +996,7 @@ def build_digest(meta, subs, clean_subs, removed_subs, dm_c, rep_c, ads, sources
 
 
 # ─────────────────────────── 主流程 ───────────────────────────
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="B站视频多源整合摘要")
     ap.add_argument("target", help="BV 号 / av 号 / 完整 URL")
     ap.add_argument("--sources", default="meta,sub,dm,reply,ad",

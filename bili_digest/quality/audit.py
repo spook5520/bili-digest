@@ -26,7 +26,7 @@ HERE = Path(__file__).parent
 from bili_digest.paths import DB, VEC  # noqa: E402
 
 
-def main():
+def main() -> int:
     R = {}
     con = sqlite3.connect(str(DB))
     con.row_factory = sqlite3.Row

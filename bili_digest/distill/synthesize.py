@@ -57,7 +57,7 @@ CREATE INDEX IF NOT EXISTS idx_syn_kind ON synthesis(kind, created_at);
 """
 
 
-def ensure_table(con):
+def ensure_table(con) -> None:
     con.executescript(DDL)
     con.commit()
 
@@ -359,7 +359,7 @@ def show(con, kind: str = None, limit: int = 3):
         print(f"    {json.dumps(j, ensure_ascii=False, indent=2)[:900]}")
 
 
-def add_cli_args(p, *, with_db: bool = True):
+def add_cli_args(p, *, with_db: bool = True) -> None:
     """声明 CLI 参数；kb.py 复用此定义，保证两边一致"""
     if with_db:
         p.add_argument("--db", default=str(DB))
@@ -399,7 +399,7 @@ def run(a, con) -> dict:
     return out
 
 
-def main(argv=None):
+def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="反刍合成（综述/矛盾/问题/行动）")
     add_cli_args(ap)

@@ -35,7 +35,7 @@ DEFAULT_VEC = str(cs_paths.VEC)
 from bili_digest.cli.helpers import db_of
 
 
-def cmd_graph(a):
+def cmd_graph(a) -> None:
     """知识图谱边（graph.py）—— 逻辑委托"""
     from bili_digest.graph import graph as gp
     con = db_of(a)
@@ -67,7 +67,7 @@ def cmd_graph(a):
         con.close()
 
 
-def cmd_health(a):
+def cmd_health(a) -> None:
     """库健康总览（quality/health.py）
 
     为什么单列一个子命令：检查器此前分散在 check_index / doctor / kb_cov /
@@ -80,7 +80,7 @@ def cmd_health(a):
         print(ln)
 
 
-def cmd_stats(a):
+def cmd_stats(a) -> None:
     con = db_of(a)
     s = cs.stats(con)
     for k in ("items", "blocks", "collections", "members", "tags"):
@@ -125,7 +125,7 @@ def cmd_stats(a):
     con.close()
 
 
-def cmd_expand(a):
+def cmd_expand(a) -> None:
     """展开一个块的上下文（expand.py）—— 粗索引定位后回到细证据
 
     渲染走 expand.render —— 与 `python retrieve/expand.py` 共用一份实现，
@@ -141,7 +141,7 @@ def cmd_expand(a):
         con.close()
 
 
-def cmd_browse(a):
+def cmd_browse(a) -> None:
     """按主题浏览（browse.py）—— 匹配「收藏」这个动作的组织轴"""
     from bili_digest.retrieve import browse as _b
     con = db_of(a)
@@ -175,7 +175,7 @@ def cmd_browse(a):
         con.close()
 
 
-def cmd_weekly(a):
+def cmd_weekly(a) -> None:
     """每周简报（weekly.py）—— 把「该看什么」主动送到眼前"""
 
     from bili_digest.distill import weekly as _w
@@ -203,7 +203,7 @@ def cmd_weekly(a):
         con.close()
 
 
-def cmd_quiz(a):
+def cmd_quiz(a) -> None:
     """从库里出题（quiz.py）—— 主动回忆，治「看了就忘」"""
     from bili_digest.distill import quiz as _quiz
     con = db_of(a)
@@ -230,7 +230,7 @@ def cmd_quiz(a):
         con.close()
 
 
-def cmd_rot(a):
+def cmd_rot(a) -> None:
     """知识腐烂检查（rot.py）—— 哪些结论该用新资料复核"""
     from bili_digest.distill import rot as _rot
     con = db_of(a)
@@ -251,7 +251,7 @@ def cmd_rot(a):
         con.close()
 
 
-def cmd_highlights(a):
+def cmd_highlights(a) -> None:
     """高能时刻（highlights.py）—— 用弹幕密度找哪段值得看"""
     from bili_digest.distill import highlights as hl
     from bili_digest.paths import bili_uid
@@ -280,7 +280,7 @@ def cmd_highlights(a):
         con.close()
 
 
-def cmd_popularity(a):
+def cmd_popularity(a) -> None:
     """热度（popularity.py）—— 用播放/点赞/弹幕数排序
 
     两种形态，用途不同：
@@ -316,7 +316,7 @@ def cmd_popularity(a):
         con.close()
 
 
-def cmd_trends(a):
+def cmd_trends(a) -> None:
     """时间维度（trends.py）—— 热点 / UP 主时间线 / 沉寂 / 首发
 
     为什么单列一个子命令：这四类问题的形态都是「看一批 + 按时间排」，

@@ -728,7 +728,7 @@ def kb_popularity(item_uids: str, by: str = "play", top: int = 10) -> str:
         con.close()
 
 
-def main():
+def main() -> int:
     # 后台预热：DSH 首次调用工具时若现加载模型会等十几秒
     _warmup()
     server.run("stdio")

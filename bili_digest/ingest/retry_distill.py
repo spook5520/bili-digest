@@ -106,7 +106,7 @@ def classify_items(con) -> dict:
     return out
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="重提炼字幕可信的条目")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--apply", action="store_true")

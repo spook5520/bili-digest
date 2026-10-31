@@ -203,7 +203,7 @@ def first_mention(con, keyword: str, limit: int = 5) -> list:
              "date": _fmt_date(r[3])} for r in rows]
 
 
-def main():
+def main() -> int:
     import argparse
     from bili_digest import paths as _p
     _p.enable_utf8_stdout()

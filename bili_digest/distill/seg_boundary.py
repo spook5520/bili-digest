@@ -377,7 +377,7 @@ def preview(item_id: str, pause: float = DEFAULT_PAUSE,
         print(f"      {s['text'][:70]}")
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="按语义边界切字幕段")
     ap.add_argument("--build", action="store_true")

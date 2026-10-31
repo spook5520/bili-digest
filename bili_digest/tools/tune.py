@@ -53,7 +53,7 @@ def _evaluate(con, vi, rv, qs, metric):
     return sum(1.0 / r for r in ranks if r) / n      # mrr
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="交叉验证搜查询期参数")
     ap.add_argument("--folds", type=int, default=3)
     ap.add_argument("--n", type=int, default=240, help="最多用多少条查询")

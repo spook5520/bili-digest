@@ -517,7 +517,7 @@ def check(verbose: bool = True) -> dict:
     return report
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="索引一致性 + 数据完整性检查")
     ap.add_argument("--fix", action="store_true", help="索引不一致时自动重建")

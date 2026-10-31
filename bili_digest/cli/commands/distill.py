@@ -35,7 +35,7 @@ DEFAULT_VEC = str(cs_paths.VEC)
 from bili_digest.cli.helpers import db_of, _auto_index
 
 
-def cmd_derive(a):
+def cmd_derive(a) -> None:
     """LLM 提炼：摘要/要点/观众视角/主题/洞察（extract.py）"""
     from bili_digest.distill import extract as ex
     con = db_of(a)
@@ -92,7 +92,7 @@ def cmd_derive(a):
     con.close()
 
 
-def cmd_synth(a):
+def cmd_synth(a) -> None:
     """反刍合成（synthesize.py）—— 逻辑委托，本函数只负责建连接"""
     from bili_digest.distill import synthesize as sy
     con = db_of(a)

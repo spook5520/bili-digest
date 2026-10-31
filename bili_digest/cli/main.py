@@ -55,7 +55,7 @@ from bili_digest.cli.commands.inspect import cmd_graph, cmd_health, cmd_stats, c
 from bili_digest.cli.commands.admin import cmd_harvest, cmd_bases, cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(
         prog="kb", description="B站知识库（通用 schema，可扩展多平台）",
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)

@@ -189,7 +189,7 @@ def i6_idempotent(con, vi, n=10, seed=0):
     return {"name": "I6 幂等性", "ok": ok, "fail": fail,
             "rate": ok / max(ok + fail, 1), "fails": fails}
 
-def main():
+def main() -> int:
     import argparse
     from bili_digest import paths as _p
     _p.enable_utf8_stdout()

@@ -227,7 +227,7 @@ def search(con, vi, model, query: str, top_k: int = 8,
         out.append({"_dropped_partitions": dropped})
     return out[:top_k]
 
-def main():
+def main() -> int:
     import argparse
     import os
     os.environ.setdefault("HF_ENDPOINT", paths.HF_ENDPOINT)

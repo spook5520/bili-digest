@@ -56,7 +56,7 @@ def note(name: str, status: str, detail: str = "", fix: str = ""):
             print(f"        → {line.strip()}")
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="配置自检")
     ap.add_argument("--no-llm", action="store_true", help="跳过 LLM 连通性检查")
     a = ap.parse_args()

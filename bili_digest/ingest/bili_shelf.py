@@ -1014,7 +1014,7 @@ def do_stats() -> None:
 
 
 # ─────────────────────── 主流程 ───────────────────────
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="B站收藏夹同步 / 搜索 / AI 整理")
     sub = ap.add_subparsers(dest="cmd", required=True)
 

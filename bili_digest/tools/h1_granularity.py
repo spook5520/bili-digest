@@ -53,7 +53,7 @@ def _run(con, vi, qs, kinds, top_k=8):
             "tokens": int(chars / n * 0.7)}
 
 
-def main():
+def main() -> int:
     paths.enable_utf8_stdout()
     from bili_digest.retrieve import rag_core as rc
     from bili_digest.tools import rewrite_eval as rwe

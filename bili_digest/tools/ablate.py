@@ -154,7 +154,7 @@ def run(qs, label: str, top_k: int = 10, verbose: bool = True) -> dict:
     return {"rows": rows, "n": len(qs), "label": label}
 
 
-def main():
+def main() -> int:
     import argparse
     from bili_digest import paths as _p
     _p.enable_utf8_stdout()

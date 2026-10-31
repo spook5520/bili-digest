@@ -488,7 +488,7 @@ def apply(verbose: bool = True) -> dict:
     return r
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="统一内容概念：把派生物纳入内容块")
     ap.add_argument("--check", action="store_true", help="只检查（不改库）")

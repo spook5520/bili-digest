@@ -667,7 +667,7 @@ def _aggregate_by_topic(con, hits, top_k) -> list[dict]:
     return out[:top_k]
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="统一检索入口（按粒度）")
     ap.add_argument("query")

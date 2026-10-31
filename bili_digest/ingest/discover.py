@@ -249,7 +249,7 @@ def do_adopt(indices: list[int], data: dict, refine_after: bool = False,
     return r
 
 
-def add_cli_args(p, *, with_db: bool = True):
+def add_cli_args(p, *, with_db: bool = True) -> None:
     """声明 CLI 参数；kb.py 复用此定义，保证两边一致"""
     if with_db:
         p.add_argument("--db", default=str(DB))
@@ -361,7 +361,7 @@ def run(a, con=None) -> dict:
     return {}
 
 
-def main(argv=None):
+def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="搜索视频并自主添加到知识库")
     add_cli_args(ap)

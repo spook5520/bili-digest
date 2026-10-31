@@ -104,7 +104,7 @@ def compare(con, vec_index=None, questions=("Frida hook", "缓存淘汰")) -> di
     }
 
 
-def main():
+def main() -> int:
     import argparse
     from bili_digest import paths as _p
     _p.enable_utf8_stdout()

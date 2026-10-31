@@ -62,7 +62,7 @@ CREATE INDEX IF NOT EXISTS idx_edge_dst ON edge(dst, kind);
 """
 
 
-def ensure_table(con):
+def ensure_table(con) -> None:
     con.executescript(DDL)
     con.commit()
 
@@ -480,7 +480,7 @@ def stats(con) -> dict:
     return out
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="知识图谱边（图扩展）")
     ap.add_argument("--build", action="store_true")

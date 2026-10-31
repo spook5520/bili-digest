@@ -208,7 +208,7 @@ def apply(con, only, limit: int, cooldown: int, verbose=True) -> dict:
     return {"fetched": ok, "failed": fail}
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="补抓缺失的弹幕/评论/字幕")
     ap.add_argument("--check", action="store_true", help="只看缺多少")
     ap.add_argument("--apply", action="store_true", help="执行补抓")

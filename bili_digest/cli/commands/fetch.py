@@ -35,7 +35,7 @@ DEFAULT_VEC = str(cs_paths.VEC)
 from bili_digest.cli.helpers import db_of
 
 
-def cmd_fetch(a):
+def cmd_fetch(a) -> None:
     from bili_digest.adapters import adapters
     con = db_of(a)
     ad = adapters.get_adapter(a.platform)
@@ -51,7 +51,7 @@ def cmd_fetch(a):
     con.close()
 
 
-def cmd_import(a):
+def cmd_import(a) -> None:
     from bili_digest.adapters import adapters
     con = db_of(a)
     base = Path(a.digest)
@@ -85,7 +85,7 @@ def cmd_import(a):
     con.close()
 
 
-def cmd_discover(a):
+def cmd_discover(a) -> None:
     """搜索视频并采纳进知识库（discover.py）—— 逻辑委托"""
     from bili_digest.ingest import discover as dp
     con = db_of(a)
@@ -96,7 +96,7 @@ def cmd_discover(a):
         con.close()
 
 
-def cmd_refine(a):
+def cmd_refine(a) -> None:
     """提炼流水线：cache → knowledge（refine.py，参数单一来源）"""
     from bili_digest.ingest import refine as rf
     st = rf.run(a)

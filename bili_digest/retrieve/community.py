@@ -332,7 +332,7 @@ def stats(con, comm: dict, adj: dict, top: int = 15) -> dict:
     return {"n_comm": len(by_c), "communities": out}
 
 
-def ensure_table(con):
+def ensure_table(con) -> None:
     con.executescript("""
     CREATE TABLE IF NOT EXISTS community (
         item_uid  TEXT NOT NULL,
@@ -417,7 +417,7 @@ def export_moc(con, res: dict, vault: str, subdir: str = "B站",
     return n
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="图谱社区发现与 MOC 导出")
     ap.add_argument("--run", action="store_true", help="跑 Louvain 并落库")
     ap.add_argument("--moc", metavar="VAULT", help="导出 MOC 到 vault")

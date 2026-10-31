@@ -91,7 +91,7 @@ def probe(con, uid: str, meta_now: dict) -> dict:
     return {"grew": grew, "delta": delta, "before": before, "after": after}
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="检查素材增长并跑增量提炼")
     ap.add_argument("--apply", action="store_true", help="真的重抓与提炼")
     ap.add_argument("--limit", type=int, default=0)

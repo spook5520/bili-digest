@@ -108,7 +108,7 @@ _SOURCE_SCORER = _Scorer("source", [
 _NO_SCORE_DISCOUNT = 0.85   # 无 LLM 分时的折扣（避免未处理条目虚高）
 
 
-def ensure_table(con):
+def ensure_table(con) -> None:
     con.executescript(DDL)
     con.commit()
 
@@ -266,7 +266,7 @@ def show(con, order: str = "top", limit: int = 12, kind: str = None):
               f"{r['kind']}:{str(r['label'] or r['source_key'])[:26]}{manual}")
 
 
-def add_cli_args(p, *, with_db: bool = True):
+def add_cli_args(p, *, with_db: bool = True) -> None:
     """声明 CLI 参数；kb.py 复用此定义，保证两边一致"""
     if with_db:
         p.add_argument("--db", default=str(DB))
@@ -313,7 +313,7 @@ def run(a, con) -> dict:
     return {}
 
 
-def main(argv=None):
+def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="源权重（反馈淘汰）")
     add_cli_args(ap)

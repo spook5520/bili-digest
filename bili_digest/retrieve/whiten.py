@@ -183,7 +183,7 @@ def fit_from_index(vector_index, sample: int = 8000, verbose: bool = False,
     return Whitening().fit(np.vstack(vecs), verbose=verbose)
 
 
-def main():
+def main() -> int:
     import argparse
     from bili_digest import paths as _p
     _p.enable_utf8_stdout()

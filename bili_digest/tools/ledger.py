@@ -79,7 +79,7 @@ def record(direction: str, verdict: str = "无效", metric: str = "",  # noqa: D
     return True
 
 
-def main():
+def main() -> int:
     import argparse
     from bili_digest import paths as _p
     _p.enable_utf8_stdout()

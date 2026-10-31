@@ -156,7 +156,7 @@ def build_shared_tag(con) -> int:
     return len(pairs)
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="把 chain 发现的条目入库并建关系")
     ap.add_argument("--list", required=True, help="BV 号清单（一行一个）")
     ap.add_argument("--tag", default="any_austin", help="打的标签名")

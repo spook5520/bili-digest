@@ -74,7 +74,7 @@ def compare(base_rr: list, new_rr: list, names: list | None = None,
     return out
 
 
-def main():
+def main() -> int:
     import argparse
     from bili_digest import paths as _p
     _p.enable_utf8_stdout()

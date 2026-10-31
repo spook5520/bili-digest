@@ -58,7 +58,7 @@ if sys.platform == "win32":
 HERE = Path(__file__).parent
 
 
-def ensure_table(con):
+def ensure_table(con) -> None:
     con.execute("""
     CREATE TABLE IF NOT EXISTS query_log (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -122,7 +122,7 @@ def log_query(con, question: str, *, mode: str = None, granularity: str = None,
         pass
 
 
-def ensure_pick_table(con):
+def ensure_pick_table(con) -> None:
     """采纳记录表 —— 「检索后哪条真的有用」是唯一能把主观判断变可验证的信号
 
     为什么必须有它（控制论审视里查出的第一个可观测性缺口）：
@@ -341,7 +341,7 @@ def report(con, only_empty: bool = False, limit: int = 25, picks: bool = True):
                   "集中在一小段时间的多半是测试。")
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="检索的可观测性")
     ap.add_argument("--report", action="store_true")
     ap.add_argument("--empty", action="store_true", help="只看返回空的查询")

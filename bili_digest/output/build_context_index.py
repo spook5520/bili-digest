@@ -277,7 +277,7 @@ def check(target: Path = AGENTS_MD, verbose: bool = True) -> dict:
     return {"exists": True, "has_section": has}
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="生成知识库索引，写入宿主的自动加载点")
     ap.add_argument("--preview", action="store_true", help="只打印")

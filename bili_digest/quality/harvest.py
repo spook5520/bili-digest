@@ -148,7 +148,7 @@ def gaps(con, thin_topic: int = 5, min_empty_ratio: float = 0.5) -> list:
     #
     # 所以真正可修的是第三种：有内容、没提炼。那种才该 derive。
     try:
-        def _n(cond):
+        def _n(cond) -> int:
             return con.execute(
                 "SELECT COUNT(*) FROM item i WHERE " + cond).fetchone()[0]
         no_edge = ("NOT EXISTS(SELECT 1 FROM edge e WHERE e.src=i.uid OR e.dst=i.uid)")
@@ -251,7 +251,7 @@ def render(items: list) -> list:
     return L
 
 
-def main():
+def main() -> int:
     import argparse
     import sqlite3
     paths.enable_utf8_stdout()

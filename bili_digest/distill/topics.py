@@ -277,7 +277,7 @@ def prompt_hint(con, top_n: int = 40, context: str = None) -> str:
               "但如果确实有新概念，照常新增 —— 不要硬塞。）")
 
 
-def ensure_table(con):
+def ensure_table(con) -> None:
     """主题实体表：结构层的地基
 
     与 derived.topics 的区别：
@@ -449,7 +449,7 @@ def coherence_report(con, worst: int = 5, best: int = 5) -> dict:
     return out
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="主题词收敛与实体化")
     ap.add_argument("--report", action="store_true", help="只看现状")

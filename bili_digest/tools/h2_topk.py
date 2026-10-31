@@ -39,7 +39,7 @@ def _run(con, vi, qs, top_k):
             "tokens": int(chars / n * CH2TOK)}
 
 
-def main():
+def main() -> int:
     paths.enable_utf8_stdout()
     from bili_digest.tools import ablate
     from bili_digest.retrieve import rag_core as rc

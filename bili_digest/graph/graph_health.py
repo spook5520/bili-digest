@@ -117,7 +117,7 @@ def purge(con, min_blocks: int = 1, verbose: bool = True) -> dict:
     return {"purged_dangling": n_d, "purged_hollow": n_h}
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="图谱失效检查与清理")
     ap.add_argument("--purge", action="store_true")
     ap.add_argument("--strict", action="store_true",

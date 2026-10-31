@@ -271,7 +271,7 @@ def run(batch: int, cooldown: int, max_total: int = 0,
         pass
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="可断点续跑的批量提炼")
     ap.add_argument("--batch", type=int, default=DEFAULT_BATCH)

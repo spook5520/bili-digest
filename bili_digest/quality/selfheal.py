@@ -62,7 +62,7 @@ def plan(allow_llm: bool = False) -> list:
     st = _h.snapshot(full=False)
     acts = []
 
-    def add(aid, why, act, cost, reversible, auto):
+    def add(aid, why, act, cost, reversible, auto) -> None:
         acts.append({"id": aid, "why": why, "action": act, "cost": cost,
                      "reversible": reversible, "auto": auto})
 
@@ -186,7 +186,7 @@ def render(acts: list, results: list = None, ver: dict = None) -> list:
     return L
 
 
-def main():
+def main() -> int:
     import argparse
     paths.enable_utf8_stdout()
     ap = argparse.ArgumentParser(description="自愈：发现 → 动作 → 执行 → 验证")

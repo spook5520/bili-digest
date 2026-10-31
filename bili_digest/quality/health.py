@@ -35,7 +35,7 @@ from bili_digest import paths
 from bili_digest.paths import DB, VEC
 
 
-def _q(con, sql, args=()):
+def _q(con, sql, args=()) -> object:
     try:
         return con.execute(sql, args).fetchone()[0]
     except sqlite3.OperationalError:
@@ -187,7 +187,7 @@ def render(rows: dict) -> list:
     return lines
 
 
-def main():
+def main() -> int:
     import argparse
     paths.enable_utf8_stdout()
     ap = argparse.ArgumentParser(description="库健康总览：一致性 / 新鲜度 / 覆盖 / 失败记录")

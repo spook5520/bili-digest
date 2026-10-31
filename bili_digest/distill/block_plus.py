@@ -232,7 +232,7 @@ def filter_queue(con, rows: list) -> tuple[list, list]:
 
 
 # ───────────── CLI ─────────────
-def add_cli_args(p, *, with_db: bool = True):
+def add_cli_args(p, *, with_db: bool = True) -> None:
     """声明本模块的 CLI 参数
 
     kb.py 复用此函数，两边参数永远一致 —— 不要在 kb.py 里手写子集
@@ -306,7 +306,7 @@ def _print_suggestions(con, min_items: int) -> dict:
     return sug
 
 
-def main(argv=None):
+def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="屏蔽库增强")
     add_cli_args(ap)

@@ -97,7 +97,7 @@ def write(vault: str | Path, name: str = "B站视频.base") -> Path:
     return p
 
 
-def main():
+def main() -> int:
     import argparse
     paths.enable_utf8_stdout()
     ap = argparse.ArgumentParser(description="生成 Obsidian Bases 视图（表格 + 图谱）")

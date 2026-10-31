@@ -160,7 +160,7 @@ def parse_llm_json(raw: str, prompt: str = None, verbose: bool = False):
         return None
 
 
-def ensure_table(con):
+def ensure_table(con) -> None:
     con.executescript(DDL)
     con.commit()
 

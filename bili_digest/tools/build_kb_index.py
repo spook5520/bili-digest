@@ -213,7 +213,7 @@ def hybrid(con, q, topk=8, cand=None):
                      candidate_k=cand or rc.CANDIDATE_K)
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--dtype", default="f32", choices=["f32", "f16", "i8"])

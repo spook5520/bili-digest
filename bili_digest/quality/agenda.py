@@ -202,7 +202,7 @@ def render_suggest(items: list) -> list:
     L.append("    kb question --add \"…\"")
     return L
 
-def main():
+def main() -> int:
     import argparse
     import sqlite3
     paths.enable_utf8_stdout()

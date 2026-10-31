@@ -80,7 +80,7 @@ def _tok(text: str) -> list:
     return out
 
 
-def ensure_table(con):
+def ensure_table(con) -> None:
     con.executescript("""
     CREATE TABLE IF NOT EXISTS keyword (
         term     TEXT PRIMARY KEY,
@@ -277,7 +277,7 @@ def stats(con, top: int = 20) -> dict:
     return {"terms": n_term, "edges": n_edge}
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="关键词二部图")
     ap.add_argument("--build", action="store_true")

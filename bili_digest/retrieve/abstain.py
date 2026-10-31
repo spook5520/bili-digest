@@ -100,7 +100,7 @@ def confidence(con, query: str, k: int = 20) -> dict:
         return {"top1": None, "separation": None, "error": type(e).__name__}
 
 
-def main():
+def main() -> int:
     import argparse
     from bili_digest import paths as _p
     _p.enable_utf8_stdout()

@@ -236,7 +236,7 @@ def evaluate(name, encode_docs, encode_query, blocks, cases,
                           for kk, vv in d.items()} for k, d in by_kind.items()}}
 
 
-def main():
+def main() -> int:
     import argparse
     import os
     os.environ.setdefault("HF_ENDPOINT", paths.HF_ENDPOINT)

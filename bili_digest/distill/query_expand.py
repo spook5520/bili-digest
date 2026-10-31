@@ -176,7 +176,7 @@ def expand_query(con, query: str, max_expand: int = MAX_EXPAND,
     return {"query": q2, "added": added, "base": terms}
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="查询扩展（共现扩展）")
     ap.add_argument("query")
     ap.add_argument("--top-k", type=int, default=5)

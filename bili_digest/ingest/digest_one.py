@@ -156,7 +156,7 @@ def render(result: dict) -> None:
               f"→ 跑 python build_kb_index.py 后即可检索")
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="抓取并总结单个视频")
     ap.add_argument("bvid")

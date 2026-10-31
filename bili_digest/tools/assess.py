@@ -178,7 +178,7 @@ def annotate(res: dict) -> str:
     return "… 不太确定，仅供参考"
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="检索质量自评估")
     ap.add_argument("query")
     ap.add_argument("--top-k", type=int, default=8)

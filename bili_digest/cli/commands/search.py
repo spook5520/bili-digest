@@ -35,7 +35,7 @@ DEFAULT_VEC = str(cs_paths.VEC)
 from bili_digest.cli.helpers import db_of, _log_search
 
 
-def cmd_search(a):
+def cmd_search(a) -> None:
     con = db_of(a)
     from bili_digest.retrieve import temporal as tp
     import time as _t

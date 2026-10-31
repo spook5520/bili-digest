@@ -77,7 +77,7 @@ def report(hit_rate: float, k: int, n: int, label: str = "") -> dict:
     return out
 
 
-def main():
+def main() -> int:
     import argparse
     from bili_digest import paths as _p
     _p.enable_utf8_stdout()

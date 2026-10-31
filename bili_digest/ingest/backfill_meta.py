@@ -157,7 +157,7 @@ def apply(db: str, verbose: bool = True) -> dict:
     return {"updated": n, "tags_added": tagged}
 
 
-def main():
+def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="从 raw.sqlite 补回 item.extras 字段")
     ap.add_argument("--check", action="store_true")

@@ -85,7 +85,7 @@ def report(min_n: int = 15) -> dict:
             len_of[bid] = text or 0
     con.close()
 
-    def _len_bucket(r):
+    def _len_bucket(r) -> "str | None":
         n = len_of.get(r.get("block_id"))
         if n is None:
             return None
@@ -122,7 +122,7 @@ def render(res: dict, top: int = 6) -> list:
     return L
 
 
-def main():
+def main() -> int:
     import argparse
     paths.enable_utf8_stdout()
     ap = argparse.ArgumentParser(description="从负样本里挖失败模式")

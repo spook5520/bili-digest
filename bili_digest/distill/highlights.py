@@ -162,7 +162,7 @@ def worthwhile(con, uid: str, bucket_sec: int = 60) -> dict:
             "note": "弹幕密度说明「热闹」，不说明「好」—— 争议和翻车也会出峰"}
 
 
-def main():
+def main() -> int:
     import argparse
     from bili_digest import paths as _p
     _p.enable_utf8_stdout()

@@ -266,7 +266,7 @@ def render(res: dict, max_chars: int = 2600) -> str:
     return "\n".join(lines)[:max_chars]
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="跨块/跨条目的证据聚合")
     ap.add_argument("query")
     ap.add_argument("--mode", choices=("auto", "enumerate", "compare", "summarize"),
