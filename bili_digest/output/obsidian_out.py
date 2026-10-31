@@ -499,6 +499,31 @@ def collect_derived(con: sqlite3.Connection, item_uid: str) -> dict:
     return d
 
 
+def _merge_user_notes(old: str, new: str) -> str:
+    """保留旧文件里用户手写的内容（「我的思考」callout 下）
+
+    为什么必须有这一步：write_note 是覆盖写。批量重导时（比如改了渲染格式、
+    或者修好了双链），用户在这些笔记里写的判断 / 疑问 / 待办会被无声地冲掉 ——
+    而这恰恰是 Obsidian 侧最有价值的产出（LLM 生成的部分随时能重建，手写的不能）。
+
+    只认「我的思考」这一处：它是本工具唯一留给用户的区域，其余段落都是派生的。
+    """
+    import re as _re
+    if not old:
+        return new
+    pat = ("^" + _re.escape("> [!note]- 我的思考") + _re.escape(chr(10))
+           + "((?:> .*" + _re.escape(chr(10)) + ")*)")
+    m = _re.search(pat, old, _re.M)
+    if not m:
+        return new
+    body = m.group(1).rstrip(chr(10))
+    if not body.strip() or body.strip() == "> 写你的判断、疑问、待办":
+        return new
+    old_head = "> [!note]- 我的思考" + chr(10) + "> 写你的判断、疑问、待办"
+    new_head = "> [!note]- 我的思考" + chr(10) + body
+    return new.replace(old_head, new_head, 1)
+
+
 def write_note(con: sqlite3.Connection, item_uid: str, vault: str | Path,
                subdir: str = "B站", **kw) -> Path:
     """把笔记写进 Obsidian vault"""
@@ -513,6 +538,12 @@ def write_note(con: sqlite3.Connection, item_uid: str, vault: str | Path,
 
     text, budget = build_note(con, item_uid, **kw)
     path = outdir / note_filename({"title": row["title"], "item_id": row["item_id"]})
+    # 已有文件时先合并用户手写内容，再覆盖
+    if path.exists():
+        try:
+            text = _merge_user_notes(path.read_text(encoding="utf-8"), text)
+        except OSError:
+            pass
     path.write_text(text, encoding="utf-8")
     return path
 
