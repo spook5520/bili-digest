@@ -363,7 +363,9 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
         lines = []
         for group, names in provided["related"].items():
             if names:
-                lines.append(f"**{group}**：" + " ".join(f"[[{n}]]" for n in names[:8]))
+                # 限 5 个：同标签只是最弱的一种关联，8 个里大半是「都打了同一个
+                # 宽泛标签」的笔记，链接多了反而稀释「相关」的含义。
+                lines.append(f"**{group}**：" + " ".join(f"[[{n}]]" for n in names[:5]))
                 lines.append("")
         if lines:
             plan.append(("相关笔记", lines, "h2"))
@@ -406,7 +408,10 @@ def _render_note(ctx: dict, budget: dict, provided: dict,
         from bili_digest.distill import annotate as _an
         L.append(_an.render_section(ctx["item"]["uid"]))
     except Exception:
-        L += ["", "## 我的思考", "", "<!-- 写你的判断、疑问、待办 -->"]
+        # 用可折叠 callout 而不是「## 标题 + HTML 注释」：
+        # HTML 注释在 Obsidian 的阅读模式里完全不显示，用户看不到「这里可以写」，
+        # 而标题却占着一行。callout 在编辑与阅读两种模式下都可见，还能折叠收起。
+        L += ["", "> [!note]- 我的思考", "> 写你的判断、疑问、待办"]
 
     # 写后验收指标（对齐 bili-note 的 score 环节）
     L += ["", "---", ""]
