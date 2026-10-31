@@ -110,3 +110,6 @@ _dist.py
 
 # 工作包账本（给子智能体看的内部文档，与 DEVELOPMENT.md 同类，不进公开仓库）
 AGENTS-PLAN.md
+
+# B2 版本的中间产物（含库内真实标题）
+_ver_*.json
