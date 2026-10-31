@@ -35,6 +35,17 @@ DEFAULT_VEC = str(cs_paths.VEC)
 from bili_digest.cli.helpers import db_of, _as_uid
 
 
+def cmd_harvest(a):
+    """从产出结构反推缺口（选题 / 孤立笔记 / 批注覆盖）
+
+    与 kb health 的分工：health 查「已抓的数据一致不一致」，
+    harvest 查「这个知识库的形状对不对」—— 后者只有产出侧看得见。
+    """
+    from bili_digest.quality import harvest as _hv
+    con = db_of(a)
+    for ln in _hv.render(_hv.gaps(con, thin_topic=a.thin)):
+        print(ln)
+
 def cmd_bases(a):
     """生成 Obsidian Bases 视图（表格 + 图谱）
 

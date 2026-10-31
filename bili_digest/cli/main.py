@@ -52,7 +52,7 @@ from bili_digest.cli.commands.search import cmd_search
 from bili_digest.cli.commands.fetch import cmd_fetch, cmd_import, cmd_discover, cmd_refine
 from bili_digest.cli.commands.distill import cmd_derive, cmd_synth
 from bili_digest.cli.commands.inspect import cmd_graph, cmd_health, cmd_stats, cmd_expand, cmd_browse, cmd_weekly, cmd_quiz, cmd_rot, cmd_highlights, cmd_popularity, cmd_trends
-from bili_digest.cli.commands.admin import cmd_bases, cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
+from bili_digest.cli.commands.admin import cmd_harvest, cmd_bases, cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
 
 
 def main():
@@ -287,6 +287,10 @@ def main():
     p.add_argument("--check", action="store_true",
                    help="跑完整的索引一致性检查（多 4 秒；深度检查用 python -m bili_digest.quality.check_index）")
     p.set_defaults(fn=cmd_stats)
+
+    p = sub.add_parser("harvest", help="从产出结构反推缺口（该补哪些主题）")
+    p.add_argument("--thin", type=int, default=5, help="主题少于几条算「差一点成型」（默认 5）")
+    p.set_defaults(fn=cmd_harvest)
 
     p = sub.add_parser("bases", help="生成 Obsidian Bases 视图（表格 + 图谱）")
     p.add_argument("--vault", required=True, help="Obsidian vault 路径")
