@@ -159,6 +159,20 @@ def cmd_question(a):
     from bili_digest.distill import annotate
     annotate.ensure_table(con)
 
+    if getattr(a, "from_log", False):
+        # ★ 问题池的第三个来源：人反复在问什么。
+        #
+        # 前两个来源都有局限：人手想（想不全）、LLM 从已有材料推（问不出
+        # 「我该抓什么」，因为它只看得见已抓到的）。而 query_log 里躺着
+        # 真实的使用痕迹 —— 实测 140 次查询里「安卓逆向 hook」问了 35 次、
+        # 「Frida」14 次、「Frida hook 怎么用」13 次。
+        from bili_digest.quality import agenda as _ag
+        items = _ag.suggest_from_log(con, min_times=getattr(a, "min_times", 3))
+        for ln in _ag.render_suggest(items):
+            print(ln)
+        con.close()
+        return
+
     if getattr(a, "add", None):
         # ★ 手动登记长期问题 —— 这是「输出决定输入」的入口。
         #

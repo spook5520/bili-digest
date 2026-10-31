@@ -31,6 +31,16 @@ from bili_digest import paths
 from bili_digest.paths import DB
 
 
+# 泛词表（与 match_content / suggest_from_log 共用一套，避免两处漂移）
+_STOP = {
+    "问题", "回答", "答案", "视频", "教程", "内容", "方法", "介绍", "分享",
+    "什么", "怎么", "如何", "可以", "需要", "一个", "这个", "那个", "自己",
+    "我们", "他们", "大家", "东西", "情况", "时候", "地方", "部分", "方面",
+    "使用", "进行", "通过", "以及", "而且", "但是", "因为", "所以", "如果",
+    "检索", "搜索", "查询",
+}
+
+
 def _tokens(text: str) -> set:
     try:
         from bili_digest.schema.core_schema import has_jieba, _tokenizer
@@ -73,13 +83,7 @@ def match_content(con, item_uids: list, min_overlap: int = 2) -> list:
     #     不在 keyword 表里，"问题""视频"这类词查不到 df，只能靠词表兜住。
     #   实测：只做 ① 时「回答」仍能凑够 min_overlap=2（另一词是「问题」），
     #   于是问题「怎么把 B站收藏变成能回答问题的语料」匹配到了《MC 快捷交换模组》。
-    STOP = {
-        "问题", "回答", "答案", "视频", "教程", "内容", "方法", "介绍", "分享",
-        "什么", "怎么", "如何", "可以", "需要", "一个", "这个", "那个", "自己",
-        "我们", "他们", "大家", "东西", "情况", "时候", "地方", "部分", "方面",
-        "使用", "进行", "通过", "以及", "而且", "但是", "因为", "所以", "如果",
-    }
-    generic = set(STOP)
+    generic = set(_STOP)
     try:
         generic |= {r[0] for r in con.execute(
             "SELECT term FROM keyword WHERE df > 100")}
@@ -132,6 +136,71 @@ def render(matches: list, limit: int = 5) -> list:
             break
     return L
 
+
+
+
+def _content_tokens(con, text: str) -> set:
+    """去掉泛词后的实词集合（与 match_content 同一套门槛）"""
+    generic = set(_STOP)
+    try:
+        generic |= {r[0] for r in con.execute(
+            "SELECT term FROM keyword WHERE df > 100")}
+    except Exception:
+        pass
+    return {w for w in _tokens(text) if w not in generic}
+
+
+def suggest_from_log(con, min_times: int = 3, limit: int = 10) -> list:
+    """从查询日志里找「反复问的问题」—— 用户的真实兴趣在这里，不在问题池里
+
+    为什么需要：query_log 记了 140 次查询、40 个不同问题，重复最多的是
+    「安卓逆向 hook」35 次、「Frida」14 次、「Frida hook 怎么用」13 次 ——
+    用户的真实关注点清清楚楚写在日志里。但问题池里只有 2 条（都是我手工登记的），
+    系统从没从使用记录里学过任何东西。
+
+    **这是「输出决定输入」缺的那一环**：问题不该只靠人想，也不该只靠 LLM 从
+    已有材料里推（那样问不出「我该抓什么」）—— 还有第三个来源：**人反复在问什么**。
+
+    判据 min_times=3：问一次可能是偶然（比如我测试时连敲的「检索」18 次），
+    问三次以上才说明是持续关注。
+    """
+    try:
+        rows = con.execute(
+            "SELECT question, COUNT(*) c FROM query_log "
+            "WHERE question IS NOT NULL AND LENGTH(TRIM(question)) >= 2 "
+            "GROUP BY question HAVING c >= ? ORDER BY c DESC LIMIT ?",
+            (min_times, limit)).fetchall()
+    except Exception:
+        return []
+    existing = set()
+    try:
+        existing = {r[0] for r in con.execute(
+            "SELECT question FROM open_question")}
+    except Exception:
+        pass
+
+    # 滤掉「纯泛词的查询」—— 实测日志里「检索」出现 18 次，全是我自己测试时
+    # 连敲的，没有任何信息量。判据：去掉泛词后一个实词都不剩的，不算问题。
+    out = []
+    for q, c in rows:
+        core = _content_tokens(con, q)
+        if not core:
+            continue
+        out.append({"q": q, "n": c, "in_pool": q in existing})
+    return out
+
+
+def render_suggest(items: list) -> list:
+    if not items:
+        return ["  没有反复出现的问题（阈值 3 次）"]
+    L = ["", "  ── 你反复在问的（来自 query_log）─────────", ""]
+    for x in items:
+        mark = "（已在问题池）" if x["in_pool"] else ""
+        L.append("  %2d 次  %s%s" % (x["n"], x["q"][:50], mark))
+    L.append("")
+    L.append("  把这些登记成长期问题，抓取就会按它们排优先级：")
+    L.append("    kb question --add \"…\"")
+    return L
 
 def main():
     import argparse
