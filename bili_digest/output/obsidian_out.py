@@ -426,13 +426,21 @@ def _render_note(ctx: dict, budget: dict, provided: dict,
         L += lines
 
     # 我的思考：人写的批注，自动流程永不覆盖（存在 annotation 表）
+    _sec = ""
     try:
         from bili_digest.distill import annotate as _an
-        L.append(_an.render_section(ctx["item"]["uid"]))
+        _sec = (_an.render_section(ctx["item"]["uid"]) or "").strip()
     except Exception:
-        # 用可折叠 callout 而不是「## 标题 + HTML 注释」：
-        # HTML 注释在 Obsidian 的阅读模式里完全不显示，用户看不到「这里可以写」，
-        # 而标题却占着一行。callout 在编辑与阅读两种模式下都可见，还能折叠收起。
+        _sec = ""
+    if _sec:
+        L.append(_sec)
+    else:
+        # 没有批注时【也要】留出可写区。
+        # 此前是 render_section 成功后就直接 append 返回值，而它在无批注时返回空串 ——
+        # 于是空壳条目（592 条，没有任何内容块）导出的笔记里根本没有「我的思考」，
+        # 用户打开一篇空笔记想记点什么，连个落笔的地方都没有。
+        # 用可折叠 callout 而不是「## 标题 + HTML 注释」：HTML 注释在 Obsidian 的
+        # 阅读模式里完全不显示，而标题却占着一行。
         L += ["", "> [!note]- 我的思考", "> 写你的判断、疑问、待办"]
 
     # 写后验收指标（对齐 bili-note 的 score 环节）
