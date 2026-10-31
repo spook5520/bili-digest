@@ -234,11 +234,16 @@ CREATE INDEX IF NOT EXISTS idx_bl_kind ON blocklist(kind);
 -- 抓取/索引任务日志：断点续传与可观测性
 CREATE TABLE IF NOT EXISTS job_log (
     id         INTEGER PRIMARY KEY,
-    scope      TEXT,                -- 如 folder:3177807922
-    step       TEXT,                -- fetch / index / summarize
-    status     TEXT,                -- ok / skip / fail
+    scope      TEXT,                -- 如 folder:3177807922 / item uid / '*'
+    step       TEXT,                -- fetch / refine / index / asr / selfheal …
+    status     TEXT,                -- ok / skip / fail / blocked / running
     detail     TEXT,
-    ts         INTEGER
+    ts         INTEGER,
+    -- 自主动作账本的四个维度（2026-11-01 加）：
+    actor      TEXT,                -- 谁触发：cli / batch / inbox / selfheal / asr / graph …
+    rows       INTEGER,             -- 这次改了多少行（块/条目/边）
+    seconds    REAL,                -- 花了多久
+    reversible INTEGER              -- 1 可撤销（有备份/可重建） 0 不可
 );
 CREATE INDEX IF NOT EXISTS idx_job_scope ON job_log(scope, step);
 
@@ -858,9 +863,36 @@ def is_blocked(con_or_rules, *, item_id: str = None, author_uid: str = None,
 
 
 def log_job(con: sqlite3.Connection, scope: str, step: str,
-            status: str, detail: str = None) -> None:
-    con.execute("INSERT INTO job_log(scope,step,status,detail,ts) VALUES(?,?,?,?,?)",
-                (scope, step, status, detail, now_sec()))
+            status: str, detail: str = None, actor: str = None,
+            rows: int = None, seconds: float = None,
+            reversible: bool = None) -> None:
+    """记一行动作日志 —— 兼作自主动作账本（append-only）
+
+    新增四个参数都有默认值，老调用点不用改；新动作应当带上 actor，
+    否则「今天系统自己做了什么」就分不清是它自己干的还是人让它干的。
+    """
+    _ensure_job_cols(con)
+    con.execute(
+        "INSERT INTO job_log(scope,step,status,detail,ts,actor,rows,seconds,reversible) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (scope, step, status, detail, now_sec(), actor, rows, seconds,
+         None if reversible is None else int(bool(reversible))))
+
+
+_JOB_COLS = (("actor", "TEXT"), ("rows", "INTEGER"),
+             ("seconds", "REAL"), ("reversible", "INTEGER"))
+
+
+def _ensure_job_cols(con: sqlite3.Connection) -> None:
+    """老库补列（幂等）—— CREATE TABLE IF NOT EXISTS 不会给已存在的表加列"""
+    try:
+        have = {r[1] for r in con.execute("PRAGMA table_info(job_log)")}
+        for name, typ in _JOB_COLS:
+            if name not in have:
+                con.execute(f"ALTER TABLE job_log ADD COLUMN {name} {typ}")
+        con.commit()
+    except sqlite3.OperationalError:
+        pass
 
 
 def stats(con: sqlite3.Connection) -> dict:

@@ -54,6 +54,7 @@ from bili_digest.cli.commands.distill import cmd_derive, cmd_synth
 from bili_digest.cli.commands.inspect import cmd_graph, cmd_health, cmd_stats, cmd_expand, cmd_browse, cmd_weekly, cmd_quiz, cmd_rot, cmd_highlights, cmd_popularity, cmd_trends
 from bili_digest.cli.commands.admin import cmd_why, cmd_harvest, cmd_bases, cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
 from bili_digest.cli.commands.asr import cmd_asr
+from bili_digest.cli.commands.budget import cmd_budget
 
 
 def main() -> int:
@@ -312,6 +313,15 @@ def main() -> int:
     p.add_argument("--no-index", action="store_true", help="只写块，不建向量索引")
     p.add_argument("--dry", action="store_true", help="只看时长/估算/依赖，不下载不转写")
     p.set_defaults(fn=cmd_asr)
+
+    p = sub.add_parser("budget",
+                       help="自主动作的预算与账本：今天系统自己做了什么、超没超额度")
+    p.add_argument("--days", type=int, default=1, help="看近几天（默认今天）")
+    p.add_argument("--set", metavar="KEY=VAL",
+                   help="改某维度的日上限（写 meta_kv，--reset 可改回）")
+    p.add_argument("--reset", action="store_true", help="预算恢复默认（账本不动）")
+    p.add_argument("--limit", type=int, default=12, help="明细列几行")
+    p.set_defaults(fn=cmd_budget)
 
     p = sub.add_parser("stats", help="统计")
     p.add_argument("--check", action="store_true",

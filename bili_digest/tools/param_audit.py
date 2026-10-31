@@ -11,17 +11,27 @@
       （见 block_criterion）。本工具的每个比较都用同一份 judge_cache，
       所以 A/B 差值是逐查询固定判定下的差，可复现。
 
-审计结论（2026-11-01 · fragment 档 237 条查询 · CP@10 rel>=2 · 基线 0.9101）
-    comment = 0.85    0.50 -3.06pt（BH 0.003 显著）· 0.70 -1.29pt（测不动）·
-                      1.00 -3.50pt（BH 0.0001 显著）
-                      → 留。0.85 落在 [0.70, 1.00] 的峰上，两侧都更差。
-    danmaku = 0.45    CP 上惰性：0.25 与 0.45 逐查询零差，0.70 差 0.11pt（测不动），
-                      1.00 差 1.05pt（测不动）。
-                      但短查询档上 top-1 弹幕率：0.45 → 0%，1.00 → 48%。
-                      → 留。它保护的是首屏，不是证据质量；CP 量不到它。
+审计结论（2026-11-01 · fragment 档 238 条查询 · CP@10 rel>=2 · 基线 0.9104）
+    comment = 0.85    单峰曲线，峰在 0.85：
+                      0.50 -3.04pt · 0.60 -2.79pt · 0.70 -1.28pt · 0.80 -0.26pt
+                      0.90 -0.25pt · 0.95 -0.65pt · 1.00 -3.70pt
+                      0.50/0.60/1.00 经 BH 后显著；0.80/0.90 在噪声内。
+                      → 留。可接受区间 [0.80, 0.90]，峰值就在现值上。
+    danmaku = 0.45    平坦曲线：0.20~0.55 与现值【逐查询零差】，0.65 +0.01pt，
+                      0.75 -0.12pt，0.85 -0.10pt，1.00 -1.05pt（幅度<下限 1.38）。
+                      即 [0.20, 0.65] 内取任何值，块级结果完全相同。
+                      但短查询档 top-1 弹幕率：0.45 → 0%，0.70 → 3%，1.00 → 48%。
+                      → 留，但【这个数值不可辩】：可辩的是「显著低于 comment」，
+                        不是 0.45 本身。
+    合并 comment=danmaku=v（按「少一个概念」的提案实测）：
+                      v=0.45 -2.92pt · v=0.55 -2.92pt（均超下限）· v=0.65 -1.98pt
+                      v=0.75 -0.47pt · v=0.85 -0.10pt（在噪声内）
+                      但 top-1 弹幕率一律升到 15%~21%（现值 0%）。
+                      → 不可合并：低值赔 CP，高值赔首屏。两个需求要的区间不相交
+                        （comment 需 >=0.80，danmaku 需 <=0.65）。
     SHORT_PENALTY=.55 CP 上惰性：0.30 与 0.55 逐查询零差，关掉仅 +0.18pt（测不动）。
-                      但 top-1 短块率：0.55 → 1%，0.80 → 33%，关掉 → 72%。
-                      → 留。可接受区间 <=0.6；0.55 与 0.30 完全等价。
+                      但 top-1 短块率：0.55 → 1%，0.60 → 3%，0.80 → 33%，关掉 → 72%。
+                      → 留。可接受区间 <=0.60；0.55 与 0.30 完全等价。
     LITERAL_BOOST=2.0 不是调参结果，是 RRF 支配阈值的解析值（双路 rank1 / 单路 rank1
                       = 0.03279/0.01639 = 2.0）。实测 2.0 与 3.0 逐查询零差，
                       1.5 只差 1/237 条 → 数值本身没有信息量，只有开/关。
@@ -35,11 +45,11 @@
 方法上的三条口径
     ① 作用面决定 n：局部过滤类改动 σ(D) 小（本档 0.005~0.03），全局重排类大
        （0.09~0.15）。表里逐项报 σ(D) 与下限，超过下限才算有方向。
-    ② Wilcoxon p 与可检测下限可以打架：danmaku=1.00 的 p=0.0008 但 |Δ|=1.05pt
-       小于下限 1.38pt —— 非线性尺度上「方向一致但幅度低于分辨率」，
-       按项目口径记「测不动」。
-    ③ BH 校正在此是必需的：12 个配置同批比较，未校正的 p<0.05 有 3 个，
-       校正后仍有 3 个（comment 0.50 / comment 1.00 / danmaku 1.00）。
+    ② Wilcoxon p 与可检测下限可以打架：0.95 与 1.00 两档都是 p 显著但 |Δ| 小于下限
+       （0.65pt vs 1.83pt；1.05pt vs 1.38pt）—— 非线性尺度上「方向一致但幅度低于
+       分辨率」，按项目口径记「测不动」。
+    ③ BH 校正在此是必需的：25 个配置同批比较，未校正的 p<0.05 有一批，
+       校正后仍显著的集中在 comment 的两端与 danmaku 平权。
 
 用法
     python -m bili_digest.tools.param_audit            # 全部三节
@@ -51,27 +61,26 @@ import statistics
 from bili_digest import paths  # noqa: E402,F401
 
 # (标签, hybrid 关键字参数, 模块常量 patch)
-CFGS = [
-    ("comment=0.50", {}, {"kind": ("comment", 0.50)}),
-    ("comment=0.70", {}, {"kind": ("comment", 0.70)}),
-    ("comment=1.00", {}, {"kind": ("comment", 1.00)}),
-    ("danmaku=0.25", {}, {"kind": ("danmaku", 0.25)}),
-    ("danmaku=0.70", {}, {"kind": ("danmaku", 0.70)}),
-    ("danmaku=1.00", {}, {"kind": ("danmaku", 1.00)}),
-    ("short=0.30", {}, {"penalty": 0.30}),
-    ("short=0.80", {}, {"penalty": 0.80}),
-    ("short=1.00", {}, {"penalty": 1.00}),
-    ("literal=1.0", {}, {"literal": 1.0}),
-    ("literal=1.5", {}, {"literal": 1.5}),
-    ("literal=3.0", {}, {"literal": 3.0}),
-]
+CFGS = (
+    [("comment=%.2f" % v, {}, {"kind": ("comment", v)})
+     for v in (0.50, 0.60, 0.70, 0.80, 0.90, 0.95, 1.00)]
+    + [("danmaku=%.2f" % v, {}, {"kind": ("danmaku", v)})
+       for v in (0.20, 0.30, 0.55, 0.65, 0.75, 0.85, 1.00)]
+    + [("合并=%.2f" % v, {}, {"merged": v}) for v in (0.45, 0.55, 0.65, 0.75, 0.85)]
+    + [("short=%.2f" % v, {}, {"penalty": v}) for v in (0.30, 0.80, 1.00)]
+    + [("literal=%.1f" % v, {}, {"literal": v}) for v in (1.0, 1.5, 3.0)]
+)
 
 TOP1_CFGS = [
-    ("default", None, None),
+    ("default 0.85/0.45", None, None),
     ("short=1.00 关掉", None, {"penalty": 1.00}),
+    ("short=0.60", None, {"penalty": 0.60}),
     ("short=0.30 加强", None, {"penalty": 0.30}),
     ("danmaku=1.00 平权", None, {"kind": ("danmaku", 1.00)}),
-    ("danmaku=0.25 加强", None, {"kind": ("danmaku", 0.25)}),
+    ("danmaku=0.70", None, {"kind": ("danmaku", 0.70)}),
+    ("合并=0.45", None, {"merged": 0.45}),
+    ("合并=0.65", None, {"merged": 0.65}),
+    ("合并=0.85", None, {"merged": 0.85}),
 ]
 
 
@@ -92,6 +101,11 @@ def _apply(patch):
         if "literal" in patch:
             saved["LITERAL_BOOST"] = rc.LITERAL_BOOST
             rc.LITERAL_BOOST = patch["literal"]
+        if "merged" in patch:
+            saved["KIND_WEIGHT"] = dict(rc.KIND_WEIGHT)
+            kw = dict(rc.KIND_WEIGHT)
+            kw["comment"] = kw["danmaku"] = patch["merged"]
+            rc.KIND_WEIGHT = kw
 
     def restore():
         for k, v in saved.items():
@@ -122,6 +136,18 @@ def labeled_hits(con, vindex, queries, kw=None, patch=None, top_k=10, cache=None
     return out
 
 
+def verdict_of(delta, floor, reject):
+    """判定口径：**先看可检测下限，再看 p**
+
+    为什么这个顺序不能反：0.95 与 danmaku=1.00 两档都是 p 显著、但幅度低于下限。
+    p 值回答「方向是否一致」，下限回答「这套评估集能不能分辨这么大的差」。
+    项目口径取后者 —— 小于下限一律记「测不动」，哪怕 p=0.0008。
+    """
+    if abs(delta) <= floor:
+        return "测不动"
+    return "显著" if reject else "超下限未校正"
+
+
 def sweep(con, vindex, queries, cfgs=None, top_k=10, rel=2):
     """逐配置算 CP@10，配对差值 + BH 校正"""
     from bili_digest.tools import block_criterion as bc
@@ -143,8 +169,7 @@ def sweep(con, vindex, queries, cfgs=None, top_k=10, rel=2):
     for r, pa, rej in zip(rows, bh["p_adj"], bh["reject"]):
         r["p_adj"] = pa
         r["reject"] = rej
-        r["verdict"] = ("显著" if rej
-                        else ("测不动" if abs(r["delta"]) <= r["floor"] else "超下限"))
+        r["verdict"] = verdict_of(r["delta"], r["floor"], rej)
     return {"base": statistics.mean(base), "n_base": len(base), "rows": rows,
             "sig_raw": sum(1 for r in rows if r["p"] <= 0.05),
             "sig_adj": sum(1 for r in rows if r["reject"])}

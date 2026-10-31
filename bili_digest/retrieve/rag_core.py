@@ -57,6 +57,12 @@ from bili_digest.schema.core_schema import (KIND_COMMENT, KIND_DANMAKU, KIND_MET
 from bili_digest.schema.core_schema import MIN_INFO_CHARS, info_len  # noqa: E402
 from bili_digest.paths import EMBED_MODEL, EMBED_DIM
 
+# 权重的唯一来源是同目录的 weights.toml —— 本文件只读不算。
+# 缺键会抛 ConfigError，不静默回退到代码里的默认值（沉默的默认值是隐藏的第二来源）。
+from bili_digest.retrieve import weights as _weights
+
+_CFG = _weights.load()
+
 # ── 检索参数 ──
 # ── 检索参数（已用 calibrate.py 在 9847 块 / 1809 查询上标定）──
 #
@@ -103,7 +109,8 @@ RRF_K = 60
 #              即 boost≥2.0 后，任何字面命中项必然排在非命中项之前，
 #              分数完全饱和（实测 2.0/3.0/4.0 的 R@1 恒为 0.9237，与推导吻合）。
 #              所以取 2.0：恰好达到支配，再大无意义。
-LITERAL_BOOST = 2.0
+#              ★ 数值现在住在 weights.toml（唯一来源），这里只做绑定。
+LITERAL_BOOST = _CFG["literal_boost"]
 
 # SHORT_CHARS / SHORT_PENALTY  短块降权。
 #
@@ -116,7 +123,8 @@ LITERAL_BOOST = 2.0
 #   它们是【有效命中】。长度区分不了「噪声短块」与「有效短块」，
 #   所以只能降权 —— 有长块可选时短块排后面，没有长块时它仍能被看到。
 #   这是「硬约束难定，就用软约束」。
-SHORT_CHARS = 12
+#   ★ 数值现在住在 weights.toml（唯一来源），这里只做绑定。
+SHORT_CHARS = _CFG["short_chars"]
 
 # 最小信息量：去掉空白与符号后剩下的实义字符数（汉字/字母/数字）下限。
 # 低于此值的块（emoji、单字、纯标点）不参与索引与 FTS ——
@@ -171,7 +179,8 @@ SHORT_CHARS = 12
 # 依据与实测见 hybrid() 里 query_embed 处那段注释。
 BGE_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
 
-SHORT_PENALTY = 0.55
+# ★ 数值现在住在 weights.toml（唯一来源），这里只做绑定。
+SHORT_PENALTY = _CFG["short_penalty"]
 
 # KIND_WEIGHT  按来源给内容分层权重。
 #
@@ -266,23 +275,9 @@ SHORT_PENALTY = 0.55
 #   再 ×0.45（本表的 danmaku 项）→ 实际 0.2475。
 #   但我【不直接改这个数】：标题档评估已经饱和（R@1=100%，改阈值无变化），
 #   测不出改动的好坏。要调它得先有一套能分辨的评估（见 README 的检索基线）。
-KIND_WEIGHT = {
-    # ── 内容本身（信息密度最高，不该与观众反应平权）──
-    "subtitle": 1.0,
-    "subtitle_seg": 1.0,
-    "summary": 1.0,
-    "key_points": 1.0,
-    "insights": 1.0,
-    "audience": 1.0,
-    "growth": 1.0,
-    "meta": 1.0,
-    # 人的批注：与内容同权（不给特权 —— 只有 3 条，给特权无从验证；
-    # 而它本身也是内容，1.0 已经足够让它被检索到）
-    "annotation": 1.0,
-    # ── 观众反应（分层）──
-    "comment": 0.85,
-    "danmaku": 0.45,
-}
+# ★ 数值现在住在 weights.toml（唯一来源），这里只做绑定 ——
+#   全库只有一个地方写数，改值必须走 tools/weights.py（它会留前值与排序指纹）。
+KIND_WEIGHT = dict(_CFG["kind_weight"])
 
 
 def cliff(hits: list, min_ratio: float = 0.6, min_keep: int = 2) -> dict:

@@ -1,0 +1,41 @@
+# 检索权重 —— 唯一来源
+#
+# 为什么单独成文件：这些数字此前写在 rag_core.py 里，改一个数没有前值记录、
+# 没有影响面预估、没有回滚路径。现在它们在这里，代码只读不算。
+#
+# 每条都可撤销：改动走 bili_digest/tools/weights.py，
+# 它会在改之前存一份完整前值 + 排序指纹，改之后能逐位核对回来：
+#
+#   python -m bili_digest.tools.weights show
+#   python -m bili_digest.tools.weights set comment=0.90            # 只看影响面（不写盘）
+#   python -m bili_digest.tools.weights set comment=0.90 --apply    # 写盘并留前值
+#   python -m bili_digest.tools.weights revert                      # 回到前一态
+#   python -m bili_digest.tools.weights verify --last               # 逐位核对
+#
+# 取值区间（2026-11-01 块级实测，见 docs-常数审计.md）：
+#   comment   0.80 ~ 0.90 是噪声平台，0.85 是峰；<=0.70 与 >=0.95 都变差
+#   danmaku   0.20 ~ 0.65 内逐查询零差 —— 这个数值本身不可辩，
+#             可辩的是「必须显著低于 comment」（比值约 1.9 才压得住首位弹幕）
+#   short_penalty  0.30 ~ 0.60；0.60 起首位短块率从 1% 升到 3%
+#   literal_boost  2.0 是 RRF 支配阈值的解析值（双路/单路 rank1 分数比），
+#                  2.0 与 3.0 逐查询零差 —— 只有开/关两态，别当超参数调
+
+[scoring]
+literal_boost = 2.0
+short_chars = 12
+short_penalty = 0.55
+
+[scoring.kind_weight]
+# 内容本身：信息密度最高，不与观众反应平权
+subtitle = 1.0
+subtitle_seg = 1.0
+summary = 1.0
+key_points = 1.0
+insights = 1.0
+audience = 1.0
+growth = 1.0
+meta = 1.0
+annotation = 1.0
+# 观众反应：评论比弹幕更完整，但仍低于内容
+comment = 0.85
+danmaku = 0.45

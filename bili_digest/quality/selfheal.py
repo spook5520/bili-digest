@@ -127,8 +127,17 @@ def plan(allow_llm: bool = False) -> list:
     return acts
 
 
-def execute(acts: list) -> list:
-    """执行 auto=True 且可逆的动作"""
+def execute(acts: list, allow_over: bool = False) -> list:
+    """执行 auto=True 且可逆的动作 —— 每一步都过预算闸
+
+    ★ 为什么要在这里拦（本任务是「主动性预算」）：自愈是本项目最重的自主动作
+      ——它自己决定跑 reindex / 切段 / 关键词重建，单个动作能把全库重写一遍。
+      预算的作用不是「限制次数」，是让「超出日常额度」这件事必须被人看见并点头。
+    """
+    from bili_digest.quality import budget as _bg
+    from bili_digest.schema.core_schema import connect
+    from bili_digest.paths import DB
+
     done = []
     for a in acts:
         if not (a["auto"] and a["reversible"]):
@@ -137,7 +146,27 @@ def execute(acts: list) -> list:
         if not a.get("action"):
             done.append({**a, "ran": False, "note": "只报告，无动作"})
             continue
+        con = connect(DB)
+        try:
+            # 自愈的动作几乎都是「重建」：index / seg_boundary / keywords / lateon
+            _bg.check(con, actor="selfheal", step=a["id"], rebuild=1,
+                      allow_over=allow_over)
+        except _bg.BudgetStop as e:
+            done.append({**a, "ran": False, "blocked": True,
+                         "note": "超预算，已停：%s" % str(e).splitlines()[0]})
+            continue
+        finally:
+            con.close()
+        t0 = time.time()
         ok, msg = _run(list(a["action"]), a["id"])
+        con = connect(DB)
+        try:
+            _bg.record(con, actor="selfheal", step=a["id"],
+                       status="ok" if ok else "fail",
+                       seconds=round(time.time() - t0, 1),
+                       rows=0, reversible=True, detail=msg)
+        finally:
+            con.close()
         done.append({**a, "ran": True, "ok": ok, "note": msg})
     return done
 
@@ -193,6 +222,8 @@ def main() -> int:
     ap.add_argument("--dry", action="store_true", help="只出计划，不执行")
     ap.add_argument("--allow-llm", action="store_true",
                     help="额外允许需要 LLM 的动作（会覆盖既有提炼，执行前请确认）")
+    ap.add_argument("--yes", action="store_true",
+                    help="超预算也执行本次（默认超预算就停，见 kb budget）")
     a = ap.parse_args()
 
     from bili_digest.quality import health as _h
@@ -202,7 +233,7 @@ def main() -> int:
         for ln in render(acts):
             print(ln)
         return 0
-    results = execute(acts)
+    results = execute(acts, allow_over=a.yes)
     time.sleep(0.3)
     ver = verify(before)
     for ln in render(acts, results, ver):

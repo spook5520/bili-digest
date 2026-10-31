@@ -46,4 +46,6 @@ include = ["bili_digest*"]
 exclude = ["tests*", "docs*"]
 
 [tool.setuptools.package-data]
-bili_digest = ["py.typed"]
+# weights.toml 是检索权重的唯一来源，装包时必须一起带上 ——
+# 少了它，rag_core 在 import 阶段就会抛 ConfigError（不静默兜底）。
+bili_digest = ["py.typed", "retrieve/weights.toml"]

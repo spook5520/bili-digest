@@ -560,7 +560,8 @@ def refine(limit: int = 5, order: str = "saved", do_extract: bool = True,
         if not ok:
             print(f"      采集失败: {msg}")
             st["failed"] += 1
-            log_job(con, bili_uid(bvid), "refine:fetch", "fail", msg)
+            log_job(con, bili_uid(bvid), "refine:fetch", "fail", msg,
+                    actor="refine", rows=0, reversible=True)
             con.commit()
             if th.should_abort():
                 print(f"\n  [!] 连续风控 {th.risk_streak} 次，中止本轮以免封控加重"
@@ -595,7 +596,8 @@ def refine(limit: int = 5, order: str = "saved", do_extract: bool = True,
 
         # 4) 重评（带新内容）
         con.commit()
-        log_job(con, bili_uid(bvid), "refine", "ok", f"blocks={n_blocks}")
+        log_job(con, bili_uid(bvid), "refine", "ok", f"blocks={n_blocks}",
+                actor="refine", rows=n_blocks, reversible=True)
 
     # 5) 全库重评 + 索引
     print()

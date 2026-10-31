@@ -98,3 +98,12 @@ DEVELOPMENT.md
 # 晚交互重排缓存（可选功能产物，可重建：python kb.py lateon --build）
 lateon_summary.npz
 lateon_summary.meta
+
+# 重提炼对照实验的中间产物 —— 含库内真实标题/UP名/原文引用。
+# 这类文件绝不该进版本库：_precheck 的内容层检查正是为拦这个而写的。
+# （A 报告说「已进版本库」，实测 git ls-files 里没有；但文件在磁盘上，
+#   下次 git add -A 就会带进去，所以在这里先堵住。）
+_retest_*.json
+_reimport_all.py
+_stat_review.py
+_dist.py

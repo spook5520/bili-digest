@@ -626,6 +626,16 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
     except Exception:
         out["after"] = None
 
+    # 记进自主动作账本：转写是一次「自主写入 + LLM 之外的计算」
+    try:
+        from bili_digest.quality import budget as _bg
+        _bg.record(con, actor="asr", step="asr",
+                   status="ok" if w["blocks"] else "skip",
+                   rows=w["blocks"], seconds=round(tr["elapsed"], 1),
+                   reversible=True, scope=item_uid,
+                   detail=f"segments={len(tr['segments'])} blocks={w['blocks']}")
+    except Exception:
+        pass
     out["ok"] = bool(w["blocks"])
     return out
 

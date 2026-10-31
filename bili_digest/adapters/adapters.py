@@ -436,7 +436,8 @@ def import_item(con: sqlite3.Connection, adapter: Adapter, item_id: str,
                               partition=partition, tags=tags,
                               text=meta.get("title"))
     if blocked:
-        log_job(con, f"{adapter.platform}:{item_id}", "import", "skip", why)
+        log_job(con, f"{adapter.platform}:{item_id}", "import", "skip", why,
+                actor="import", rows=0, reversible=True)
         return {"skipped": True, "reason": why}
 
     uid = upsert_item(
@@ -465,7 +466,8 @@ def import_item(con: sqlite3.Connection, adapter: Adapter, item_id: str,
                    (uid, KIND_SUBTITLE))))
     con.commit()
     log_job(con, f"{adapter.platform}:{item_id}", "import", "ok",
-            f"blocks={n_blocks} tier={d.get('tier')}")
+            f"blocks={n_blocks} tier={d.get('tier')}",
+            actor="import", rows=n_blocks, reversible=True)
     return {"uid": uid, "blocks": n_blocks, "tier": d.get("tier"),
             "score": d.get("score")}
 
