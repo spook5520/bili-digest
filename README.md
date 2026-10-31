@@ -139,20 +139,30 @@ python -m bili_digest search "问题" -g item --rerank     # 同上，再加晚�
 python -m bili_digest search "问题" --fast               # 纯全文检索，不加载嵌入模型（2.2 秒 → 1.8 秒，R@10 略降）
 python -m bili_digest search "问题" --since 30d          # 时间过滤
 python -m bili_digest search "问题" --deep               # 口语查询改写后再搜（多一次 LLM 调用）
-python -m bili_digest search "问题" --content-only       # 只要内容本身，不混评论与弹幕
+python -m bili_digest search "问题" --audience exclude      # 只要内容本身，不混评论与弹幕
+python -m bili_digest search "问题" -g item --audience include   # 条目粒度纳入观众反应
 ```
 
-`--content-only` 值得单独说：默认会召回全部块，而库里评论 9.9 万条、弹幕 4.4 万条，
-占数据量的 96%，它们信息密度低但常常排进前列。实测（片段档 40 条查询）：
+`--audience` 是观众反应（评论/弹幕）的总开关。两个粒度此前默认**不一致**：
+block 粒度含、item 粒度排除，而 item 那个开关没暴露到 CLI —— 现在统一了，
+不给就跟各自原默认。
+
+一个实测值得记：原以为混进 top-10 的评论是噪音，量下来**不是**。350 条里
+短垃圾（纯数字、「哈」、「好」这类）0 条，≥30 字的有信息内容占 68%，中位 40 字，
+甚至出现过「【内容总结】本视频围绕 PDF 这一文件格式展开…」这种高质量总结型评论。
+
+所以「按 kind 一刀切排除」是过度简化。真正的结构问题是**席位分配**：
 
 ```
-              不同视频数   平均文本长   每条查询混入评论/弹幕
-默认            6.20       228 字      4.78 条
---content-only  5.83       316 字      0 条
+              占 top-10 席位    中位长度
+comment        51%（350/684）   40 字
+subtitle_seg   29%（197/684）  423 字
 ```
 
-信息密度 +40%、噪音归零，代价是多样性 -6%。默认行为已被多轮评估验证过（R@10
-三档都不变），所以做成开关而不是改默认。
+评论凭数据量（9.9 万条 vs 字幕段 2775 条）霸占了过半席位，而不是凭质量。
+`--audience exclude` 能立刻换来更长的平均文本（228 → 316 字），但它是止血不是治本；
+治本要块级质量判据（CARVE, arXiv 2606.13141 主张「模态与粒度该 per-chunk 决定」），
+本项目还没有。
 
 ### 维护
 
