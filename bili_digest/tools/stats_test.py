@@ -268,7 +268,11 @@ def proportion_ci(k: int, n: int, B: int = 4000, seed: int = 0) -> dict:
 
 
 def ci_line(k: int, n: int, label: str = "") -> str:
-    """一行式：R@10 70.0% (28/40)  95% CI [55.8%, 84.2%]  宽 28.4pt"""
+    """一行式：R@10 70.0% (28/40)  95% CI [55.8%, 84.2%]  宽 28.4pt
+
+    零引用（审计结论）：eval_retrieval 直接调 proportion_ci 自己排版。
+    这是通用的一行式，留给单点脚本用。
+    """
     d = proportion_ci(k, n)
     if d["p"] is None:
         return "  %s n=0" % label

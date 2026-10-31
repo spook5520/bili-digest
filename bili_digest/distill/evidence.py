@@ -134,7 +134,11 @@ def gather(con: sqlite3.Connection, uid: str) -> dict:
 
 
 def merge_hint(ev: dict, kind_hint: str = None) -> dict:
-    """把上游显式指定的类型并进证据（上游知道得更多时）"""
+    """把上游显式指定的类型并进证据（上游知道得更多时）
+
+    零引用（审计结论）：gather() 自己判型，所以没接。留着是因为
+    「上游知道得更多」的情况确实会出现（例如 import 时已知这是字幕）。
+    """
     if kind_hint:
         ev = dict(ev)
         ev["kind_hint"] = kind_hint
@@ -143,6 +147,10 @@ def merge_hint(ev: dict, kind_hint: str = None) -> dict:
 
 def signal_hits(text: str, words: list) -> dict:
     """统计文本里每个信号词的出现次数（供 classify 判分）
+
+    零引用（审计结论）：classify.classify() 内联了同样的循环
+    （classify.py 第 309 行，for kind, words in SIGNALS.items()）。两处重复，
+    但为消 10 行去改核心判分路径不划算；将来若要统一统计口径，从这里下手。
 
     返回 {词: 次数}，只含出现过的。
     """
