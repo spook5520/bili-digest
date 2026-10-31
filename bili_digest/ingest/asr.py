@@ -486,7 +486,8 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
              max_sec: float | None = DEFAULT_MAX_SEC, language: str = "zh",
              force: bool = False, keep_audio: bool = False,
              audio: str | None = None, index: bool = True,
-             threads: int = DEFAULT_THREADS, log=print) -> dict:
+             threads: int = DEFAULT_THREADS, use_hotwords: bool = False,
+             log=print) -> dict:
     """单条按需转写 —— 从「无字幕」到「可检索」，一条命令走完
 
     返回可复现的统计：每步耗时、实时倍数、段数、块数、覆盖等级变化。
@@ -541,10 +542,18 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
     c = clip_audio(Path(out["download"]["path"]), max_sec)
     out["clip"] = c
 
-    # ③ 转写
-    log(f"  [3/4] 转写 {model}/int8/{threads}线程 …")
+    # ③ 转写（可选：带评论热词）
+    hw = comment_hotwords(con, item_uid) if use_hotwords else None
+    if hw and hw["hot"]:
+        log(f"  [3/4] 转写 {model}/int8/{threads}线程 · 评论热词 "
+            f"{len(hw['latin'])}拉丁+{len(hw['zh'])}中文："
+            f"{hw['hot'][:80]}")
+        out["hotwords"] = hw
+    else:
+        log(f"  [3/4] 转写 {model}/int8/{threads}线程 …")
     tr = transcribe(c["path"], model_size=model, language=language,
-                    threads=threads, log=log)
+                    threads=threads, log=log,
+                    hotwords=(hw or {}).get("hot") or None)
     out["transcribe"] = {k: v for k, v in tr.items() if k != "segments"}
     log(f"        {tr['duration']:.0f}s 音频 / {tr['elapsed']:.1f}s 转写 "
         f"（{tr['speed']:.1f}x 实时，模型加载 {tr['load_sec']:.1f}s）")
@@ -572,6 +581,11 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
     w = write_blocks(con, item_uid, paras, meta)
     out["segments"] = len(tr["segments"])
     out["write"] = {**w, "replaced": dropped}
+    if hw and hw["latin"]:
+        rec = term_recall(hw["latin"], "".join(x["text"] for x in tr["segments"]))
+        out["selfcheck"] = rec
+        log(f"        自检：评论里的 %d 个拉丁专有名词召回 %d 个"
+            f"（未召回：{'、'.join(rec['miss'][:6]) or '无'}）" % (rec["n"], rec["hit"]))
 
     # ⑤ 索引
     #
@@ -614,6 +628,75 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
 
     out["ok"] = bool(w["blocks"])
     return out
+
+
+STOP_LATIN = {
+    "the", "a", "an", "of", "to", "is", "are", "and", "or", "in", "on", "for",
+    "ok", "okay", "yes", "no", "lol", "gg", "wc", "up", "id", "app", "www",
+    "com", "http", "https", "bilibili", "bv",
+}
+
+
+def comment_hotwords(con, item_uid: str, max_latin: int = 20,
+                     max_zh: int = 8) -> dict:
+    """从评论/弹幕抽热词 —— 观众怎么拼，就怎么教模型
+
+    ★ 为什么这条路成立（实测依据）：中文 ASR 的同音错几乎全落在专有名词上
+      （PotPlayer → "PodPlay"、mpc-be → "NPC、BE"），而这些词恰好是评论区里
+      被反复写对的东西。观众是免费的标注员。
+
+    三道闸（每一道都有实测理由）：
+      ① 拉丁词出现 >= 2 次 —— 只出现一次的多是一次性拼写错误，
+         而热词是【偏置】，喂错的词会把本来对的替换成错的，代价不对称。
+      ② 中文词 df >= 3（在 keyword 表里存在）—— keyword 只收内容语料里的词，
+         df=0 等价于「只在评论里出现过」，那是虚词或一次性词。
+         实测只卡 df<100 时，「回复/就是/现在/没有」全部混进热词。
+      ③ 中文词再叠 agenda._STOP 的泛词表 —— 超高频词不在 keyword 表里，
+         单靠 df 拦不住。
+    """
+    import re
+    from collections import Counter
+    from bili_digest.quality import agenda as ag
+    from bili_digest.schema.core_schema import _tokenizer
+
+    texts = [r[0] for r in con.execute(
+        "SELECT text FROM content_block WHERE item_uid=? "
+        "AND kind IN ('comment','danmaku')", (item_uid,))]
+    if not texts:
+        return {"hot": "", "latin": [], "zh": [], "n_texts": 0}
+
+    lat = Counter()
+    for t in texts:
+        for m in re.findall(r"[A-Za-z][A-Za-z0-9+#.-]{0,19}", t or ""):
+            m = m.rstrip(".-").lower()
+            if len(m) >= 2 and m not in STOP_LATIN:
+                lat[m] += 1
+    latin = [w for w, n in lat.most_common() if n >= 2][:max_latin]
+
+    df = {r[0]: r[1] for r in con.execute("SELECT term, df FROM keyword")}
+    generic = set(ag._STOP) | {w for w, n in df.items() if n > 100}
+    zhc = Counter()
+    for t in texts:
+        for w in _tokenizer().lcut(t or ""):
+            if 2 <= len(w) <= 6 and w not in generic:
+                zhc[w] += 1
+    zh = [w for w, n in zhc.most_common()
+          if n >= 2 and 3 <= df.get(w, 0) <= 100][:max_zh]
+
+    return {"hot": " ".join(latin + zh), "latin": latin, "zh": zh,
+            "n_texts": len(texts)}
+
+
+def term_recall(latin: list, text: str) -> dict:
+    """评论里的拉丁专有名词在转写文本中的召回 —— 转写自检
+
+    这不是「准确率」：召不回可能是模型听错，也可能是视频里根本没提这个词
+    （评论在聊别的事）。所以它是【可疑提示】不是判决 —— 用来决定要不要人工看一眼。
+    """
+    low = (text or "").lower()
+    hit = [w for w in latin if w in low]
+    return {"hit": len(hit), "n": len(latin), "terms": hit,
+            "miss": [w for w in latin if w not in low]}
 
 
 def mark_empty(con, item_uid: str, model: str) -> None:

@@ -157,7 +157,8 @@ def cmd_asr(a) -> None:
         r = A.asr_item(con, uid, model=a.model, max_sec=max_sec,
                        language=a.language, force=a.force,
                        keep_audio=a.keep_audio, audio=a.audio,
-                       index=not a.no_index, threads=a.threads)
+                       index=not a.no_index, threads=a.threads,
+                       use_hotwords=a.hotwords)
         if not r.get("ok"):
             print("  [x] %s" % r.get("error"))
             return
@@ -169,6 +170,11 @@ def cmd_asr(a) -> None:
             tr["duration"], tr["elapsed"], tr["speed"],
             (r["clip"]["seconds"] + tr["load_sec"] + tr["elapsed"]) / 60.0))
         print("       覆盖 %s → %s" % (r.get("before"), r.get("after")))
+        sc = r.get("selfcheck")
+        if sc:
+            print("       自检：评论里 %d 个拉丁专有名词召回 %d 个%s" % (
+                sc["n"], sc["hit"],
+                ("（未召回：%s）" % "、".join(sc["miss"][:6])) if sc["miss"] else ""))
         if r.get("before") in ("partial", "meta_only"):
             print("       注：该条的摘要/要点是基于「无字幕」素材提炼的，已过时；"
                   "要更新跑 kb derive --uid %s --force" % uid)

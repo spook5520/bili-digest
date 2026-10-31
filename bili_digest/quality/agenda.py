@@ -98,13 +98,36 @@ def match_content(con, item_uids: list, min_overlap: int = 2) -> list:
     # item 表没有 desc 列 —— 简介在 extras 这个 JSON 字段里，且不是所有条目都有。
     # 只用 title + summary 当匹配面：两者都有（summary 覆盖 655/1271），
     # 而 extras 要解 JSON、格式随平台变，不值得为一点召回引入这层脆弱性。
+    # ★ 正文也要参与匹配（2026-11-01 修）。
+    #
+    # 原实现只看 title + summary，实测因此断掉两条链路：
+    #   ① ASR 转写出来的条目：转写块里有「Frida / hook / onCreate」，
+    #      但标题只是《某节课》，summary 是基于「无字幕素材」的旧摘要 →
+    #      与问题池一个字都对不上，命中 0 条。
+    #   ② 任何「有内容但没提炼」的条目：正文不参与，只有标题能命中。
+    # 受控实验（内存库）：同样一条 subtitle_seg 含 Frida/hook，命中从 0 变 1。
+    #
+    # 成本控制：只对【没有 summary】或【有 ASR 块】的条目去读正文 ——
+    # 有提炼的普通条目 summary 已经是内容浓缩，读正文是重复劳动。
+    # 每条取前 300 字/段，够覆盖「开场抛出问题」的位置。
     rows = con.execute(
         "SELECT i.uid, i.title, "
-        "  (SELECT content FROM derived d WHERE d.item_uid=i.uid AND d.kind='summary') s "
+        "  (SELECT content FROM derived d WHERE d.item_uid=i.uid AND d.kind='summary') s, "
+        "  CASE WHEN (SELECT content FROM derived d WHERE d.item_uid=i.uid "
+        "             AND d.kind='summary') IS NULL "
+        "         OR EXISTS (SELECT 1 FROM content_block a WHERE a.item_uid=i.uid "
+        "             AND a.kind='subtitle_seg' "
+        "             AND json_extract(COALESCE(a.extras,'{}'),'$.producer')='asr') "
+        "       THEN (SELECT group_concat(substr(b.text,1,300),' ') "
+        "               FROM content_block b WHERE b.item_uid=i.uid "
+        "               AND b.kind='subtitle_seg') "
+        "  END seg "
         "FROM item i WHERE i.uid IN (%s)" % ph, item_uids).fetchall()
-    for uid, title, summary in rows:
+    for uid, title, summary, seg in rows:
         toks = _content_tokens(title or "")
         toks |= _content_tokens(summary or "")
+        if seg:                       # 只在上面 CASE 判定需要时才有值
+            toks |= _content_tokens(seg)
         if not toks:
             continue
         for qid, q, qs_tok in qtok:

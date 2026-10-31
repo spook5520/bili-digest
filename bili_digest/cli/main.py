@@ -306,6 +306,9 @@ def main() -> int:
     p.add_argument("--force", action="store_true", help="已有字幕/已转过也重跑")
     p.add_argument("--keep-audio", action="store_true", help="保留转写用的 wav")
     p.add_argument("--audio", help="用本地音频文件，跳过下载")
+    p.add_argument("--hotwords", action="store_true",
+                   help="用评论/弹幕里的高频专有名词当前置热词（实测召回 +1~6 个，"
+                        "转写可能慢 20~80%）")
     p.add_argument("--no-index", action="store_true", help="只写块，不建向量索引")
     p.add_argument("--dry", action="store_true", help="只看时长/估算/依赖，不下载不转写")
     p.set_defaults(fn=cmd_asr)
