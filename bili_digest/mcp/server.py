@@ -317,6 +317,10 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
             out = []
             for h in hits:
                 item = {"item_uid": h["item_uid"], "kind": h["kind"],
+                        # id 必须给：kb_expand 的入参就是这个，而它的 docstring
+                        # 明确写着「用 kb_search 结果里的 evidence.id」——
+                        # 此前返回里没有这个字段，那个工具实际没法被调用。
+                        "id": h.get("id") or h.get("block_id"),
                         "partition": h["partition"], "score": h["part_score"],
                         "text": h["text"], "title": h["title"]}
                 if h.get("offset_sec") is not None:
@@ -341,6 +345,8 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
         out = []
         for h in hits:
             item = {"item_uid": h["item_uid"], "kind": h["kind"],
+                    # 同上：kb_expand 要的就是这个 id
+                    "id": h.get("id") or h.get("block_id"),
                     "score": round(float(h.get("score") or 0.0), 4),
                     "text": h["text"], "title": h["title"]}
             if h.get("offset_sec") is not None:
