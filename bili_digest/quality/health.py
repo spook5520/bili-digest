@@ -122,9 +122,24 @@ def snapshot(full: bool = False) -> dict:
         rows["规模"] = ("WARN", "-", str(e)[:50])
 
     # ⑦ 抓取失败记录
+    #
+    # 判据改过：原来数【全表】的 fail，于是历史失败永远挂着 —— 实测 36 条里
+    # 26 条是包化之前的（detail 是 Error while finding module / No module named
+    # bili_digest），早已不适用却被当成当前问题，health 一直 WARN。
+    #
+    # 改成两条都满足才算：
+    #   · 最近 7 天内的失败
+    #   · 该条目之后【没有】成功记录（重试成功的不算失败）
     try:
-        n = _q(con, "SELECT COUNT(*) FROM job_log WHERE status='fail'")
-        rows["抓取失败"] = ("OK" if not n else "WARN", "%d 条 fail 记录" % (n or 0), "")
+        import time as _t
+        n = _q(con, """
+            SELECT COUNT(*) FROM job_log j
+            WHERE j.status='fail' AND j.ts > ?
+              AND NOT EXISTS(SELECT 1 FROM job_log k
+                             WHERE k.scope=j.scope AND k.status='ok' AND k.ts > j.ts)
+            """, (int(_t.time()) - 7 * 86400,))
+        rows["抓取失败"] = ("OK" if not n else "WARN",
+                            "%d 条近期未修复的失败" % (n or 0), "")
     except Exception as e:
         rows["抓取失败"] = ("WARN", "-", str(e)[:50])
 

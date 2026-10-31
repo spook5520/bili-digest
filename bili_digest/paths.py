@@ -95,6 +95,14 @@ MODELS_DIR = DATA_DIR / "models"
 LATEON_CACHE = DATA_DIR / "lateon_summary.npz"
 LATEON_MODEL = os.environ.get("KB_LATEON_MODEL") or "lightonai/mLateOn"
 
+# ── 按需 ASR（可选功能，默认不启用）──
+# yt-dlp / faster-whisper 都是可选依赖（pip install "bili-digest[asr]"），
+# 没装不影响任何既有功能 —— asr 模块在函数内延迟导入，缺了只在调用时报。
+# 音频只是中转：转完即删（--keep-audio 才留），模型常驻在 MODELS_DIR/faster-whisper
+# （small 约 480 MB，首次运行从 HF 镜像下载）。
+ASR_AUDIO_DIR = DATA_DIR / ".cache" / "asr"
+ASR_MODEL_DIR = MODELS_DIR / "faster-whisper"
+
 # ── LLM（可配置）──
 # 提炼与合成需要。默认给一个常见的服务，但**请按自己的情况改** ——
 # 不想让内容出网就指向本地推理服务（如 vLLM / Ollama 的 OpenAI 兼容端点）。

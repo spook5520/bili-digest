@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""asr —— 按需转写：把「有内容但没字幕」的条目变得可读
+
+为什么是「按需」而不是「批量」：
+  docs-覆盖成本与ASR.md 第三节已算过账 —— 待转写 210 条共 81.6 小时音频、
+  平均 23 分钟/条，CPU + small + int8 约 2~5 倍实时，批量跑一遍要 8~27 小时机时，
+  而交互场景等不起。所以这里只有「给一个 uid，转它」，并且【默认限时长 30 分钟】。
+
+链路（每步都能单独跳过或复用）：
+  ① yt-dlp 取音频（bestaudio → m4a，实测 2 MB 级别的视频 3 秒下完）
+  ② ffmpeg 裁到前 N 秒并转 16k 单声道 wav —— 限时长就落在这里，
+     不是「转完再截断」：少解码一分钟就少一分钟机时
+  ③ faster-whisper 本地转写（CPU / int8）
+  ④ seg_boundary.segment_item 把细段并成「段落块」，写成 subtitle_seg
+  ⑤ build_kb_index.build_vec 增量索引 —— 写完立刻可检索
+
+★ 为什么落 subtitle_seg 而不是 subtitle：
+  项目口径是「段落块参与检索，细行只用于时间定位」（见 seg_boundary 顶部，
+  并存实测让字面档 -7.2pt）。whisper 的 segment 是细行粒度，所以先过
+  segment_item 再落库，块粒度与其它条目一致。
+  副作用是好的：kb_cov 认 subtitle_seg → 该条目覆盖等级自动从 partial 变 full，
+  检索结果里那行「转写约 X 分钟」的 asr_hint 也随之消失。
+
+★ 依赖缺位时怎么办（实测踩过）：
+  failed_directions 第 149/150 条记的是「把本机没装说成做不了」。
+  这里反过来处理：装没装由 available() 明确报出，缺就给出可复制的 pip 命令，
+  而不是静默失败或假装成功。
+"""
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+
+from bili_digest import paths
+from bili_digest.schema.core_schema import now_sec
+
+DEFAULT_MODEL = "small"        # 与同类项目（dsh-bili-vision）一致：small + CPU + int8
+DEFAULT_MAX_SEC = 1800         # 单条默认只转前 30 分钟
+DEFAULT_THREADS = 8            # ctranslate2 线程数；实测 16 核机器 8 线程已接近饱和
+EST_SPEED = 3.0                # 估算用的实时倍数（真值由 measure 出来写进报告）
+
+
+# ─────────────────── 依赖探测 ───────────────────
+
+def available() -> dict:
+    """三项外部依赖是否就位 —— 只探测，不安装
+
+    为什么用 find_spec 而不是 try import：ffmpeg 不是 Python 包，
+    而 yt_dlp / faster_whisper 的 import 代价不小（后者会拉 ctranslate2）。
+    这个函数要能在 --dry 与出错提示里廉价地调。
+    """
+    import importlib.util
+    import shutil
+    return {
+        "yt_dlp": importlib.util.find_spec("yt_dlp") is not None,
+        "faster_whisper": importlib.util.find_spec("faster_whisper") is not None,
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+    }
+
+
+def install_hint(av: dict | None = None) -> str:
+    """缺依赖时给出的可复制命令（镜像源按本机实测可用的填）"""
+    av = av or available()
+    missing = [k for k, ok in av.items() if not ok and k != "ffmpeg"]
+    if not missing:
+        return ""
+    pkgs = " ".join({"yt_dlp": "yt-dlp", "faster_whisper": "faster-whisper"}[m]
+                    for m in missing)
+    return (f"缺依赖 {'、'.join(missing)}，装一下：\n"
+            f"  python -m pip install -i https://repo.huaweicloud.com/repository/pypi/simple {pkgs}"
+            f"\n  （清华镜像返回 403，用华为云/腾讯云/官方 pypi）")
+
+
+def estimate(seconds: float, speed: float = EST_SPEED) -> dict:
+    """由音频时长估转写耗时 —— 与 retrieve 里 asr_hint 同一套口径
+
+    估的是【转写】那一步，不含模型冷启动（首次要下 480 MB）与下载音频。
+    真值必须由 transcribe 实测回填，不要拿估算当结论。
+    """
+    s = max(float(seconds or 0), 0.0)
+    return {"audio_sec": round(s, 1), "est_sec": round(s / max(speed, 0.1), 1),
+            "est_min": round(s / max(speed, 0.1) / 60.0, 2),
+            "speed": speed}
+
+
+# ─────────────────── ① 下载 ───────────────────
+
+def audio_file(item_id: str) -> Path:
+    return paths.ASR_AUDIO_DIR / f"{item_id}.m4a"
+
+
+def download_audio(item_id: str, url: str | None = None,
+                   force: bool = False) -> dict:
+    """下音频；已存在就直接复用（--force 才重下）
+
+    为什么不走项目的 fetcher：那套是字幕/弹幕/评论的 API 封装，
+    音频流要的是 DASH 的 audio 轨（format 30280），yt-dlp 已经把这层处理好了。
+    """
+    dst = audio_file(item_id)
+    if dst.exists() and not force:
+        return {"path": dst, "seconds": 0.0, "reused": True,
+                "bytes": dst.stat().st_size}
+    import yt_dlp                                # 延迟导入：不装也能用 --audio
+    paths.ASR_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    url = url or paths.item_url(paths.PLATFORM, item_id)
+    opt = {
+        "format": "bestaudio/best",
+        "outtmpl": str(paths.ASR_AUDIO_DIR / "%(id)s.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "retries": 2,
+    }
+    t0 = time.time()
+    with yt_dlp.YoutubeDL(opt) as ydl:
+        info = ydl.extract_info(url, download=True)
+        p = Path(ydl.prepare_filename(info))
+    if not p.exists():
+        raise RuntimeError(f"yt-dlp 报告成功但文件不存在：{p}")
+    return {"path": p, "seconds": time.time() - t0, "reused": False,
+            "bytes": p.stat().st_size,
+            "title": (info or {}).get("title") or ""}
+
+
+# ─────────────────── ② 限时长 ───────────────────
+
+def clip_audio(src: Path, max_sec: float | None) -> dict:
+    """裁到前 max_sec 秒 + 转 16k 单声道 wav
+
+    max_sec 给 None 表示不裁（--all）。裁与不裁【都】转 wav：
+    whisper 内部解码走 PyAV，统一成 16k 单声道能省掉它自己重采样的开销，
+    实测同一段音频的转写耗时对输入格式不敏感，但 wav 的解码更稳。
+    """
+    tag = "full" if not max_sec else f"{int(max_sec)}s"
+    out = src.with_name(f"{src.stem}.{tag}.16k.wav")
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(src)]
+    if max_sec:
+        cmd += ["-t", f"{float(max_sec):.3f}"]
+    cmd += ["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(out)]
+    t0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg 裁剪失败：{(r.stderr or '').strip()[:300]}")
+    return {"path": out, "seconds": time.time() - t0,
+            "bytes": out.stat().st_size if out.exists() else 0,
+            "clipped": bool(max_sec)}
+
+
+# ─────────────────── ③ 转写 ───────────────────
+
+def load_wav(path: Path):
+    """16k 单声道 16bit wav → float32 [-1,1]
+
+    ★ 为什么不直接把文件路径交给 faster-whisper：
+      它内部走 PyAV 解码（decode_audio），而 av 19.0.2 已把 av.open 的
+      metadata_errors 参数移除，faster-whisper 1.2.1 却声明 av>=11（无上界）
+      仍然传它 —— 实测直接 TypeError: open() got an unexpected keyword
+      argument 'metadata_errors'，链路在第一步解码就断，而 pip 解析器不会报这个。
+      输入本来就是 ffmpeg 产出的 16k 单声道 wav（clip_audio 保证），
+      用标准库 wave 读成 numpy 交给 transcribe 更短也更稳，
+      顺带把 av 从关键路径上摘掉（它只剩「某人 --audio 传了怪格式」时的兜底）。
+    """
+    import wave
+    import numpy as np
+    with wave.open(str(path), "rb") as w:
+        ch, sw, sr, n = (w.getnchannels(), w.getsampwidth(),
+                         w.getframerate(), w.getnframes())
+        raw = w.readframes(n)
+    if (sr, ch, sw) != (16000, 1, 2):
+        raise RuntimeError(
+            f"{path} 不是 16k 单声道 16bit wav（实际 sr={sr} ch={ch} sw={sw}）"
+            f" —— 先过 clip_audio")
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def transcribe(path: Path, model_size: str = DEFAULT_MODEL,
+               language: str = "zh", threads: int = DEFAULT_THREADS,
+               log=None) -> dict:
+    """本地转写 → [{offset_sec, end, text}, ...]
+
+    参数选择都有实测理由：
+      condition_on_previous_text=False  防止一段幻听后被当成上下文反复复读
+      vad_filter=True                   静音段不送模型（长视频省时最多的一个开关）
+      beam_size=5                       whisper 默认档，1 档快但错字明显变多
+      initial_prompt 中文提示            让输出稳定在简体 + 带标点
+
+    实测（254s 音频 / 16 核 CPU / small / int8 / 8 线程 / beam 5）：
+      ffmpeg 转 wav 0.5s · 模型加载 4.0s · 转写 102.3s = 2.48x 实时
+    """
+    os.environ.setdefault("HF_ENDPOINT", paths.HF_ENDPOINT)   # 国内镜像，同 seg_boundary
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # Windows 无符号链接权限
+    from faster_whisper import WhisperModel
+
+    t0 = time.time()
+    paths.ASR_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    m = WhisperModel(model_size, device="cpu", compute_type="int8",
+                     download_root=str(paths.ASR_MODEL_DIR),
+                     cpu_threads=max(1, int(threads)))
+    load_sec = time.time() - t0
+
+    audio = load_wav(path)
+    t1 = time.time()
+    seg_iter, info = m.transcribe(
+        audio, language=(language or None),
+        vad_filter=True, vad_parameters={"min_silence_duration_ms": 500},
+        beam_size=5, condition_on_previous_text=False,
+        initial_prompt="以下是普通话的句子。" if (language or "").startswith("zh") else None,
+    )
+    segs, last = [], t1
+    for s in seg_iter:
+        text = (s.text or "").strip()
+        if not text:
+            continue
+        segs.append({"offset_sec": float(s.start), "end": float(s.end), "text": text})
+        if log and time.time() - last > 10:      # 长视频每 10 秒报一次，便于看是否卡住
+            last = time.time()
+            log(f"      … 已转 {s.end:.0f}s / {info.duration:.0f}s")
+    elapsed = time.time() - t1
+    dur = float(getattr(info, "duration", 0) or 0)
+    return {
+        "segments": segs,
+        "duration": dur,
+        "load_sec": load_sec,
+        "elapsed": elapsed,
+        "speed": (dur / elapsed) if elapsed > 0 and dur else 0.0,
+        "language": getattr(info, "language", None),
+        "lang_prob": float(getattr(info, "language_probability", 0) or 0),
+    }
+
+
+# ─────────────────── ④ 落库 ───────────────────
+
+def asr_block_ids(con, item_uid: str) -> list[int]:
+    """该条目里【由 ASR 产生】的块 —— 用于重转前清理
+
+    判定靠 extras.producer（json），不是靠 kind：subtitle_seg 也可能是
+    seg_boundary 从真字幕切出来的，那种不能动。
+    """
+    rows = con.execute(
+        "SELECT id FROM content_block WHERE item_uid=? "
+        "AND json_extract(COALESCE(extras,'{}'),'$.producer')='asr'",
+        (item_uid,)).fetchall()
+    return [r[0] for r in rows]
+
+
+def _drop_asr_blocks(con, item_uid: str) -> int:
+    """删 ASR 块【并清掉它们的 FTS 行】
+
+    成对删不是洁癖：block_fts 的 rowid 就是 content_block.id，而 id 会复用。
+    只删主表会让 FTS 留下指向已删块的孤儿行，下一个新块拿到同一 id 时
+    裸 INSERT 撞唯一约束 —— 同样的处理在 seg_boundary._delete_blocks 里
+    已经吃过一次（累积 51852 条孤儿）。所以这里直接复用那份实现，
+    而不是写第三份。
+    """
+    from bili_digest.distill.seg_boundary import _delete_blocks
+    return _delete_blocks(
+        con, "item_uid=? AND json_extract(COALESCE(extras,'{}'),'$.producer')='asr'",
+        (item_uid,))
+
+
+def reindex_blocks(ids: list[int], log=None) -> int:
+    """把指定 id 从「已索引」集合里剔除，让下一次增量索引重编码它们
+
+    ★ 为什么必须有这一步（实测踩到）：
+      content_block 没有 AUTOINCREMENT，删块后再写会【复用 id】；
+      而「是否已索引」的判据是 key 镜像（rag_core.index_chunks 用
+      load_index_keys，不看文本），所以 --force 重跑时报「增量索引 0 条」。
+      文本没变时无害（同一文本编码相同），但换了 --model 之后文本变了
+      却不会重编码 —— 索引里留的是旧文本的向量，检索仍会返回这些块，
+      相当于【静默的错答案】，比缺答案更难发现。
+      剔除后 build_vec 会重新编码并写回，代价只是几毫秒。
+    """
+    if not ids:
+        return 0
+    try:
+        from bili_digest.paths import VEC
+        from bili_digest.retrieve import rag_core as rc
+        have = rc.load_index_keys(VEC)
+        if not have:
+            return 0
+        hit = [i for i in ids if i in have]
+        if not hit:
+            return 0
+        vi = rc.VectorIndex(VEC)
+        vi.remove(hit)
+        vi.save()
+        rc.save_index_keys(VEC, have - set(hit))
+        return len(hit)
+    except Exception as e:       # 索引不可用不该挡住「块已写入」这件事实
+        if log:
+            log(f"      重编码准备失败（{type(e).__name__}），向量可能停在旧文本上")
+        return 0
+
+
+def write_blocks(con, item_uid: str, paras: list[dict], meta: dict) -> dict:
+    """段落 → subtitle_seg 块（带 offset_sec，FTS 由 add_block 自动写）"""
+    from bili_digest.schema.core_schema import add_block
+    n = chars = 0
+    ids = []
+    for i, p in enumerate(paras):
+        text = (p.get("text") or "").strip()
+        if not text:
+            continue
+        bid = add_block(
+            con, item_uid, "subtitle_seg", text,
+            offset_sec=round(float(p.get("start") or 0), 2), seq=i,
+            extras={"producer": "asr", **meta})
+        if bid:
+            n += 1
+            chars += len(text)
+            ids.append(bid)
+    con.commit()
+    return {"blocks": n, "chars": chars, "paragraphs": len(paras), "ids": ids}
+
+
+# ─────────────────── 主流程 ───────────────────
+
+def has_real_subtitle(con, item_uid: str) -> bool:
+    """有没有【不是 ASR 来的】字幕块"""
+    r = con.execute(
+        "SELECT COUNT(*) FROM content_block WHERE item_uid=? "
+        "AND kind IN ('subtitle','subtitle_seg') "
+        "AND json_extract(COALESCE(extras,'{}'),'$.producer') IS NOT 'asr'",
+        (item_uid,)).fetchone()
+    return bool(r and r[0])
+
+
+def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
+             max_sec: float | None = DEFAULT_MAX_SEC, language: str = "zh",
+             force: bool = False, keep_audio: bool = False,
+             audio: str | None = None, index: bool = True,
+             threads: int = DEFAULT_THREADS, log=print) -> dict:
+    """单条按需转写 —— 从「无字幕」到「可检索」，一条命令走完
+
+    返回可复现的统计：每步耗时、实时倍数、段数、块数、覆盖等级变化。
+    这些数字就是这条路成败的判据（CPU 转写速度），不要替换成估算。
+    """
+    out = {"uid": item_uid, "ok": False}
+    item = con.execute("SELECT item_id, title, duration_sec FROM item WHERE uid=?",
+                       (item_uid,)).fetchone()
+    if not item:
+        out["error"] = f"库里没有这条：{item_uid}"
+        return out
+    item_id, title, dur = item[0], (item[1] or ""), (item[2] or 0)
+    out["title"] = title
+    out["duration_sec"] = dur
+
+    if has_real_subtitle(con, item_uid) and not force:
+        out["error"] = "这条已经有真字幕了，不需要 ASR（--force 可强制覆盖）"
+        return out
+
+    av = available()
+    if not av["ffmpeg"]:
+        out["error"] = "缺 ffmpeg（PATH 里找不到）"
+        return out
+    if not audio and not av["yt_dlp"]:
+        out["error"] = install_hint(av)
+        return out
+
+    # 覆盖等级：转写前后的对照，报告里要能看见 partial → full
+    try:
+        from bili_digest.quality import kb_cov
+        out["before"] = kb_cov.of_item(con, item_uid)["level"]
+    except Exception:
+        out["before"] = None
+
+    # ① 音频
+    if audio:
+        src = Path(audio)
+        if not src.exists():
+            out["error"] = f"--audio 指向的文件不存在：{src}"
+            return out
+        out["download"] = {"path": src, "seconds": 0.0, "reused": True}
+    else:
+        log(f"  [1/4] 下音频 {item_id} …")
+        d = download_audio(item_id)
+        out["download"] = d
+        log(f"        {d['bytes'] / 1048576:.1f} MB · {d['seconds']:.1f}s"
+            + ("（复用已有）" if d.get("reused") else ""))
+
+    # ② 限时长
+    log(f"  [2/4] 裁到前 {int(max_sec)}s 并转 16k wav" if max_sec
+        else "  [2/4] 转 16k wav（不裁）")
+    c = clip_audio(Path(out["download"]["path"]), max_sec)
+    out["clip"] = c
+
+    # ③ 转写
+    log(f"  [3/4] 转写 {model}/int8/{threads}线程 …")
+    tr = transcribe(c["path"], model_size=model, language=language,
+                    threads=threads, log=log)
+    out["transcribe"] = {k: v for k, v in tr.items() if k != "segments"}
+    log(f"        {tr['duration']:.0f}s 音频 / {tr['elapsed']:.1f}s 转写 "
+        f"（{tr['speed']:.1f}x 实时，模型加载 {tr['load_sec']:.1f}s）")
+
+    if not tr["segments"]:
+        out["error"] = "转写没有产出任何语音段（可能是纯音乐/无人声）"
+        if not keep_audio:
+            _cleanup(c["path"], out)
+        return out
+
+    # ④ 段落 + 落库（先删旧 ASR 块，重跑才是幂等的）
+    from bili_digest.distill import seg_boundary as sb
+    paras = sb.segment_item(tr["segments"], vecs=None)
+    dropped = _drop_asr_blocks(con, item_uid) if asr_block_ids(con, item_uid) else 0
+    meta = {"model": model, "lang": tr.get("language"),
+            "audio_sec": round(tr["duration"], 1),
+            # 时间戳统一走 now_sec()：core_schema 提供了可注入的时间源，
+            # 直接取系统时钟会被 TestTimeSource 判失败
+            "speed": round(tr["speed"], 2), "at": now_sec()}
+    w = write_blocks(con, item_uid, paras, meta)
+    out["segments"] = len(tr["segments"])
+    out["write"] = {**w, "replaced": dropped}
+
+    # ⑤ 索引
+    if index and w["blocks"]:
+        try:
+            stale = reindex_blocks(w.get("ids") or [], log=log)
+            if stale:
+                log(f"        {stale} 块 id 被复用，已从索引剔除待重编码")
+            from bili_digest.tools import build_kb_index as bi
+            r = bi.build_vec(con, verbose=False, rebuild=False)
+            out["index"] = r
+            log(f"  [4/4] 增量索引 {r.get('indexed', 0)} 条 {r.get('seconds', 0):.1f}s")
+        except Exception as e:                   # 索引失败不该抹掉已写入的块
+            out["index_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+            log(f"  [4/4] 索引失败：{out['index_error']}（块已写入，可手动 kb index）")
+    else:
+        log("  [4/4] 跳过索引")
+
+    if not keep_audio:
+        _cleanup(c["path"], out)
+
+    try:
+        from bili_digest.quality import kb_cov
+        out["after"] = kb_cov.of_item(con, item_uid)["level"]
+        out["asr_hint"] = kb_cov.of_item(con, item_uid).get("asr_hint")
+    except Exception:
+        out["after"] = None
+
+    out["ok"] = bool(w["blocks"])
+    return out
+
+
+def _cleanup(wav: Path, out: dict) -> None:
+    """删中间产物 —— 音频只是中转，留着白占空间"""
+    try:
+        if wav.exists():
+            wav.unlink()
+            out["audio_removed"] = str(wav)
+    except OSError:
+        pass
+
+
+def candidates(con, limit: int = 30, lo: int = 15, hi: int = 1800) -> list[dict]:
+    """「有内容但没字幕」的条目，按时长升序 —— 也就是「转起来最便宜的先来」
+
+    为什么按时长升序而不是价值排序：ASR 的成本与时长线性，
+    而这条路的成败判据就是「单条要等多久」。先把便宜跑完，才知道要不要继续。
+    """
+    rows = con.execute("""
+        SELECT i.uid, i.item_id, i.title, i.duration_sec, COUNT(b.id) n
+        FROM item i JOIN content_block b ON b.item_uid = i.uid
+        WHERE NOT EXISTS (SELECT 1 FROM content_block s WHERE s.item_uid = i.uid
+                          AND s.kind IN ('subtitle','subtitle_seg')
+                          AND json_extract(COALESCE(s.extras,'{}'),'$.producer') IS NOT 'asr')
+        GROUP BY i.uid
+        HAVING n > 0 AND i.duration_sec BETWEEN ? AND ?
+        ORDER BY i.duration_sec
+        LIMIT ?""", (lo, hi, limit)).fetchall()
+    return [{"uid": r[0], "item_id": r[1], "title": r[2],
+             "duration_sec": r[3], "n_blocks": r[4]} for r in rows]

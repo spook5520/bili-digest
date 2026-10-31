@@ -307,6 +307,14 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
     if bits:
         plan.append((None, [" · ".join(bits)], "raw"))
 
+    # 复习段放在摘要之前：复习的第一步是「先别看下面」，所以它必须在所有
+    # 给答案的段落之上。挪到文末就等于让人先把答案读完再自测 —— 那是无效复习。
+    if provided.get("review", True):
+        from bili_digest.output import review_sheet as _rv
+        rl = _rv.build_review_section(ctx, provided)
+        if rl:
+            plan.append(("复习", rl, "h2"))
+
     if provided.get("summary"):
         plan.append(("摘要", [provided["summary"]], "h2"))
 
@@ -469,7 +477,8 @@ def build_note(con: sqlite3.Connection, item_uid: str,
                insights: list[dict] | None = None,
                topics: list[str] | None = None,
                evidence_ids: list[int] | None = None,
-               archive_dir: str | None = None) -> tuple[str, dict]:
+               archive_dir: str | None = None,
+               review: bool = True) -> tuple[str, dict]:
     """生成一篇 Obsidian 笔记
 
     三层分工（原实现把三者混在一个 132 行 / 40 分支的函数里）：
@@ -485,7 +494,8 @@ def build_note(con: sqlite3.Connection, item_uid: str,
     budget = compute_budget(ctx["item"], ctx["blocks"])
     provided = {"summary": summary, "key_points": key_points,
                 "insights": insights, "topics": topics,
-                "evidence_ids": evidence_ids, "related": related}
+                "evidence_ids": evidence_ids, "related": related,
+                "review": review}
     plan = _plan_sections(ctx, provided)
     text = _render_note(ctx, budget, provided, plan, archive_dir)
     return text, budget

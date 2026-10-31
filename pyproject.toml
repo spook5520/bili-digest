@@ -34,6 +34,8 @@ review = ["fsrs>=5.0"]
 tokenizer = ["cppjieba-py-dat"]
 # MCP server 需要官方 SDK
 mcp = ["mcp>=1.0"]
+# 按需 ASR（给无字幕条目补字幕）；不装不影响任何既有功能
+asr = ["faster-whisper>=1.0", "yt-dlp>=2024.1"]
 
 [project.scripts]
 kb = "bili_digest.cli.main:main"

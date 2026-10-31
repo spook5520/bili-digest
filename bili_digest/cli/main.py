@@ -53,6 +53,7 @@ from bili_digest.cli.commands.fetch import cmd_fetch, cmd_import, cmd_discover, 
 from bili_digest.cli.commands.distill import cmd_derive, cmd_synth
 from bili_digest.cli.commands.inspect import cmd_graph, cmd_health, cmd_stats, cmd_expand, cmd_browse, cmd_weekly, cmd_quiz, cmd_rot, cmd_highlights, cmd_popularity, cmd_trends
 from bili_digest.cli.commands.admin import cmd_why, cmd_harvest, cmd_bases, cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
+from bili_digest.cli.commands.asr import cmd_asr
 
 
 def main() -> int:
@@ -286,6 +287,25 @@ def main() -> int:
     p.add_argument("--hops", type=int, default=2)
     p.add_argument("--stats", action="store_true")
     p.set_defaults(fn=cmd_graph)
+
+    p = sub.add_parser("asr", help="按需转写：给无字幕条目补字幕（默认只转前 30 分钟）")
+    p.add_argument("uid", nargs="?", help="条目 uid 或 BV 号")
+    p.add_argument("--list", action="store_true",
+                   help="列出「有内容但无字幕」的条目（按时长升序，便宜的先转）")
+    p.add_argument("--limit", type=int, default=20, help="--list 列几条（默认 20）")
+    p.add_argument("--model", default="small",
+                   help="whisper 模型（tiny/base/small/medium；默认 small）")
+    p.add_argument("--max-minutes", type=float, default=30.0,
+                   help="限时长：只转前 N 分钟（默认 30）")
+    p.add_argument("--all", action="store_true", help="不裁剪，整条转")
+    p.add_argument("--language", default="zh", help="语言（zh/en/auto…）")
+    p.add_argument("--threads", type=int, default=8, help="CPU 线程数（默认 8）")
+    p.add_argument("--force", action="store_true", help="已有字幕/已转过也重跑")
+    p.add_argument("--keep-audio", action="store_true", help="保留转写用的 wav")
+    p.add_argument("--audio", help="用本地音频文件，跳过下载")
+    p.add_argument("--no-index", action="store_true", help="只写块，不建向量索引")
+    p.add_argument("--dry", action="store_true", help="只看时长/估算/依赖，不下载不转写")
+    p.set_defaults(fn=cmd_asr)
 
     p = sub.add_parser("stats", help="统计")
     p.add_argument("--check", action="store_true",

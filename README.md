@@ -168,6 +168,24 @@ python -m bili_digest fetch BVTestExample --meta-only    # 只取元数据，不
 `batch_refine` 固定抓元数据 + 字幕 + 评论（不含弹幕：短视频常无字幕，而评论的信息
 密度比弹幕稳），遇风控自适应冷却。
 
+### 补字幕（按需 ASR）
+
+```bash
+python -m bili_digest asr --list                 # 有内容但没字幕的条目（按时长升序）
+python -m bili_digest asr BVxxxxxxxxxx           # 转一条（默认只转前 30 分钟）
+python -m bili_digest asr BVxxxxxxxxxx --dry     # 只看时长/估算/依赖，不下载不转写
+python -m bili_digest asr BVxxxxxxxxxx --all     # 整条转（2 小时视频约 48 分钟）
+```
+
+需要 `faster-whisper` + `yt-dlp` + `ffmpeg`（`pip install "bili-digest[asr]"`）。
+实测 16 核 CPU / small / int8 = **2.5x 实时** —— 一条 4 分钟视频约 100 秒转写，
+所以**默认限 30 分钟**，不做批量（全部待转写音频 81.6 小时，CPU 要 32 小时机时）。
+
+转写产出写进 `subtitle_seg`，与实际字幕切出的段落块同一口径，
+覆盖等级随之从「无字幕」变成「有字幕」，检索立刻能命中。
+注意：转写只是补素材，之前基于「无字幕」提炼出的摘要已经过时，
+需要的话再跑一次 `derive --uid ... --force`。
+
 ### 提炼
 
 ```bash
