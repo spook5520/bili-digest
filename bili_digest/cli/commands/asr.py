@@ -32,6 +32,9 @@ def cmd_asr(a) -> None:
             for r in rows:
                 print("    %-42s %5ds  %s" % (
                     r["uid"], r["duration_sec"] or 0, (r["title"] or "")[:40]))
+            print("  以上只列 ≤%.0f 分钟的条目（限时长默认值）；更长的用 "
+                  "--max-minutes 放宽，或直接 asr <uid> --all 整条转" % (
+                      a.max_minutes or 30))
             print("  用法：kb asr BVxxxxxxxxxx")
             return
 
