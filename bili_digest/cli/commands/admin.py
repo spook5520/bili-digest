@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""管理类命令：建库 / 屏蔽 / 分级 / 提问 / 采纳 / 批注 / 索引 / 权重"""
+
+import argparse
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+
+# 必须先导入 paths：模块分目录后，是它把 8 个子目录挂上 sys.path 的。
+# 少了这一行，下面的 `import core_schema` 之类的短名导入会解析不到
+# （实测报 ModuleNotFoundError: No module named 'core_schema'）。
+from bili_digest import paths  # noqa: F401  （导入即生效，不需要它的名字）
+
+from bili_digest.schema import core_schema as cs
+from bili_digest.quality import lifecycle as lc
+from bili_digest.retrieve import rag_core as rc
+from bili_digest.paths import source_key, bili_uid
+from bili_digest import paths as cs_paths
+from bili_digest.schema.core_schema import (BLOCK_KINDS, TIER_CACHE, TIER_KNOWLEDGE,
+                         TIER_RAW, connect)
+
+DEFAULT_DB = str(cs_paths.DB)
+DEFAULT_VEC = str(cs_paths.VEC)
+
+from bili_digest.cli.helpers import db_of, _as_uid
+
+
+def cmd_init(a):
+    con = db_of(a)
+    mode = cs.ensure_fts(con)
+    print(f"  已建库 {a.db}")
+    print(f"  schema v{cs.SCHEMA_VERSION}  FTS 方案 {mode}"
+          f"（jieba {'可用' if cs.has_jieba() else '缺失，已退到 trigram'}）")
+    con.close()
+
+
+def cmd_block(a):
+    con = db_of(a)
+    if a.action == "add":
+        cs.add_block_rule(con, a.kind, a.value, a.label, a.reason)
+        con.commit()
+        print(f"  已加屏蔽 {a.kind}:{a.value}"
+              f"{' (' + a.label + ')' if a.label else ''}")
+        print("  提示：跑 `kb.py retier --apply` 让已入库内容也生效")
+    elif a.action == "rm":
+        cur = con.execute("DELETE FROM blocklist WHERE kind=? AND value=?",
+                          (a.kind, a.value))
+        con.commit()
+        print(f"  已删 {cur.rowcount} 条规则")
+    elif a.action == "list":
+        rules = cs.load_blocklist(con)
+        for kind in BLOCK_KINDS:
+            items = rules[kind]
+            if items:
+                print(f"  [{kind}] {len(items)} 条")
+                for e in items[:20]:
+                    print(f"      {e['value']}"
+                          f"{'  ' + e['label'] if e['label'] else ''}")
+    con.close()
+
+
+def cmd_retier(a):
+    con = db_of(a)
+    r = lc.sweep(con, apply=a.apply)
+    print(f"  扫描 {r['total']} 条")
+    for t, n in sorted(r["by_tier"].items(), key=lambda x: -x[1]):
+        print(f"    {t:<12} {n}")
+    if a.expire:
+        e = lc.expire(con, apply=a.apply)
+        print(f"  TTL 到期 {e['expired']}  容量淘汰 {e['evicted']}  "
+              f"事后屏蔽 {e['blocked_knowledge']}")
+    print("  演练模式；加 --apply 生效" if not a.apply else "  已生效")
+    con.close()
+
+
+def cmd_question(a):
+    """待验证问题的池子 —— 由 `kb.py synth --questions` 产出，人来标记已解决
+
+    为什么该有独立入口（一次博弈论审视的结论）：
+      审视「哪些机制输入为零」时发现 open_question 一直是空的。
+      查原因：annotate.py 的注释写着「由 synthesize --questions 产出」，
+      但 synthesize 实际只写 synthesis 表 —— 承诺的路径没接上，成了死表。
+      三种「零输入」的原因不同，解法也不同：
+        open_question  【没有入口】→ 补入口（本条）
+        blocklist      有入口但没用 → 那是选择，不是缺陷
+        mark           刚建 → 等积累
+    """
+    con = db_of(a)
+    from bili_digest.distill import annotate
+    annotate.ensure_table(con)
+
+    if a.resolve or a.drop:
+        qid = a.resolve or a.drop
+        st = "answered" if a.resolve else "dropped"
+        cur = con.execute("UPDATE open_question SET status=? WHERE id=?", (st, qid))
+        con.commit()
+        if cur.rowcount:
+            print(f"  ✓ 问题 #{qid} → {st}")
+        else:
+            print(f"  没有 #{qid}")
+        con.close()
+        return
+
+    rows = con.execute("""SELECT id,question,how,status,created_at FROM open_question
+                          ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, id""").fetchall()
+    if not rows:
+        print("  问题池是空的。先跑 kb.py synth --questions 产出一批待验证问题。")
+        con.close()
+        return
+    open_n = sum(1 for r in rows if r["status"] == "open")
+    print(f"  待验证问题 {len(rows)} 个（未解决 {open_n}）\n")
+    for r in rows:
+        mark = {"open": "·", "answered": "✓", "dropped": "×"}.get(r["status"], "?")
+        print(f"  {mark} #{r['id']:<4} {r['question'][:76]}")
+        if a.verbose and r["how"]:
+            print(f"        为什么现有材料答不了: {r['how'][:70]}")
+    print(f"\n  标记已解决: kb.py question --resolve <id>")
+    print(f"  放弃:       kb.py question --drop <id>")
+    con.close()
+
+
+def cmd_mark(a):
+    """给条目打/去「重要」标记 —— marked 维度（权重 0.20）的写入路径"""
+    from bili_digest.quality import lifecycle as lc
+    con = db_of(a)
+    uid = _as_uid(a.uid)
+    row = con.execute("SELECT item_id,title FROM item WHERE uid=?", (uid,)).fetchone()
+    if not row:
+        print(f"  库里没有 {uid}")
+        con.close()
+        return
+    before = lc.score_item(con, uid)["score"]
+    lc.set_mark(con, uid, a.name, not a.off)
+    after = lc.score_item(con, uid)["score"]
+    act = "取消" if a.off else "打上"
+    print(f"  {act}「{a.name}」标记: {row['item_id']}  {str(row['title'])[:40]}")
+    print(f"  分数 {before:.3f} → {after:.3f}（{after - before:+.3f}）")
+    print(f"  提示：跑 kb.py retier --apply 才会写进 lifecycle 表")
+    con.close()
+
+
+def cmd_pick(a):
+    """记一次「采纳」—— 检索后哪条真的有用。
+
+    这是本项目唯一的【真实反馈信号】：它同时说明「这条对」与
+    「它排在第几名」。（此前只记了问了什么、命中几条，没记哪条被用了，
+    导致「评分好不好」「排序对不对」都只能靠抽样看标题来判断。）
+    """
+    from bili_digest.quality import obs
+    con = db_of(a)
+    obs.ensure_pick_table(con)
+
+    if a.list:
+        rows = con.execute("SELECT * FROM pick_log ORDER BY id DESC LIMIT 30").fetchall()
+        if not rows:
+            print("  还没有采纳记录。用法：先 kb.py search \"...\"，再看结果，"
+                  "然后 kb.py pick <第几条>")
+            con.close()
+            return
+        print(f"  最近 {len(rows)} 条采纳:")
+        for r in rows:
+            it = con.execute("SELECT item_id, title FROM item WHERE uid=?",
+                             (r["item_uid"],)).fetchone()
+            print(f"    #{r['rank']:<2} {r['item_uid'].split(':')[-1]:<14} "
+                  f"{str(it['title'])[:36] if it else '(条目已不在)'}"
+                  f"{'  · ' + r['note'] if r['note'] else ''}")
+        # 排名分布 —— 这是「排序质量」的直接证据
+        dist = {}
+        for r in con.execute("SELECT rank, COUNT(*) n FROM pick_log "
+                             "WHERE rank IS NOT NULL GROUP BY rank ORDER BY rank"):
+            dist[r["rank"]] = r["n"]
+        if dist:
+            tot = sum(dist.values())
+            top1 = dist.get(1, 0)
+            print("  排名分布: " + " · ".join(f"{k}位×{v}" for k, v in dist.items()))
+            print(f"  top1 占比 {top1/tot*100:.0f}%（越高说明排序越准）")
+        con.close()
+        return
+
+    if a.uid:
+        # 直接指定条目（跳过「第几条」）
+        uid = _as_uid(a.uid)
+        it = con.execute("SELECT item_id,title FROM item WHERE uid=?", (uid,)).fetchone()
+        if not it:
+            print(f"  库里没有 {uid}")
+            con.close()
+            return
+        lq = obs.last_query(con)
+        ok = obs.log_pick(con, 0, uid, query_id=lq["id"] if lq else None,
+                          question=lq["question"] if lq else None, note=a.note)
+        print(f"  {'✓' if ok else '✗'} 采纳 {it['item_id']}  {str(it['title'])[:44]}")
+        con.close()
+        return
+
+    if not a.rank:
+        print("  用法: kb.py pick <第几条>   或   kb.py pick --uid BVxxxx  或  kb.py pick --list")
+        con.close()
+        return
+
+    lq = obs.last_query(con)
+    if not lq:
+        print("  还没有检索记录 —— 先跑一次 kb.py search")
+        con.close()
+        return
+
+    # 从【存下来的命中】里取第 rank 条 —— 不再重跑查询。
+    #
+    # 为什么不能重跑（这是设计上的一个错误，实测才发现）：
+    #   重跑的 top_k / granularity 未必与用户当时看的一致，于是「第 N 条」
+    #   可能是另一个块。实测：search 显示第 2 条是某条讲 FRIDA hook 的字幕，
+    #   而重跑后 pick 2 记成了另一个条目，并且 pick 2 与 pick 4 指向同一条。
+    #   采纳记录的意义就在于「用户确实看到的哪一条」，重跑会破坏这个语义。
+    stored = None
+    try:
+        if lq.get("hits_json"):
+            stored = json.loads(lq["hits_json"])
+    except Exception:
+        stored = None
+
+    if not stored:
+        print("  最近那次查询没有存下命中（可能是旧版本记的）—— 重新 search 一次再来")
+        con.close()
+        return
+    if len(stored) < a.rank:
+        print(f"  最近查询「{lq['question']}」当时只列出 {len(stored)} 条，"
+              f"没有第 {a.rank} 条")
+        con.close()
+        return
+    h = stored[a.rank - 1]
+    uid = h.get("uid")
+    ok = obs.log_pick(con, a.rank, uid, query_id=lq["id"], question=lq["question"],
+                      block_id=h.get("block_id"), note=a.note)
+    it = con.execute("SELECT item_id,title FROM item WHERE uid=?", (uid,)).fetchone()
+    print(f"  {'✓' if ok else '✗'} 采纳最近查询「{lq['question']}」的第 {a.rank} 条")
+    print(f"     {str(it['title'])[:52] if it else uid}")
+    print(f"     {str(h.get('text'))[:70]}")
+    con.close()
+
+
+def cmd_note(a):
+    from bili_digest.output import obsidian_out as oo
+    con = db_of(a)
+    if a.list:
+        # lifecycle 的主键列是 item_uid（不是 uid）
+        for r in con.execute(
+                "SELECT i.uid,i.title,l.tier FROM item i "
+                "LEFT JOIN lifecycle l ON l.item_uid=i.uid "
+                "WHERE COALESCE(l.tier,?) IN (?,?) ORDER BY i.saved_at DESC LIMIT ?",
+                (TIER_CACHE, TIER_KNOWLEDGE, TIER_RAW, a.limit)):
+            print(f"  {r['tier'] or '?':<10} {r['uid']:<24} {(r['title'] or '')[:44]}")
+        con.close()
+        return
+    if not a.vault:
+        raise SystemExit("需要 --vault 指定 Obsidian vault 路径")
+    uids = a.uid or []
+    if a.all:
+        # 注意列名是 item_uid（lifecycle 表），不是 uid ——
+        # 这条分支此前没被跑过（没人用 --all 导出过笔记），错误一直藏着
+        #
+        # 档位不该是硬门槛（见 README 的「评分的定位」），所以这里留口子：
+        # 默认仍是 knowledge + raw（vault 是给人看的视图，一次从 79 篇变 353 篇
+        # 会失焦），但 --tier 可指定、--all-tiers 可全导。
+        if getattr(a, "all_tiers", False):
+            tiers = (TIER_CACHE, TIER_KNOWLEDGE, TIER_RAW, "discarded")
+        elif getattr(a, "tier", None):
+            tiers = tuple(t.strip() for t in a.tier.split(",") if t.strip())
+        else:
+            tiers = (TIER_KNOWLEDGE, TIER_RAW)
+        ph = ",".join("?" * len(tiers))
+        uids = [r[0] for r in con.execute(
+            f"SELECT item_uid FROM lifecycle WHERE tier IN ({ph})", tiers)]
+    if not uids:
+        raise SystemExit("没指定 --uid 也没有可输出的条目")
+    for uid in uids:
+        try:
+            rel = oo.suggest_related(con, uid)
+            # 取 LLM 提炼结果（含证据编号）一并写入笔记。
+            # 用 oo.collect_derived 而不是在这里再取一遍 —— 两条入口
+            # （本命令与 obsidian_out 的 CLI）各写一遍时，CLI 那条漏了整件事。
+            d = oo.collect_derived(con, uid)
+            p = oo.write_note(con, uid, a.vault, a.subdir, related=rel,
+                              summary=d.get("summary"),
+                              key_points=d.get("key_points"),
+                              insights=d.get("insights"),
+                              topics=d.get("topics"),
+                              evidence_ids=d.get("evidence_ids"))
+            lc.touch(con, uid)
+            print(f"  {p.name}")
+        except SystemExit as e:
+            print(f"  {uid}: {e}")
+    con.commit()
+    con.close()
+
+
+def cmd_index(a):
+    con = db_of(a)
+    # --rebuild：清空重建。
+    #
+    # 为什么必须给一个入口（实测查出来的缺口）：
+    #   usearch 索引里会累积【孤儿向量】—— 块被删了（或重新提炼覆盖）
+    #   而索引里的向量还在。清理前的实测是 57756 个向量 vs 可索引 57752 个块，
+    #   孤儿 6128 个（9.2%，约 12.8MB）。
+    #
+    #   而 check_index --fix 【不回收它们】：那个「重建」只重建 FTS
+    #   与对齐 vec_state，不碰 usearch。所以在此之前整个项目
+    #   【没有任何入口】能回收这些孤儿 —— 只能眼看着它涨。
+    #
+    #   影响不只是空间：usearch 的图结构里多了无用的连接，
+    #   会轻微影响召回质量（有孤立向量时 Recall@10 = 87.7%，
+    #   清理后见 check_index 的读数）。
+    #
+    #   rebuild 要全量编码（约 6 万块 / 11 分钟），所以要显式调用，
+    #   不该塞进 fix 那种「快速修复」路径里。
+    if getattr(a, "rebuild", False):
+        print("  ⚠ 清空重建：会全量重新编码（6 万块约 5~7 分钟）")
+        n_cb = con.execute("SELECT COUNT(*) FROM content_block").fetchone()[0]
+        vi = rc.VectorIndex(a.vec, dtype=a.dtype, rebuild=True)
+        r = rc.index_chunks(con, vi, rebuild=True, verbose=True)
+        print(f"  重建完成：库 {n_cb} 块 → 索引 {vi.size} 条"
+              f"（回收孤儿 {max(0, n_cb - vi.size) if vi.size else '?'}）")
+        con.close()
+        return
+    vi = rc.VectorIndex(a.vec, dtype=a.dtype)
+    print(f"  向量后端 {vi.mode}  当前 {vi.size} 条  内存 {vi.memory_mb():.1f}MB")
+    if vi.mode == "numpy":
+        print("  [!] 未装 usearch，退到内存暴力扫描。")
+        print("      小规模可用；到十万级请装：pip install usearch==2.9.2")
+    r = rc.index_chunks(con, vi)
+    print(f"  新增 {r['new']}，跳过 {r['skipped']}"
+          f"{'，耗时 ' + str(r.get('elapsed')) + 's' if r.get('elapsed') else ''}")
+    print(f"  索引总量 {vi.size}  内存 {vi.memory_mb():.1f}MB  → {a.vec}")
+    con.close()
+
+
+def cmd_adapter(a):
+    from bili_digest.adapters import adapters
+    print("  已注册平台：")
+    for name in adapters.ADAPTERS:
+        try:
+            adapters.get_adapter(name)
+            state = "可用"
+        except NotImplementedError:
+            state = "占位（接口已定）"
+        except Exception:
+            state = "需要凭证"
+        print(f"    {name:<10} {state}")
+
+
+def cmd_blocksuggest(a):
+    """屏蔽增强（block_plus.py）—— 逻辑与参数都委托，本函数只负责建连接"""
+    from bili_digest.distill import block_plus as bp
+    con = db_of(a)
+    con.row_factory = sqlite3.Row
+    try:
+        bp.run(a, con)
+    finally:
+        con.close()
+
+
+def cmd_lateon(a):
+    """晚交互重排缓存：构建 / 查看状态
+
+    只在被显式调用时才构建 —— 模型 1.25 GB，不能让它成为「默认要下」的东西。
+    构建后 retrieve 的 item 粒度会自动用它（见 retrieve/lateon.py）。
+    """
+    from bili_digest.retrieve import lateon as lo
+    con = db_of(a)
+    try:
+        if getattr(a, "build", False):
+            r = lo.build(con, force=getattr(a, "force", False))
+            if r.get("built"):
+                print("  ✓ 已构建：%d 条 · %.1f 秒 · %.1f MB" % (
+                    r["items"], r["seconds"], r["mb"]))
+            else:
+                print("  · 缓存已是最新（%s）" % r.get("reason", ""))
+            return 0
+        ok = lo.available(con)
+        print("  缓存：%s" % (paths.LATEON_CACHE if paths.LATEON_CACHE.is_file() else "（无）"))
+        print("  状态：%s" % ("可用（指纹匹配）" if ok else "不可用（未构建或已过期）"))
+        if not ok:
+            print("  构建：python kb.py lateon --build")
+        return 0
+    finally:
+        con.close()
+
+
+def cmd_weights(a):
+    """源权重（source_weight.py）—— 逻辑委托"""
+    from bili_digest.quality import source_weight as sw
+    con = db_of(a)
+    con.row_factory = sqlite3.Row
+    try:
+        sw.run(a, con)
+    finally:
+        con.close()
+
+
+def cmd_annotate(a):
+    """我的思考（annotate.py）—— 逻辑委托"""
+    from bili_digest.distill import annotate as an
+    con = db_of(a)
+    con.row_factory = sqlite3.Row
+    try:
+        an.run(a, con)
+    finally:
+        con.close()
