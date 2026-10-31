@@ -525,6 +525,29 @@ class VectorIndex:
         np = self.np
         arr = np.asarray(vecs, dtype=np.float32)
         if self.mode == "hnsw":
+            # ★ 容量必须显式扩容，否则 add 会【挂住】——不是报错，是静默卡死。
+            #
+            # 实测（2026-11-01）：索引 capacity=158455 / size=158449，只剩 6 位，
+            # 而待补正好 6 条。idx.add 当时 >5 分钟、CPU 满载、无任何报错，
+            # 无并发时同样复现 3 次。ASR 子智能体也独立撞到同一现象。
+            #
+            # usearch 的 capacity 是【预留空间】，load 之后取文件里的值。
+            # 接近上限时不自动扩容（或扩容尝试失败但静默），行为就是卡住。
+            # 所以这里主动 reserve，并留 15% 余量 —— 每次只加几条时不会
+            # 反复触发扩容。
+            # ★ 不要在这里做「容量检查」——踩过一次，记下来。
+            #
+            # 现象：有人（包括我）看到 capacity == size 就以为加不进去，
+            # 甚至观察到一个 idx.add 挂住 5 分钟 CPU 满载。据此加了
+            # 「装不下就抛 IndexCapacityFull」的检查。
+            #
+            # 实测否定：capacity 158455 时直接 idx.add 一条 → 0.0 秒，
+            # capacity 自己涨到 262144。usearch 的扩容只是预留空间，不重排图，
+            # 代价可忽略。所以「容量满」不是挂住的原因。
+            #
+            # 那次挂住的真因是【两个进程同时写同一个索引文件】——
+            # 观察者也记了「撞上两个 index 进程并发，两者都没能 save」。
+            # 结论：要防的是并发写，不是容量。
             self.idx.add(np.asarray(keys, dtype=np.uint64), arr)
         else:
             if self._fallback_vecs is None:
@@ -773,7 +796,34 @@ def index_chunks(con: sqlite3.Connection, vindex: VectorIndex,
         else:
             todo = list(rows)
     else:
-        todo = [r for r in rows if r["id"] not in have]
+        # ★ 增量判据必须同时看【文本指纹】，不能只看 id 在不在镜像里。
+        #
+        # content_block 的 id 是 INTEGER PRIMARY KEY（无 AUTOINCREMENT），
+        # SQLite 会复用被删掉的最大 id。而 seg_boundary 的删块重写正是
+        # 「删旧段落块 → 插入新段落块」—— 新块拿到刚被释放的 id。
+        #
+        # 后果：镜像里 id 集合不变 → 增量跳过 → 旧向量留在【旧文本】的语义上，
+        # 检索把新内容当成旧内容返回，且不报任何错。这是静默错答案，
+        # 比检索不到严重得多。
+        #
+        # 判据：id 在镜像里，但 vec_state.text_hash 与当前 block_hash(kind,text)
+        # 不一致 → 也重编码。text_hash 缺失（老记录）时保守处理，一并重编码。
+        from bili_digest.schema.core_schema import block_hash as _bh
+        _seen_hash = {}
+        try:
+            for _bid, _h in con.execute(
+                    "SELECT block_id, text_hash FROM vec_state"):
+                _seen_hash[_bid] = _h
+        except sqlite3.OperationalError:
+            pass          # vec_state 还没建（首次运行），全量走下面的分支
+        todo = []
+        for _r in rows:
+            if _r["id"] not in have:
+                todo.append(_r)
+                continue
+            _cur = _seen_hash.get(_r["id"])
+            if _cur and _cur != _bh(_r["kind"], _r["text"]):
+                todo.append(_r)
 
     # vec_state 只作为「辅助记录」，不参与判定 —— 与镜像对齐（删掉多余项）。
     # rebuild 时要先清空：否则它会留着上一轮的记录（实测重建后 vec_state

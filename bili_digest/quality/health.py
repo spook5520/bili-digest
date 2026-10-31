@@ -143,6 +143,27 @@ def snapshot(full: bool = False) -> dict:
     except Exception as e:
         rows["抓取失败"] = ("WARN", "-", str(e)[:50])
 
+    # ⑦b 向量索引容量余量
+    #
+    # usearch 的 capacity 是 HNSW 的预留空间，而它【没有 reserve()】、
+    # 构造时也没有 capacity 参数 —— 容量不够时只能扩图（158k 规模下极慢，
+    # 实测 idx.add >5 分钟 CPU 满载且不报错，看起来就是卡死）。
+    #
+    # 所以余量必须提前看：剩得少就提示 rebuild，别等到 add 挂住才发现。
+    # 阈值 2%：一次扩库几十条时不会撞上，又不至于留太多浪费。
+    try:
+        from bili_digest.retrieve import rag_core as _rc
+        _vi = _rc.VectorIndex(str(paths.VEC), readonly=True)
+        _sz, _cap = _vi.size, int(getattr(_vi.idx, "capacity", 0) or 0)
+        _free = _cap - _sz
+        if _cap and _free <= max(3, int(_cap * 0.02)):
+            rows["索引余量"] = ("WARN", "仅剩 %d 位（%d/%d）" % (_free, _sz, _cap),
+                                "跑 kb index --rebuild 重置水位")
+        else:
+            rows["索引余量"] = ("OK", "剩 %d 位（%d/%d）" % (_free, _sz, _cap), "")
+    except Exception as e:
+        rows["索引余量"] = ("WARN", "-", str(e)[:40])
+
     # ⑧ 晚交互重排缓存（可选功能，缺失不算故障）
     try:
         import os

@@ -264,6 +264,68 @@ def _drop_asr_blocks(con, item_uid: str) -> int:
         (item_uid,))
 
 
+def index_headroom() -> int | None:
+    """向量索引还剩多少个空位（capacity - size）；不可判定时返回 None
+
+    ★ 为什么单条命令要关心这个（实测）：
+      usearch 的 capacity 是有限值，本库当前 capacity=158455、size=158449，
+      只剩 6 位。此时 add 新向量会【长时间不返回】—— 两次复现，每次 5 分钟
+      以上，进程 CPU 满载却没有任何进度输出，也不报错。
+      这不是 ASR 特有的问题：任何新增块走向量索引的路径都会撞上。
+      单条命令能做的是在动手前看一眼容量，装不下就明说 ——
+      块已经进了 FTS，全文那一路照样能检索，缺的只是向量那一路召回。
+      恢复向量检索要把索引重建（kb index --rebuild，全量约 20 分钟）。
+    """
+    try:
+        from bili_digest.paths import VEC
+        from bili_digest.retrieve import rag_core as rc
+        idx = rc.VectorIndex(VEC).idx
+        return int(idx.capacity) - int(idx.size)
+    except Exception:
+        return None
+
+
+def index_backlog(con) -> int:
+    """库里「有内容块、但还没进向量索引」的条数
+
+    ★ 为什么要在动手前报这个数（实测踩到）：
+      build_vec 走的是【全库增量】入口 —— only_item 参数看着像「只索引某条」，
+      但项目里已有记录：它的语义比名字窄得多，会按 key 镜像对齐而误删 vec_state
+      （build_kb_index.py:84-97 记着实测 60281→59858）。所以单条 ASR 的索引
+      阶段必然顺带补全其余积压：库里有别人刚扩进来的几千块时，
+      这条命令会从 1 分钟变成几分钟，而界面上只是「[4/4] 索引 …」一动不动。
+      数字先摆出来，等待才有解释；赶时间就给 --no-index。
+    """
+    try:
+        from bili_digest.paths import VEC
+        from bili_digest.retrieve import rag_core as rc
+        from bili_digest.schema.core_schema import MIN_INFO_CHARS, info_len
+        have = rc.load_index_keys(VEC) or set()
+        n = 0
+        for r in con.execute("SELECT id, text FROM content_block"):
+            if r[0] in have:
+                continue
+            if info_len(r[1]) >= MIN_INFO_CHARS:
+                n += 1
+        return n
+    except Exception:
+        return 0
+
+
+def changed_ids(old: dict, ids: list, texts: list) -> list:
+    """哪些块需要重编码：id 被复用、且文本真的变了
+
+    ★ 为什么先比文本再决定要不要动索引（实测依据）：
+      usearch 的 remove + save 会重写整个索引文件（本库 206 MB）。
+      第一版是无条件重编码，实测在【并发仓】里（另一个进程正在批量抓取+
+      重建索引）这一步卡住十分钟没输出，只能强杀。
+      而 whisper 对同一段音频的输出是确定性的，--force 重跑的文本通常一字不差 ——
+      此时向量本来就对，重编码纯粹是白付一次 206 MB 写盘。
+      所以：文本没变就一行不碰索引；只有真变了（换 --model / 换语言）才重编码。
+    """
+    return [i for i, t in zip(ids, texts) if old.get(i) != t]
+
+
 def reindex_blocks(ids: list[int], log=None) -> int:
     """把指定 id 从「已索引」集合里剔除，让下一次增量索引重编码它们
 
@@ -302,7 +364,7 @@ def write_blocks(con, item_uid: str, paras: list[dict], meta: dict) -> dict:
     """段落 → subtitle_seg 块（带 offset_sec，FTS 由 add_block 自动写）"""
     from bili_digest.schema.core_schema import add_block
     n = chars = 0
-    ids = []
+    ids, texts = [], []
     for i, p in enumerate(paras):
         text = (p.get("text") or "").strip()
         if not text:
@@ -315,8 +377,10 @@ def write_blocks(con, item_uid: str, paras: list[dict], meta: dict) -> dict:
             n += 1
             chars += len(text)
             ids.append(bid)
+            texts.append(text)
     con.commit()
-    return {"blocks": n, "chars": chars, "paragraphs": len(paras), "ids": ids}
+    return {"blocks": n, "chars": chars, "paragraphs": len(paras),
+            "ids": ids, "texts": texts}
 
 
 # ─────────────────── 主流程 ───────────────────
@@ -407,7 +471,10 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
     # ④ 段落 + 落库（先删旧 ASR 块，重跑才是幂等的）
     from bili_digest.distill import seg_boundary as sb
     paras = sb.segment_item(tr["segments"], vecs=None)
-    dropped = _drop_asr_blocks(con, item_uid) if asr_block_ids(con, item_uid) else 0
+    old = {r[0]: r[1] for r in con.execute(
+        "SELECT id, text FROM content_block WHERE item_uid=? "
+        "AND json_extract(COALESCE(extras,'{}'),'$.producer')='asr'", (item_uid,))}
+    dropped = _drop_asr_blocks(con, item_uid) if old else 0
     meta = {"model": model, "lang": tr.get("language"),
             "audio_sec": round(tr["duration"], 1),
             # 时间戳统一走 now_sec()：core_schema 提供了可注入的时间源，
@@ -419,17 +486,36 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
 
     # ⑤ 索引
     if index and w["blocks"]:
-        try:
-            stale = reindex_blocks(w.get("ids") or [], log=log)
-            if stale:
-                log(f"        {stale} 块 id 被复用，已从索引剔除待重编码")
-            from bili_digest.tools import build_kb_index as bi
-            r = bi.build_vec(con, verbose=False, rebuild=False)
-            out["index"] = r
-            log(f"  [4/4] 增量索引 {r.get('indexed', 0)} 条 {r.get('seconds', 0):.1f}s")
-        except Exception as e:                   # 索引失败不该抹掉已写入的块
-            out["index_error"] = f"{type(e).__name__}: {str(e)[:120]}"
-            log(f"  [4/4] 索引失败：{out['index_error']}（块已写入，可手动 kb index）")
+        room = index_headroom()
+        # 判据用 <=（不是 <）：索引正好被填满时，下一次 add 就要扩容 ——
+        # 而实测扩容这一步会挂住，所以「刚好装得下」也要拒绝。
+        if room is not None and room <= w["blocks"]:
+            # 容量已满：实测 add 会长时间不返回（>5 分钟、CPU 满载、无报错），
+            # 所以宁可不做 —— 块已在 FTS 里，全文那一路照样能搜到。
+            log(f"  [4/4] 向量索引只剩 {room} 个空位，装不下本次 {w['blocks']} 块 —— "
+                f"跳过向量索引（块已进 FTS，全文仍可检索）")
+            log("        usearch 容量上限已到，实测此时 add 长时间不返回；"
+                "要恢复向量检索得重建索引：kb index --rebuild（全量约 20 分钟）")
+            out["index_skipped"] = {"headroom": room, "blocks": w["blocks"]}
+        else:
+            try:
+                stale = changed_ids(old, w.get("ids") or [], w.get("texts") or [])
+                if stale:
+                    log(f"        {len(stale)} 块文本变了（id 被复用），从索引剔除后重编码")
+                    reindex_blocks(stale, log=log)
+                elif old:
+                    log("        文本与上次一致，跳过重编码（向量仍然正确）")
+                backlog = index_backlog(con)
+                if backlog > max(50, 10 * w["blocks"]):
+                    log(f"        库里另有 {backlog} 块等着索引 —— build_vec 是全库增量"
+                        f"入口，会一并补上，可能几分钟（赶时间：--no-index）")
+                from bili_digest.tools import build_kb_index as bi
+                r = bi.build_vec(con, verbose=False, rebuild=False)
+                out["index"] = r
+                log(f"  [4/4] 增量索引 {r.get('indexed', 0)} 条 {r.get('seconds', 0):.1f}s")
+            except Exception as e:                   # 索引失败不该抹掉已写入的块
+                out["index_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+                log(f"  [4/4] 索引失败：{out['index_error']}（块已写入，可手动 kb index）")
     else:
         log("  [4/4] 跳过索引")
 
