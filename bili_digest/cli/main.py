@@ -815,6 +815,19 @@ def cmd_graph(a):
         con.close()
 
 
+def cmd_health(a):
+    """库健康总览（quality/health.py）
+
+    为什么单列一个子命令：检查器此前分散在 check_index / doctor / kb_cov /
+    lateon 四处，想知道整体状态得挨个跑再在脑子里拼 —— 而「拼起来」这一步
+    没人做，某个维度坏几周也未必被发现。
+    """
+    from bili_digest.quality import health as _h
+    rows = _h.snapshot(full=getattr(a, "full", False))
+    for ln in _h.render(rows):
+        print(ln)
+
+
 def cmd_stats(a):
     con = db_of(a)
     s = cs.stats(con)
@@ -1515,8 +1528,12 @@ def main():
 
     p = sub.add_parser("stats", help="统计")
     p.add_argument("--check", action="store_true",
-                   help="跑完整的索引一致性检查（多 4 秒；深度检查用 python quality/check_index.py）")
+                   help="跑完整的索引一致性检查（多 4 秒；深度检查用 python -m bili_digest.quality.check_index）")
     p.set_defaults(fn=cmd_stats)
+
+    p = sub.add_parser("health", help="库健康总览：一致性 / 新鲜度 / 覆盖 / 失败记录")
+    p.add_argument("--full", action="store_true", help="加依赖自检与登录态（会出网）")
+    p.set_defaults(fn=cmd_health)
     sub.add_parser("adapter", help="列出平台适配器").set_defaults(fn=cmd_adapter)
 
     a = ap.parse_args()

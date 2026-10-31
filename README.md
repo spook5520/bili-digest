@@ -144,10 +144,20 @@ python -m bili_digest search "问题" --deep               # 口语查询改写�
 ### 维护
 
 ```bash
-python -m bili_digest.quality.check_index           # 体检：索引一致性 / 孤儿块 / 覆盖
+python -m bili_digest health                      # 库健康总览（一个入口看全局，秒级）
+python -m bili_digest health --full               # 加依赖自检与登录态（会出网）
+python -m bili_digest.quality.check_index         # 深检：索引一致性 / 孤儿块 / 陈旧向量
 python -m bili_digest.quality.kb_cov --library    # 覆盖率分级
-python -m bili_digest graph                      # 知识图谱（同 UP / 共享主题 / 双链）
+python -m bili_digest graph                       # 知识图谱（同 UP / 共享主题 / 双链）
 ```
+
+`health` 把分散在各处的检查合成一张表：索引一致性、陈旧向量、关键词基线、
+切段完整性、提炼覆盖、规模与可读性、抓取失败记录、重排缓存。全绿退出码 0，
+有 WARN 是 1，有 FAIL 是 2，可以直接当 CI 门禁。
+
+为什么单列这个入口：检查器此前分散在四处，想知道整体状态得挨个跑再在脑子里拼，
+而「拼起来」这一步没人做 —— 本项目真出现过某个维度坏了两周没被发现（关键词
+基线只有读没有写，refresh 每次都走重建路径）。
 
 ### 速度
 
