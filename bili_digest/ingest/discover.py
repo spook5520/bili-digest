@@ -287,7 +287,30 @@ def run(a, con=None) -> dict:
     try:
         from bili_digest.schema.core_schema import backlog_gate, connect as _cs_connect
         from bili_digest.paths import DB as _DB
-        backlog_gate(con or _cs_connect(_DB), "搜索发现新内容")
+        _c = con or _cs_connect(_DB)
+        _pass = False
+        # ★ 例外：这次搜索是【为某个开放问题找答案】时放行。
+        #
+        # 护栏的本意是「别囤积」，但「我有个问题，去找能回答它的内容」不是囤积 ——
+        # 它恰恰是「输出决定输入」的正常运转。不加这个例外，两条路会同时堵死：
+        #   · batch_refine --order value  抓的是标题碰巧相关的那几条（空壳标题
+        #     往往与内容无关，实测一条都没命中）
+        #   · discover --keyword          被护栏拦下
+        # 用户因此无法为自己的问题去找任何新内容 —— 这才是真断点。
+        if getattr(a, "keyword", None):
+            try:
+                from bili_digest.quality import agenda as _ag
+                _ktok = _ag._content_tokens(_c, a.keyword)
+                for _qid, _q in _ag.open_questions(_c):
+                    if _ktok & _ag._content_tokens(_c, _q):
+                        _pass = True
+                        print(f"  ✓ 放行：搜索词与开放问题 #{_qid}「{_q[:28]}」相关"
+                              f" —— 这是有目的地找，不是囤积")
+                        break
+            except Exception:
+                pass
+        if not _pass:
+            backlog_gate(_c, "搜索发现新内容")
     except SystemExit:
         raise
     except Exception:

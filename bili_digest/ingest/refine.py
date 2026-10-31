@@ -479,8 +479,29 @@ def pick_queue(con, limit: int, order: str = "saved",
                     print(f"  value 序：{hit} 条与开放问题相关，排在最前")
                 else:
                     # 静默退化最危险：用户以为按「我关心的事」排了，其实是热度序。
+                    #
+                    # 还要说清【为什么】没有相关的 —— 实测踩到：登记了「安卓逆向 hook
+                    # 怎么做」，value 序仍报「候选 15 条里没有相关」，因为候选是空壳，
+                    # 而空壳的标题往往与它真正的内容无关（「这到底是什么游戏」可能
+                    # 讲的就是逆向）。value 序只看标题，所以这种情况必然发生。
+                    #
+                    # 区分两种情形，给的下一步完全不同：
+                    #   · 候选里有已提炼的条目 → 是这个方向库里确实没有待抓内容
+                    #   · 候选全是空壳         → 标题不可信，先把它们抓了再看
+                    _with_sum = con.execute(
+                        "SELECT COUNT(*) FROM item i WHERE i.uid IN (%s) AND "
+                        "EXISTS(SELECT 1 FROM derived d WHERE d.item_uid=i.uid)"
+                        % ",".join("?" * len(rows)),
+                        [r["uid"] for r in rows]).fetchone()[0]
                     print(f"  value 序：候选 {len(rows)} 条里没有与开放问题相关的"
                           f"（问题池 {len(qs)} 条）—— 已退化为热度序")
+                    if _with_sum == 0:
+                        print("    候选全是空壳，标题往往与真正的内容无关 —— "
+                              "先把这批抓了（含内容后再对照才准）")
+                    else:
+                        print(f"    候选里 {_with_sum} 条已有提炼，说明这个方向"
+                              f"库里确实没有待抓内容 —— 要么去 discover 搜新的，"
+                              f"要么先在 kb question 里细化问题")
             else:
                 print("  value 序：问题池为空 —— 退化为热度序。"
                       "先 kb question --add 登记几个长期问题")
