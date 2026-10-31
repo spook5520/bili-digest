@@ -140,6 +140,36 @@ def ndcg(gains: list, k: int = 10) -> float:
     return dcg / idcg if idcg else 0.0
 
 
+def context_precision(gains: list, k: int = 10, rel: int = 2) -> float:
+    """RAGAS 的 context precision@k —— **块级**指标
+
+    为什么需要它（本项目此前的评估测不出块级改动）：
+      nDCG 与 R@10 都只看「正确答案这个条目在不在结果里」，而同一条目有多种块
+      （字幕段 / 摘要 / 评论 / 弹幕），块级排序怎么变，指标都不动 —— 实测过：
+      改 kinds 三档 R@10 一点不变。于是「评论该不该排前面」这类问题无法回答。
+
+      context precision 判的是**块**：相关的块有没有被排到无关的前面。
+
+    公式（docs.ragas.io，Context Precision）：
+      CP@K = Σ_{k=1..K} (Precision@k × v_k) / 总相关项数
+      Precision@k = 前 k 项里相关的个数 / k
+      v_k ∈ {0,1} 表示第 k 位是否相关
+
+    rel=2 的由来：判定是 0-3 四档（0 无关 / 1 相关但不答 / 2 有部分答案 /
+    3 专门回答）。「有部分答案及以上」算相关，与 RAGAS 默认同口径。
+    """
+    g = gains[:k]
+    total_rel = sum(1 for x in g if x is not None and x >= rel)
+    if total_rel == 0:
+        return 0.0
+    acc, tp = 0.0, 0
+    for i, x in enumerate(g):
+        if x is not None and x >= rel:
+            tp += 1
+            acc += tp / (i + 1)
+    return acc / total_rel
+
+
 def build_queries(con, kind: str = "title", limit: int = 40) -> list:
     """造查询集：三档难度"""
     out = []
@@ -286,8 +316,13 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
     import statistics
 
     def score_with(kw: dict, label: str):
-        """用给定参数对【已有判定】重排，算 nDCG —— 不再调 LLM（全部命中缓存）"""
-        nd = []
+        """用给定参数对【已有判定】重排，算 nDCG 与 context precision
+
+        nDCG 看「条目对不对」，context precision 看「相关的块有没有被
+        不相关的挡在后面」—— 后者才能测出块级改动（改 kinds 时 nDCG 不动，
+        CP 会动，实测 title 档 +0.0580）。
+        """
+        nd, cps = [], []
         for uid, q, pool, gains in rows:
             gmap = {}
             for (bid, _t, _u), g in zip(pool, gains):
@@ -300,8 +335,10 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
                     g.append(gmap[bid])
             if g:
                 nd.append(ndcg(g, k))
+                cps.append(context_precision(g, k))
         m = statistics.mean(nd) if nd else 0.0
-        print(f"    {label:<40} nDCG@{k} {m:.4f}  (n={len(nd)})")
+        cp = statistics.mean(cps) if cps else 0.0
+        print(f"    {label:<32} nDCG@{k} {m:.4f}  CP@{k} {cp:.4f}  (n={len(nd)})")
         return m
 
     print("═══ 结果 ═══\n")
@@ -309,7 +346,10 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
     dist = Counter(g for _u, _q, _p, gs in rows for g in gs)
     tot = sum(dist.values())
     nd_all = [ndcg(g, k) for _u, _q, _p, g in rows]
-    print(f"  池内 nDCG@{k} 均值 {statistics.mean(nd_all):.4f}")
+    cp_all = [context_precision(g, k) for _u, _q, _p, g in rows]
+    print(f"  池内 nDCG@{k} 均值 {statistics.mean(nd_all):.4f}"
+          f"  ·  CP@{k} 均值 {statistics.mean(cp_all):.4f}"
+          f"  （CP 标准差 {statistics.stdev(cp_all):.4f}）")
     print(f"  含「3 分（专门回答）」的查询: "
           f"{sum(1 for _u,_q,_p,g in rows if 3 in g)}/{len(rows)}")
     print(f"\n  分数分布（共 {tot} 对）:", end=" ")
