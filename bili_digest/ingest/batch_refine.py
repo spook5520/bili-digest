@@ -278,12 +278,14 @@ def main():
     ap.add_argument("--cooldown", type=int, default=DEFAULT_COOLDOWN)
     ap.add_argument("--max", type=int, default=0, help="本次最多跑几条（0=全部）")
     ap.add_argument("--order", default="saved",
-                    choices=["saved", "hot", "short", "empty"],
+                    choices=["saved", "hot", "short", "empty", "value"],
                     # 注意：argparse 的 help 会把 % 当格式符，百分号要写 %%
                     help="挑队列的顺序：saved=收藏时间（默认）· "
                          "hot=播放量（产出高一个数量级，实测 ρ=0.903）· short=时长 · "
                          "empty=补完全空壳的条目（按块数升序，1800 秒内优先；"
-                         "库里 722 个条目 0 块，占 57%%）")
+                         "库里 722 个条目 0 块，占 57%%）· "
+                         "value=先补与「我登记的问题」相关的那批，再按热度 "
+                         "（问题池空时退化为 hot 并明说）")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--reset", action="store_true")
     a = ap.parse_args()

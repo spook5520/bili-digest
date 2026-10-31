@@ -429,6 +429,16 @@ def pick_queue(con, limit: int, order: str = "saved",
                   " CASE WHEN COALESCE(i.duration_sec,0) BETWEEN 180 AND 1800"
                   " THEN 0 ELSE 1 END ASC,"
                   " COALESCE(i.duration_sec,999999) ASC"),
+        # ★ value：按「与开放问题的相关性」再按热度。
+        #
+        # 前四种排序全是【客观属性】（收藏时间 / 播放量 / 时长 / 块数），
+        # 没有一条来自「我关心什么」。而库里那期批判「第二大脑」的视频说得很清楚：
+        # 只按客观属性囤，和留在原处没区别；要有【已定义的问题】当筛子。
+        #
+        # 相关性的判断在 Python 里做（分词交集，SQL 表达不了），
+        # 所以这条走下面的特殊路径：先按热度取一批，再用 agenda 打分重排。
+        "value": ("COALESCE(json_extract(i.extras,'$.view'),"
+                  "json_extract(i.extras,'$.play'),0) DESC"),
     }.get(order, "COALESCE(i.saved_at,0) DESC")
 
     # 队列排除「已判定素材不足」的条目（extractable = 0）。
@@ -448,6 +458,34 @@ def pick_queue(con, limit: int, order: str = "saved",
         ORDER BY {order_sql}
         LIMIT ?
     """, (*params, fetch_n)).fetchall()
+
+    # value 序：先按热度取一批，再用「与开放问题的相关性」重排。
+    # 只对候选集重排，成本是几百次分词交集，零 token。
+    if order == "value" and rows:
+        try:
+            from bili_digest.quality import agenda as _ag
+            qs = _ag.open_questions(con)
+            if qs:
+                _qtok = [(qid, q, _ag._tokens(q)) for qid, q in qs]
+                scored = []
+                for r in rows:
+                    toks = _ag._tokens(r["title"] or "")
+                    best = max((len(t & toks) for _i, _q, t in _qtok), default=0)
+                    scored.append((best, r))
+                scored.sort(key=lambda x: -x[0])     # 稳定排序，同分保持热度序
+                rows = [r for _s, r in scored]
+                hit = sum(1 for s, _r in scored if s >= 2)
+                if hit:
+                    print(f"  value 序：{hit} 条与开放问题相关，排在最前")
+                else:
+                    # 静默退化最危险：用户以为按「我关心的事」排了，其实是热度序。
+                    print(f"  value 序：候选 {len(rows)} 条里没有与开放问题相关的"
+                          f"（问题池 {len(qs)} 条）—— 已退化为热度序")
+            else:
+                print("  value 序：问题池为空 —— 退化为热度序。"
+                      "先 kb question --add 登记几个长期问题")
+        except Exception as e:
+            print(f"  [!] value 排序失败（退回热度序）: {type(e).__name__}: {str(e)[:50]}")
 
     if respect_block and rows:
         try:
