@@ -36,6 +36,34 @@ def gaps(con, thin_topic: int = 5, min_empty_ratio: float = 0.5) -> list:
     """从结构里找缺口，返回 [{kind, what, why, hint}]"""
     out = []
 
+    # ⓪ 先看「有没有资格谈补内容」
+    #
+    # 这条是踩出来的：harvest 报「R星 只差 1 条」，我拿它去 kb discover 搜索，
+    # 项目自己的护栏直接拦下 —— 592 条空壳未抓时拒绝发现新内容，
+    # 提示「收集不处理是 PKM 反模式」。
+    #
+    # 护栏是对的。所以 harvest 的建议必须带上这个前提：手里还有一大堆积压时，
+    # 「再抓新主题」不是下一步，「先把已有的抓完」才是。否则它就变成
+    # 鼓励囤积的工具 —— 正好是它想解决的问题。
+    try:
+        total = con.execute("SELECT COUNT(*) FROM item").fetchone()[0]
+        empty = con.execute(
+            "SELECT COUNT(*) FROM item i WHERE NOT EXISTS("
+            "  SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid)").fetchone()[0]
+        if total and empty / total > 0.25:
+            out.append({
+                "kind": "先清积压",
+                "what": "%d/%d 条还没有任何内容（%.0f%%）"
+                        % (empty, total, 100.0 * empty / total),
+                "why": "下面所有「该补哪个主题」的建议都建立在「已有内容处理完」之上。"
+                       "积压过半时再去找新主题，就是收集不处理 —— 项目自己的 "
+                       "discover 护栏也会拦（它的原话：PKM 的典型反模式）",
+                "hint": "下面三条是结构观察，不是马上要做的动作",
+                "action": "python -m bili_digest.ingest.batch_refine --order empty",
+            })
+    except Exception:
+        pass
+
     # ① 接近成型的选题：只差 1~2 条就能到阈值
     #
     # 第一版报「710 个主题成员少于 5 条」—— 等于没说，因为 738 个主题里
