@@ -52,7 +52,7 @@ from bili_digest.cli.commands.search import cmd_search
 from bili_digest.cli.commands.fetch import cmd_fetch, cmd_import, cmd_discover, cmd_refine
 from bili_digest.cli.commands.distill import cmd_derive, cmd_synth
 from bili_digest.cli.commands.inspect import cmd_graph, cmd_health, cmd_stats, cmd_expand, cmd_browse, cmd_weekly, cmd_quiz, cmd_rot, cmd_highlights, cmd_popularity, cmd_trends
-from bili_digest.cli.commands.admin import cmd_harvest, cmd_bases, cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
+from bili_digest.cli.commands.admin import cmd_why, cmd_harvest, cmd_bases, cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
 
 
 def main() -> int:
@@ -291,6 +291,10 @@ def main() -> int:
     p.add_argument("--check", action="store_true",
                    help="跑完整的索引一致性检查（多 4 秒；深度检查用 python -m bili_digest.quality.check_index）")
     p.set_defaults(fn=cmd_stats)
+
+    p = sub.add_parser("why", help="解释某条为什么是这个分级（因子分解）")
+    p.add_argument("uid", help="条目 uid 或 BV 号")
+    p.set_defaults(fn=cmd_why)
 
     p = sub.add_parser("harvest", help="从产出结构反推缺口（该补哪些主题）")
     p.add_argument("--thin", type=int, default=5, help="主题少于几条算「差一点成型」（默认 5）")

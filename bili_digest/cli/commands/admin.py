@@ -35,6 +35,50 @@ DEFAULT_VEC = str(cs_paths.VEC)
 from bili_digest.cli.helpers import db_of, _as_uid
 
 
+def cmd_why(a) -> None:
+    """解释某条为什么是这个分级 —— 因子分解 + 关键维度
+
+    为什么需要：score_from_prefetch 一直返回 factors（每个因子乘权重后的贡献），
+    但没有任何命令暴露它 —— 分级结果看得见，原因看不见。Scorer 上那个
+    top_factors()（贡献最大的 n 个）零调用，是同一个缺口的另一半。
+    """
+    from bili_digest.quality import lifecycle as lc
+    con = db_of(a)
+    uid = _as_uid(a.uid)
+    # 用 score_from_prefetch 而不是 score_item —— 后者是旧的逐条实现，不返回 factors。
+    # lifecycle 里两套打分并存（旧的单条查、新的批量预取），只有新的带因子分解。
+    item = con.execute("SELECT * FROM item WHERE uid=?", (uid,)).fetchone()
+    if not item:
+        print("  没有这条：%s" % uid)
+        con.close()
+        return
+    _d = {k: item[k] for k in item.keys()}
+    try:
+        s = lc.score_from_prefetch(_d, lc._prefetch(con), lc.load_blocklist(con))
+    except Exception:
+        s = lc.score_item(con, uid)
+    if not s:
+        print("  没有这条：%s" % uid)
+        con.close()
+        return
+    # tier 在 lifecycle 表上，不在 item —— 两表 join
+    row = con.execute(
+        "SELECT l.tier, i.title FROM item i "
+        "LEFT JOIN lifecycle l ON l.item_uid=i.uid WHERE i.uid=?", (uid,)).fetchone()
+    print("  %s" % ((row["title"] or "")[:60] if row else ""))
+    print("  分级 %-10s 得分 %.4f" % (row["tier"] if row else "?", s["score"]))
+    print()
+    print("  %-14s %8s %8s %8s" % ("因子", "权重", "取值", "贡献"))
+    for name, w, v, c in sorted(s.get("factors") or [], key=lambda x: -abs(x[3])):
+        print("  %-14s %8.4f %8.4f %+8.4f" % (name, w, v, c))
+    print()
+    for k in ("density", "quality", "freshness", "source", "cps", "ttl"):
+        if k in s:
+            print("  %-12s %s" % (k, s[k]))
+    if s.get("blocked"):
+        print("  屏蔽：%s" % s.get("block_reason"))
+    con.close()
+
 def cmd_harvest(a) -> None:
     """从产出结构反推缺口（选题 / 孤立笔记 / 批注覆盖）
 
