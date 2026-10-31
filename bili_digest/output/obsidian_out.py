@@ -97,6 +97,13 @@ def note_filename(item: dict) -> str:
     title = (item.get("title") or "未命名").strip()
     title = re.sub(r'[\\/:*?"<>|]', "_", title)
     title = title.replace("[", "【").replace("]", "】")
+    # ★ # 也必须清理，而且比方括号更隐蔽：
+    #   Obsidian 的 [[笔记#小节]] 语法里 # 是「跳到某小节」的分隔符，
+    #   而 B站标题大量带 #话题#（实测 53/6240 个双链因此断掉）：
+    #     [[在某鱼看到…挑战一下这个~#打印机#联想M1024…(BV17m411B7vi)]]
+    #   Obsidian 读成「笔记『在某鱼看到…』的『打印机#联想…』小节」，
+    #   而磁盘上没有那个文件 —— 链接直接失效，且不报错。
+    title = title.replace("#", "＃")
     # 控制字符必须清掉：NUL 会让 write_text 抛 ValueError: embedded null
     # character。实测 1271 条里 1 条的 B站标题含 \x00（"…看\x00\x00简介"）。
     title = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", title)
