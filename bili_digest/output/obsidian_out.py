@@ -300,6 +300,50 @@ def _collect_note_context(con: sqlite3.Connection, item_uid: str) -> dict:
     return ctx
 
 
+def _cite_state(cites, by_id) -> tuple:
+    """核验一条断言的引用 → (已验证时间戳, 未验证时间戳, 对不上数, 引用总数)
+
+    三态而不是两态，因为「没有引文」和「引文对不上」是两回事：
+      verified  quote 在该块文本里 —— 可回查
+      unknown   只有 id、没有 quote（旧格式）—— id 可能对，但无法自证
+      bad       quote 不在该块里，或 id 查不到块 —— 块 id 复用后的错指
+
+    把 unknown 也标成 ⚠ 会误伤「id 恰好正确」的那批（实测旧格式 102 条里
+    相当一部分块没被重建过），标记一旦大面积误报，读者就不看了。
+    """
+    from bili_digest.quality import fix_cites as _fc
+    from bili_digest.distill import extract as _ex
+    ok, unk, bad = [], [], 0
+    raw = cites if isinstance(cites, list) else []
+    for c in raw:
+        cid, q = _fc._id_of(c), _fc._quote_of(c)
+        b = by_id.get(cid)
+        if b is None:
+            bad += 1
+            continue
+        ts = "%02d:%02d" % (divmod(int(b.get("offset_sec") or 0), 60))
+        if not q:
+            unk.append(ts)
+        elif q in (b["text"] or ""):
+            ok.append(ts)
+        else:
+            bad += 1
+    return ok, unk, bad, len(_ex.cite_ids(cites))
+
+
+def _cite_note(total: int, verified: int, unknown: int, bad: int) -> str:
+    """段首的一行核验说明 —— 只在这条笔记有未验证/对不上的引用时出现"""
+    if not (unknown or bad):
+        return ""
+    bits = []
+    if bad:
+        bits.append("%d 条对不上原文（标 ⚠）" % bad)
+    if unknown:
+        bits.append("%d 条只有 id 没有引文，无法自证（标 ?）" % unknown)
+    return ("*引用核对：共 %d 条，%d 条已验证；%s。*"
+            % (total, verified, "；".join(bits)))
+
+
 def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
     """决定「有哪些段、每段放什么」—— 纯逻辑，可单测
 
@@ -367,24 +411,34 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
     if provided.get("insights"):
         by_id = {b["id"]: b for b in blocks}
         lines = []
+        n_bad = n_all = n_ok = n_unk = 0
         for it in provided["insights"]:
             claim = it.get("claim") if isinstance(it, dict) else str(it)
             if not claim:
                 continue
-            refs = []
-            # cites 有两种格式：[123] 或 [{'id':123,'quote':'…'}]（新格式带引文）。
-            # 直接 by_id.get(cid) 在新格式下变成 get(dict) →
-            # TypeError: unhashable type: 'dict' —— 实测 5/10 条导出直接失败。
-            # 走 cite_ids 归一化（项目里读取 cites 的唯一入口）。
-            from bili_digest.distill import extract as _ex2
+            # 引用要核验：能回查到原文才给时间戳。
+            # 此前是无条件取 cite 指向的块 —— 块 id 会被复用（docs-cites修复.md），
+            # 于是一半的洞察会显示【错误的时间戳】，读者照着去核对会发现原文对不上。
             _cs = (it.get("cites") or []) if isinstance(it, dict) else []
-            for cid in _ex2.cite_ids(_cs):
-                b = by_id.get(cid)
-                if b:
-                    m, s = divmod(int(b["offset_sec"] or 0), 60)
-                    refs.append(f"{m:02d}:{s:02d}")
-            lines.append(f"- {claim}" + (f"  `{' '.join(refs)}`" if refs else ""))
+            _q = chr(96)
+            ok, unk, bad, _tot = _cite_state(_cs, by_id)
+            n_all += _tot          # 按【引用】计数，不按洞察条数 —— 一条洞察可挂多条引用
+            n_ok += len(ok)
+            n_unk += len(unk)
+            n_bad += bad
+            ts = ok + unk
+            if bad:
+                tag = ("  %s%s%s" % (_q, " ".join(ts), _q)) if ts else ""
+                lines.append("- " + claim + tag + "  %s⚠ %d 条对不上原文%s" % (_q, bad, _q))
+            elif unk:
+                lines.append("- " + claim + "  %s%s ?%s" % (_q, " ".join(ts), _q))
+            else:
+                lines.append("- " + claim + (
+                    ("  %s%s%s" % (_q, " ".join(ts), _q)) if ts else ""))
         if lines:
+            note = _cite_note(n_all, n_ok, n_unk, n_bad)
+            if note:
+                lines = [note, ""] + lines
             plan.append(("洞察", lines, "h2"))
 
     # 证据：只列被引用的

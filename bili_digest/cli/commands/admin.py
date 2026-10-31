@@ -109,17 +109,12 @@ def cmd_selfheal(a) -> None:
     分开能让「看状态」与「动数据」两件事各有明确的心理预期。
     """
     from bili_digest.quality import selfheal as _sh
-    from bili_digest.quality import health as _h
-    before = _h.snapshot(full=False)
-    acts = _sh.plan(allow_llm=getattr(a, "allow_llm", False))
-    if getattr(a, "dry", False) or not acts:
-        for ln in _sh.render(acts):
-            print(ln)
-        return
-    results = _sh.execute(acts)
-    ver = _sh.verify(before)
-    for ln in _sh.render(acts, results, ver):
-        print(ln)
+    # 只调 run() —— 流程与 python -m bili_digest.quality.selfheal 完全同一份实现
+    rc = _sh.run(dry=getattr(a, "dry", False),
+                 allow_llm=getattr(a, "allow_llm", False),
+                 yes=getattr(a, "yes", False))
+    if rc:
+        raise SystemExit(rc)
 
 def cmd_moc(a) -> None:
     """为主题生成 MOC 枢纽笔记（Obsidian Graph View 的星形中心）

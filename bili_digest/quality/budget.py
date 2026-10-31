@@ -206,7 +206,11 @@ def check(con, *, actor: str, step: str, rows: int = 0,
             # 此前这个参数只在签名里、循环里没用到，于是 selfheal --yes
             # 名义上能放行、实际仍被拦。放行通道必须真的连着，否则「问人」是假的。
             if allow_over:
-                record(con, actor=actor, step=step, status="ok",
+                # ★ status 必须与「正常执行成功」区分开（2026-11-01）。
+                #   原来写的是 status="ok"，于是「人点头放行」和「没超预算、
+                #   正常跑完」在账本里长得一模一样 —— R2 要判「有没有跳过确认」
+                #   时无法区分。改用 overridden：它是【放行过】的唯一证据。
+                record(con, actor=actor, step=step, status="overridden",
                        detail=f"{k} {u[k]:g}+{n:g} > {lim[k]:g}（人已放行）",
                        rows=0, reversible=True)
                 continue

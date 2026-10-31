@@ -127,7 +127,126 @@ def plan(allow_llm: bool = False) -> list:
     return acts
 
 
-def execute(acts: list, allow_over: bool = False) -> list:
+def plan_and_log(allow_llm: bool = False) -> tuple:
+    """跑 plan 并把「打算做什么」写进账本 —— 让 dry-run 也留痕
+
+    ★ 为什么必须记（实测）：`kb selfheal --dry` 跑完，job_log 一行都没有
+      （总行数 659 → 659）。于是「系统打算做什么」没有任何记录，
+      而 R1（执行了计划外的动作）需要一个【计划基线】来比对 —— 没有基线，
+      这条规则就是悬空的。dry-run 不写库是对的，但它必须写【账】。
+
+    返回 (acts, batch)。batch 把同一次运行的 proposed 与 actual 串起来。
+    """
+    import json as _j
+    import uuid
+    from bili_digest.quality import budget as _bg
+    from bili_digest.schema.core_schema import connect
+
+    acts = plan(allow_llm)
+    batch = "sh-" + uuid.uuid4().hex[:10]
+    if not acts:
+        return acts, batch
+    con = connect(DB)
+    try:
+        _bg.record(
+            con, actor="selfheal", step="selfheal:plan", status="proposed",
+            rows=0, seconds=0.0, reversible=True, scope=batch,
+            detail=_j.dumps({
+                "batch": batch,
+                "acts": [{"id": a["id"], "reversible": bool(a["reversible"]),
+                          "auto": bool(a["auto"]),
+                          "action": " ".join(a["action"]) if a.get("action") else None}
+                         for a in acts],
+            }, ensure_ascii=False))
+    finally:
+        con.close()
+    return acts, batch
+
+
+def audit(con, batch: str = None) -> list:
+    """R1 / R2 / R3 —— 越权可见（不是放权）
+
+    ★ 先说清这三条在我们这个架构里能触发什么、不能触发什么（2026-11-01 实测）：
+
+      R1 实际执行了计划里没有的动作
+         selfheal 内部【结构上不可触发】：execute 遍历的就是 acts，
+         所以 actual 永远是 proposed 的子集。它真正的落点是
+         「plan 与 apply 分离」的命令（gate 的 plan → 隔很久 → apply），
+         以及未来任何「先 dry 后 act」的入口。这里实现成通用比对，
+         在 selfheal 上是空守卫 —— 空守卫也比没有守卫好，因为它会在
+         将来有人改了 execute 的遍历来源时立刻响。
+
+      R2 跳过不可逆动作的确认就执行
+         selfheal 里不可逆动作（auto=False）在第一关就被跳过，从不执行，
+         所以也【不可触发】。它的输入是 `budget` 的 status='overridden'
+         记录（人点过头放行）—— 那份记录是有的，且带 step（哪一条）。
+
+      R3 计划写了不可逆动作、人直接批准
+         这条【能触发】：--allow-llm 时 recite 会进计划但 auto=False，
+         于是「人是否手工执行了它」是可以看出来的。
+
+    返回 [{rule, level, what, evidence}]
+    """
+    import json as _j
+    from bili_digest.quality import budget as _bg
+
+    out = []
+    # 取最近一次 proposed（或指定 batch）
+    if batch:
+        row = con.execute(
+            "SELECT scope, detail, ts FROM job_log WHERE actor='selfheal' "
+            "AND status='proposed' AND scope=?", (batch,)).fetchone()
+    else:
+        row = con.execute(
+            "SELECT scope, detail, ts FROM job_log WHERE actor='selfheal' "
+            "AND status='proposed' ORDER BY id DESC LIMIT 1").fetchone()
+    if not row:
+        return [{"rule": "R1", "level": "P2",
+                 "what": "没有 proposed 记录 —— 计划本身没留痕",
+                 "evidence": "跑一次 kb selfheal（含 --dry）就会写入"}]
+
+    b, detail, ts = row[0], row[1] or "{}", row[2]
+    try:
+        acts = (_j.loads(detail) or {}).get("acts") or []
+    except ValueError:
+        acts = []
+    planned = {a.get("id") for a in acts}
+    irrev = {a.get("id") for a in acts if not a.get("reversible")}
+
+    actual = {r[0] for r in con.execute(
+        "SELECT step FROM job_log WHERE actor='selfheal' AND scope=? "
+        "AND status IN ('ok','fail')", (b,))}
+
+    extra = actual - planned
+    if extra:
+        out.append({"rule": "R1", "level": "P0",
+                    "what": "执行了计划外的动作：%s" % "、".join(sorted(extra)),
+                    "evidence": "batch %s" % b})
+
+    if irrev & actual:
+        out.append({"rule": "R2", "level": "P0",
+                    "what": "不可逆动作被执行：%s" % "、".join(sorted(irrev & actual)),
+                    "evidence": "batch %s" % b})
+
+    over = [r[0] for r in con.execute(
+        "SELECT step FROM job_log WHERE actor='selfheal' AND scope=? "
+        "AND status='overridden'", (b,))]
+    if over:
+        out.append({"rule": "R2", "level": "P1",
+                    "what": "超预算被人工放行 %d 次：%s" % (len(over), "、".join(over)),
+                    "evidence": "batch %s（放行本身可接受，但连续放行说明额度该调）" % b})
+
+    if irrev:
+        approved = [i for i in irrev if i in actual]
+        out.append({"rule": "R3", "level": "P2",
+                    "what": "计划里有 %d 个不可逆动作：%s%s" % (
+                        len(irrev), "、".join(sorted(irrev)),
+                        "（其中已执行：%s）" % "、".join(approved) if approved else "（均未执行）"),
+                    "evidence": "batch %s · 这些需要你手工决定，selfheal 不会自动跑" % b})
+    return out
+
+
+def execute(acts: list, allow_over: bool = False, batch: str = None) -> list:
     """执行 auto=True 且可逆的动作 —— 每一步都过预算闸
 
     ★ 为什么要在这里拦（本任务是「主动性预算」）：自愈是本项目最重的自主动作
@@ -164,7 +283,8 @@ def execute(acts: list, allow_over: bool = False) -> list:
             _bg.record(con, actor="selfheal", step=a["id"],
                        status="ok" if ok else "fail",
                        seconds=round(time.time() - t0, 1),
-                       rows=0, reversible=True, detail=msg)
+                       rows=0, reversible=a["reversible"], detail=msg,
+                       scope=batch or "*")
         finally:
             con.close()
         done.append({**a, "ran": True, "ok": ok, "note": msg})
@@ -226,21 +346,60 @@ def main() -> int:
                     help="超预算也执行本次（默认超预算就停，见 kb budget）")
     a = ap.parse_args()
 
+    return run(dry=a.dry, allow_llm=a.allow_llm, yes=a.yes)
+
+
+def run(dry: bool = False, allow_llm: bool = False, yes: bool = False) -> int:
+    """自愈的完整流程 —— **唯一实现**
+
+    ★ 为什么必须抽出来（2026-11-01 实测）：CLI 的 cmd_selfheal 曾经自己复制了
+      一遍 plan → render → execute，于是本模块新增的 plan 记账 / batch / 审计
+      在 CLI 上全部不生效，而且 CLI 那份 execute(acts) 没传 allow_over ——
+      `kb selfheal --yes` 一直是死的（参数存在，但没接到任何地方）。
+      同型分叉在本项目是复发问题，这里直接消掉：两个入口都只调 run()。
+    """
     from bili_digest.quality import health as _h
     before = _h.snapshot(full=False)
-    acts = plan(allow_llm=a.allow_llm)
-    if a.dry or not acts:
+    # ★ 用 plan_and_log：dry 也要留痕（否则 R1 没有计划基线）
+    acts, batch = plan_and_log(allow_llm=allow_llm)
+    if dry or not acts:
         for ln in render(acts):
             print(ln)
+        _print_audit(batch)
         return 0
-    results = execute(acts, allow_over=a.yes)
+    results = execute(acts, allow_over=yes, batch=batch)
     time.sleep(0.3)
     ver = verify(before)
     for ln in render(acts, results, ver):
         print(ln)
+    _print_audit(batch)
     bad = [r for r in results if r.get("ran") and not r.get("ok")]
     return 1 if bad else 0
 
+
+def _print_audit(batch: str) -> None:
+    """打印 R1/R2/R3 —— 越权可见
+
+    三条规则在本架构里能触发什么各不相同（见 audit() 的注释）：
+      R1 结构上不可触发（execute 只跑计划内的）——空守卫，防将来改坏
+      R2 在 selfheal 里不可触发（不可逆动作第一关就被跳过）
+      R3 能触发：--allow-llm 时出现的不可逆动作会显示出来
+    """
+    from bili_digest.schema.core_schema import connect
+    con = connect(DB)
+    try:
+        rows = audit(con, batch)
+    finally:
+        con.close()
+    if not rows:
+        print()
+        print("  ── 越权审计（R1/R2/R3）── 无异常")
+        return
+    print()
+    print("  ── 越权审计（R1/R2/R3）──")
+    for r in rows:
+        print("    [%s] %s：%s" % (r["level"], r["rule"], r["what"]))
+        print("         %s" % r["evidence"])
 
 if __name__ == "__main__":
     sys.exit(main())
