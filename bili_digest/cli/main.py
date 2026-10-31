@@ -52,7 +52,7 @@ from bili_digest.cli.commands.search import cmd_search
 from bili_digest.cli.commands.fetch import cmd_fetch, cmd_import, cmd_discover, cmd_refine
 from bili_digest.cli.commands.distill import cmd_derive, cmd_synth
 from bili_digest.cli.commands.inspect import cmd_graph, cmd_health, cmd_stats, cmd_expand, cmd_browse, cmd_weekly, cmd_quiz, cmd_rot, cmd_highlights, cmd_popularity, cmd_trends
-from bili_digest.cli.commands.admin import cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
+from bili_digest.cli.commands.admin import cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
 
 
 def main():
@@ -286,6 +286,12 @@ def main():
     p.add_argument("--check", action="store_true",
                    help="跑完整的索引一致性检查（多 4 秒；深度检查用 python -m bili_digest.quality.check_index）")
     p.set_defaults(fn=cmd_stats)
+
+    p = sub.add_parser("selfheal", help="自愈：发现 → 动作 → 执行 → 验证")
+    p.add_argument("--dry", action="store_true", help="只出计划，不执行")
+    p.add_argument("--allow-llm", action="store_true",
+                   help="额外允许需要 LLM 的动作（会覆盖既有提炼）")
+    p.set_defaults(fn=cmd_selfheal)
 
     p = sub.add_parser("moc", help="为主题生成 MOC 枢纽笔记（Obsidian Graph View 的星形中心）")
     p.add_argument("--vault", required=True, help="Obsidian vault 路径")

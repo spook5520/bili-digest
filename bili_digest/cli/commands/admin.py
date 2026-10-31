@@ -35,6 +35,25 @@ DEFAULT_VEC = str(cs_paths.VEC)
 from bili_digest.cli.helpers import db_of, _as_uid
 
 
+def cmd_selfheal(a):
+    """自愈：发现 → 动作 → 执行 → 验证（MAPE 的 Plan + Execute）
+
+    为什么不并进 health：health 只读不写（秒级、随时可跑），自愈会改数据。
+    分开能让「看状态」与「动数据」两件事各有明确的心理预期。
+    """
+    from bili_digest.quality import selfheal as _sh
+    from bili_digest.quality import health as _h
+    before = _h.snapshot(full=False)
+    acts = _sh.plan(allow_llm=getattr(a, "allow_llm", False))
+    if getattr(a, "dry", False) or not acts:
+        for ln in _sh.render(acts):
+            print(ln)
+        return
+    results = _sh.execute(acts)
+    ver = _sh.verify(before)
+    for ln in _sh.render(acts, results, ver):
+        print(ln)
+
 def cmd_moc(a):
     """为主题生成 MOC 枢纽笔记（Obsidian Graph View 的星形中心）
 
