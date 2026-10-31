@@ -203,7 +203,7 @@ def context_precision(gains: list, k: int = 10, rel: int = 2) -> float:
     return acc / total_rel
 
 
-def build_queries(con, kind: str = "title", limit: int = 40) -> list:
+def build_queries(con, kind: str = "title", limit: int = 40, per_item: int = 1) -> list:
     """造查询集：三档难度"""
     out = []
     if kind == "title":
@@ -244,6 +244,11 @@ def build_queries(con, kind: str = "title", limit: int = 40) -> list:
         #
         # 取【中段】而不是开头：开头常是「这是一期…」「大家好」这类套话，
         # 与条目的独特性无关，会让每个片段都命中一堆条目。
+        # ★ 每条目取几段（per_item）：默认 1 = 原有的「中段一条」，
+        #   放大它就是【同档扩充】—— 不编造、不换难度，只是把同一条目里
+        #   别的段也当查询。可行性由设计效应决定：实测 ICC=0.004（见
+        #   docs-查询集扩充.md），即同条目查询的 ΔCP 几乎不相关，
+        #   名义 n 可以当有效 n 用。
         for r in con.execute("""SELECT i.uid, i.item_id FROM item i
                                 WHERE EXISTS(SELECT 1 FROM content_block cb
                                              WHERE cb.item_uid=i.uid
@@ -259,15 +264,19 @@ def build_queries(con, kind: str = "title", limit: int = 40) -> list:
             #   是【空格分隔的字幕词】（「因为书籍没有精美画面 但我依然坚持…」），
             #   本来就几乎没有句读标点，整段被当成一句。
             #   改成按空格把词组装到目标长度：这才是「用户记得的那一小段」的粒度。
-            mid_seg = " ".join((seg[len(seg) // 2]["text"] or "").split())
-            toks = mid_seg.split(" ")
-            piece = ""
-            for t in toks:
-                if len(piece) + len(t) + 1 > 80:
-                    break
-                piece = (piece + " " + t).strip()
-            if 18 <= len(piece) <= 80:
-                out.append((r["uid"], piece))
+            picks = [len(seg) // 2] if per_item <= 1 else [
+                min(len(seg) - 1, int((i + 1) * len(seg) / (per_item + 1)))
+                for i in range(per_item)]
+            for si in picks:
+                mid_seg = " ".join((seg[si]["text"] or "").split())
+                toks = mid_seg.split(" ")
+                piece = ""
+                for t in toks:
+                    if len(piece) + len(t) + 1 > 80:
+                        break
+                    piece = (piece + " " + t).strip()
+                if 18 <= len(piece) <= 80:
+                    out.append((r["uid"], piece))
     return out[:limit]
 
 
