@@ -181,7 +181,7 @@ def load_wav(path: Path):
 
 def transcribe(path: Path, model_size: str = DEFAULT_MODEL,
                language: str = "zh", threads: int = DEFAULT_THREADS,
-               log=None) -> dict:
+               log=None, hotwords: str | None = None) -> dict:
     """本地转写 → [{offset_sec, end, text}, ...]
 
     参数选择都有实测理由：
@@ -211,6 +211,10 @@ def transcribe(path: Path, model_size: str = DEFAULT_MODEL,
         vad_filter=True, vad_parameters={"min_silence_duration_ms": 500},
         beam_size=5, condition_on_previous_text=False,
         initial_prompt="以下是普通话的句子。" if (language or "").startswith("zh") else None,
+        # hotwords：把评论/弹幕里高频出现的专有名词（Frida、KernelSU、PotPlayer…）
+        # 当偏置喂给解码器。中文 ASR 的同音错几乎全落在这类词上，
+        # 而它们恰好是弹幕评论里最常被反复拼写的东西。
+        hotwords=hotwords or None,
     )
     segs, last = [], t1
     for s in seg_iter:

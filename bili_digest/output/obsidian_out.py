@@ -442,7 +442,8 @@ def _append_top_comments(plan: list, blocks: list, limit: int = 5) -> None:
                      [f"- {fmt_loc(b)} {b['text'][:200]}" for b in top_cm], "h2"))
 
 def _render_note(ctx: dict, budget: dict, provided: dict,
-                 plan: list, archive_dir: str = None) -> str:
+                 plan: list, archive_dir: str = None,
+                 con: sqlite3.Connection = None) -> str:
     """把计划渲染成 Markdown（纯拼接，无业务判断）"""
     fm = build_frontmatter(ctx["item"], budget, ctx["tags"], ctx["colls"],
                           provided.get("topics"))
@@ -459,11 +460,21 @@ def _render_note(ctx: dict, budget: dict, provided: dict,
         L += lines
 
     # 我的思考：人写的批注，自动流程永不覆盖（存在 annotation 表）
+    #
+    # ★ render_section 的签名是 (con, item_uid)，此前只传了 uid —— TypeError
+    #   被下面的 except 吞掉，于是【annotation 表里的批注从未进过笔记】。
+    #   实测库里有 4 条真实批注（同一篇），导出的笔记却只有占位提示：
+    #   人写的东西在这条链路上等于不存在。现在显式传 con，并在没有 con 时
+    #   明确退化成占位（而不是靠异常兜底）。
     _sec = ""
-    try:
+    if con is not None:
         from bili_digest.distill import annotate as _an
-        _sec = (_an.render_section(ctx["item"]["uid"]) or "").strip()
-    except Exception:
+        _sec = (_an.render_section(con, ctx["item"]["uid"]) or "").strip()
+    # render_section 无批注时也会返回 "## 我的思考" + 一段 HTML 注释。
+    # 那段注释在阅读模式里完全不可见，等于没给落笔的地方，所以这种情况
+    # 仍走下面的 callout 占位 —— 判据是有没有真正的批注行（"- " 开头）。
+    if _sec and not any(ln.lstrip().startswith("- ")
+                        for ln in _sec.splitlines()):
         _sec = ""
     if _sec:
         L.append(_sec)
@@ -515,7 +526,8 @@ def build_note(con: sqlite3.Connection, item_uid: str,
                 "evidence_ids": evidence_ids, "related": related,
                 "review": review}
     plan = _plan_sections(ctx, provided)
-    text = _render_note(ctx, budget, provided, plan, archive_dir)
+    text = _render_note(ctx, budget, provided, plan, archive_dir,
+                          con=con)
     return text, budget
 
 
@@ -566,14 +578,37 @@ def _merge_user_notes(old: str, new: str) -> str:
     pat = ("^" + _re.escape("> [!note]- 我的思考") + _re.escape(chr(10))
            + "((?:> .*" + _re.escape(chr(10)) + ")*)")
     m = _re.search(pat, old, _re.M)
-    if not m:
-        return new
-    body = m.group(1).rstrip(chr(10))
-    if not body.strip() or body.strip() == "> 写你的判断、疑问、待办":
-        return new
-    old_head = "> [!note]- 我的思考" + chr(10) + "> 写你的判断、疑问、待办"
-    new_head = "> [!note]- 我的思考" + chr(10) + body
-    return new.replace(old_head, new_head, 1)
+    # ★ 不在这里判空返回。旧笔记有批注时用的是「## 我的思考」段（annotate
+    #   render_section 的形态），根本没有 callout —— 早退会让下面那段
+    #   「## 我的思考」保护变成死代码，用户在 Obsidian 里改的批注就被覆盖。
+    if m:
+        body = m.group(1).rstrip(chr(10))
+        if body.strip() and body.strip() != "> 写你的判断、疑问、待办":
+            old_head = "> [!note]- 我的思考" + chr(10) + "> 写你的判断、疑问、待办"
+            new_head = "> [!note]- 我的思考" + chr(10) + body
+            new = new.replace(old_head, new_head, 1)
+
+    # 「## 我的思考」是 annotate.render_section 的形态（有批注时用它）。
+    # 两种形态都要保护：用户在 Obsidian 里编辑的可能是任意一种，
+    # 只认 callout 时，改过格式的笔记重导一次就丢。
+    def _sectionOf(text):
+        m = _re.search(r"^## 我的思考[ \t]*$\n(.*?)(?=^## |^---$|\Z)",
+                       text, _re.M | _re.S)
+        return m
+
+    om = _sectionOf(old)
+    nm = _sectionOf(new)
+    if om and nm:
+        keep = om.group(1).strip(chr(10))
+        if not keep.strip():
+            return new
+        return new[:nm.start(1)] + keep + chr(10) + new[nm.end(1):]
+    if om and not nm:
+        keep = om.group(1).strip(chr(10))
+        if keep.strip():
+            return (new.rstrip(chr(10)) + chr(10) + chr(10)
+                    + "## 我的思考" + chr(10) + keep + chr(10))
+    return new
 
 
 def write_note(con: sqlite3.Connection, item_uid: str, vault: str | Path,
