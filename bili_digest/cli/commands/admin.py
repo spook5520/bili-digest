@@ -35,6 +35,18 @@ DEFAULT_VEC = str(cs_paths.VEC)
 from bili_digest.cli.helpers import db_of, _as_uid
 
 
+def cmd_bases(a):
+    """生成 Obsidian Bases 视图（表格 + 图谱）
+
+    与 kb moc 的分工：MOC 是【写死的导航页】（主题 → 成员，人读）；
+    Bases 是【可查询的数据视图】（按属性筛选/分组/着色，机器算）。
+    两者不冲突 —— 前者给结构，后者给筛法。
+    """
+    from bili_digest.output import bases as _b
+    p = _b.write(a.vault, a.name)
+    print("  已写入 %s" % p)
+    print("  表格视图 Obsidian 内置即可用；图谱视图需社区插件 Base Graph")
+
 def cmd_selfheal(a):
     """自愈：发现 → 动作 → 执行 → 验证（MAPE 的 Plan + Execute）
 
