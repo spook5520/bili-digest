@@ -2,52 +2,83 @@
 
 # bili-digest
 
-**把 B站收藏变成本地可检索的知识库**
+**B站收藏 → 本地可检索的知识库**
 
 字幕 · 弹幕 · 评论 → LLM 提炼 → 按内容搜索 · 跨条目综合 · 时间维度查询
 
-<img src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
-<img src="https://img.shields.io/badge/Deps-4-2ea043?style=for-the-badge" alt="Deps" />
-<img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="License" />
+<img src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python" />
+<img src="https://img.shields.io/badge/Deps-4-2ea043?style=flat-square" alt="Deps" />
+<img src="https://img.shields.io/badge/Offline-检索全程本地-6f42c1?style=flat-square" alt="Offline" />
+<img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License" />
 
 </div>
 
 ---
 
 B站收藏夹只能按标题找。这个工具把每个视频的**字幕、弹幕、评论**抓下来，交给 LLM
-提炼成结构化条目（摘要 · 要点 · 观众视角 · 主题词 · 洞察 · 评分），存进一个本地 SQLite
-—— 之后就能**按内容搜**。
+提炼成结构化条目（摘要 · 要点 · 观众视角 · 主题词 · 洞察 · 评分），存进一个本地
+SQLite —— 之后就能**按内容搜**。
 
 ```bash
+pip install -e .
 python -m bili_digest search "我收藏里有哪些视频讲过某个主题"
-python -m bili_digest search "这句话是哪个视频里讲的"      # 定位到具体某一句
-python -m bili_digest trends --hot 30                     # 最近哪些话题被多个 UP 在讲
-python -m bili_digest trends --author <名字>               # 某个 UP 的更新节奏
-python -m bili_digest highlights <uid>                    # 这条视频哪段值得看（按弹幕密度）
-python -m bili_digest popularity --by play                # 哪个视频更值得看
 ```
 
 检索全程在本地跑（本地 ONNX 嵌入模型 + 全文索引，无网络调用）。只有抓取（B站 API）
-和提炼（LLM 端点）会出网。**不需要 GPU，也不需要外部向量数据库** ⚡
+和提炼（LLM 端点）会出网。**不需要 GPU，也不需要外部向量数据库。**
 
-## 📦 安装
+<details>
+<summary><b>目录</b></summary>
+
+- [它解决什么问题](#它解决什么问题)
+- [安装](#安装)
+- [快速开始](#快速开始)
+- [配置](#配置)
+- [用法](#用法) — [检索](#检索) · [抓取](#抓取) · [提炼](#提炼) · [维护](#维护) · [图谱与浏览](#图谱与浏览) · [导出](#导出)
+- [它是怎么工作的](#它是怎么工作的)
+- [设计取舍](#设计取舍)
+- [作为 MCP 服务](#作为-mcp-服务)
+- [数据来源](#数据来源)
+- [许可与隐私](#许可与隐私)
+
+</details>
+
+## 它解决什么问题
+
+| | 原生收藏夹 | 本工具 |
+|:---|:---|:---|
+| 找东西 | 只认标题 | **按内容**：说了什么、哪一句、谁的观点 |
+| 跨条目 | 无 | 「哪些视频讲过同一个话题」· 矛盾点 · 综述 |
+| 时间维度 | 按收藏时间排 | 热点 / UP 时间线 / 沉寂话题 / 谁最早讲 |
+| 观众反应 | 看不到 | 弹幕密度（哪段值得看）· 高赞评论 |
+| 数据归属 | 平台 | 本地 SQLite + 本地向量索引，可备份可迁移 |
+| 给 AI 用 | 不支持 | MCP server，AI 助手直接查 |
+
+## 安装
 
 ```bash
-pip install -e .                 # 装进当前环境，同时注册 kb / kb-mcp 两个命令
-python -m bili_digest.quality.doctor   # 自检，会告诉你还缺什么
+pip install -e .                        # 注册 kb / kb-mcp 两个命令
+python -m bili_digest.quality.doctor    # 自检，会告诉你还缺什么
 ```
 
 不想装也行，`python -m bili_digest <子命令>` 与 `kb <子命令>` 等价。
-可选依赖按需装：`.[login]` 扫码登录、`.[review]` 间隔重复排期、
-`.[tokenizer]` 换切词引擎（省约 1.1 秒启动）、`.[mcp]` MCP server。
 
-## 🚀 快速开始
+可选依赖按需装：
+
+| 组 | 用途 |
+|:---|:---|
+| `.[login]` | 扫码登录（qrcode） |
+| `.[review]` | 间隔重复排期（fsrs） |
+| `.[tokenizer]` | 换切词引擎，省约 1.1 秒启动（cppjieba） |
+| `.[mcp]` | MCP server（官方 SDK） |
+
+## 快速开始
 
 ```bash
 # 1. 建库并导入收藏夹（此时只有标题，还不能按内容搜）
-python -m bili_digest init                                 # 建库（含 FTS）
-python -m bili_digest.ingest.bili_shelf sync                  # 收藏夹 → shelf.db
-python -m bili_digest.ingest.import_collections               # shelf.db → knowledge.db
+python -m bili_digest init
+python -m bili_digest.ingest.bili_shelf sync        # 收藏夹 → shelf.db
+python -m bili_digest.ingest.import_collections     # shelf.db → knowledge.db
 
 # 2. 抓内容 + 提炼（断点续跑；收尾自动切段并建索引）
 python -m bili_digest.ingest.batch_refine --batch 20 --max 60
@@ -56,11 +87,11 @@ python -m bili_digest.ingest.batch_refine --batch 20 --max 60
 python -m bili_digest search "你的问题"
 ```
 
-首次搜索会下载嵌入模型（约 90MB），之后 🔒 **离线可用**。
+首次搜索会下载嵌入模型（约 90MB），之后**离线可用**。
 
-> 💡 `--batch` 是**每批**条数，`--max` 才是本次总数 —— 不配 `--max` 会一直跑到队列空。
+> **`--batch` 是每批条数，`--max` 才是本次总数** —— 不配 `--max` 会一直跑到队列空。
 
-## ⚙️ 配置
+## 配置
 
 两项凭据，写进 `.env` 或设为环境变量。
 
@@ -78,7 +109,7 @@ KB_LLM_KEY=<key>
 `127.0.0.1:11434/v1`、LM Studio `127.0.0.1:1234/v1`，此时 key 随便填）。
 
 <details>
-<summary>全部可配置项</summary>
+<summary><b>全部可配置项</b></summary>
 
 | 变量 | 默认 | 说明 |
 | :--- | :--- | :--- |
@@ -97,70 +128,36 @@ KB_LLM_KEY=<key>
 
 </details>
 
-## 📖 用法
-
-### 抓取
-
-```bash
-python -m bili_digest fetch BVxxxxxxxxxx                       # 单条（默认抓字幕/弹幕/评论）
-python -m bili_digest fetch bilibili:BVxxxxxxxxxx              # 两种写法都认（平台前缀会被剥掉）
-python -m bili_digest fetch BVTestExample BVxxxxxxxxxx         # 一次多条
-python -m bili_digest fetch BVTestExample --meta-only          # 只取元数据，不抓内容
-```
-
-> ⚠️ `--meta-only` 只写 `item` 表（标题 / 时长 / 封面），**不产生任何内容块** ——
-> 这样建出来的条目检索不到，要等之后正常抓一次才有内容。
-
-`fetch` 是**单条 / 小批**工具：没有条数上限参数，也不带风控退避。
-要批量就交给 `python -m bili_digest.ingest.batch_refine` —— 它才是有退避、
-断点续跑、边抓边提炼的入口（见上一节）。
-
-素材选择（`meta` 元数据 · `sub` 字幕 · `dm` 弹幕 · `reply` 评论）在
-`python -m bili_digest.ingest.fetcher` 层可用，但 `fetch` 子命令只暴露
-「全抓 / 只抓元数据」两态。`batch_refine` 固定用 `meta,sub,reply` —— 不含弹幕，
-因为短视频常无字幕，而评论的信息密度比弹幕稳。触发风控（HTTP 412）时批处理
-自适应冷却，实测可连抓 60 条以上。
-
-### 提炼
-
-```bash
-python -m bili_digest derive --limit 20                # 批量
-python -m bili_digest derive --uid bilibili:BVxxxx     # 单条
-```
-
-产出摘要 / 要点 / 观众视角 / 主题词 / 洞察 / 五维评分。
+## 用法
 
 ### 检索
 
 ```bash
-python -m bili_digest search "问题"                     # 默认块粒度，定位到具体某一句
-python -m bili_digest search "问题" --granularity item   # 条目粒度（哪个视频），自动聚合 + 附摘要
-python -m bili_digest search "问题" -g item --rerank     # 同上，再加晚交互重排（top-1 更高，但慢约 5 秒）
-python -m bili_digest search "问题" --fast               # 纯全文检索，不加载嵌入模型（2.2 秒 → 1.8 秒，R@10 略降）
+python -m bili_digest search "问题"                     # 块粒度，定位到具体某一句
+python -m bili_digest search "问题" -g item              # 条目粒度（哪个视频），自动聚合 + 附摘要
+python -m bili_digest search "问题" -g item --rerank     # 加晚交互重排（top-1 更高，慢约 5 秒）
+python -m bili_digest search "问题" --fast               # 纯全文，不加载模型（2.2s → 1.8s，R@10 略降）
 python -m bili_digest search "问题" --since 30d          # 时间过滤
 python -m bili_digest search "问题" --deep               # 口语查询改写后再搜（多一次 LLM 调用）
-python -m bili_digest search "问题" --audience exclude      # 只要内容本身，不混评论与弹幕
-python -m bili_digest search "问题" -g item --audience include   # 条目粒度纳入观众反应
+python -m bili_digest search "问题" --audience exclude   # 只要内容本身，不混评论与弹幕
 ```
 
-`--audience` 是观众反应（评论/弹幕）的总开关。两个粒度此前默认**不一致**：
-block 粒度含、item 粒度排除，而 item 那个开关没暴露到 CLI —— 现在统一了，
-不给就跟各自原默认。
+`--audience` 是观众反应（评论/弹幕）的总开关。两个粒度此前默认**不一致**
+（block 含、item 排除），现已统一，不给就跟各自原默认。
 
-一个实测值得记：原以为混进 top-10 的评论是噪音，量下来**不是**。350 条里
-短垃圾（纯数字、「哈」、「好」这类）0 条，≥30 字的有信息内容占 68%，中位 40 字，
-甚至出现过「【内容总结】本视频围绕 PDF 这一文件格式展开…」这种高质量总结型评论。
+一个实测值得记：原以为混进 top-10 的评论是噪音，量下来**不是**。350 条里短垃圾
+（纯数字、「哈」、「好」）0 条，≥30 字的有信息内容占 68%，中位 40 字，甚至出现过
+「【内容总结】本视频围绕 PDF 这一文件格式展开…」这种高质量总结型评论。
 
-所以「按 kind 一刀切排除」是过度简化。真正的结构问题是**席位分配**：
+真正的结构问题是**席位分配**：
 
 ```
-              占 top-10 席位    中位长度
-comment        51%（350/684）   40 字
-subtitle_seg   29%（197/684）  423 字
+              占 top-10 席位     中位长度
+comment        51%（350/684）    40 字
+subtitle_seg   29%（197/684）   423 字
 ```
 
-评论凭数据量（9.9 万条 vs 字幕段 2775 条）霸占了过半席位，而不是凭质量。
-
+评论凭数据量（9.9 万条 vs 字幕段 2775 条）霸占过半席位，而不是凭质量。
 `--audience exclude` 的收益，按**块级**的 context precision（RAGAS 口径）实测：
 
 ```
@@ -169,9 +166,35 @@ fragment      0.9143    0.9346     +0.0203    +0.0161
 title         0.8050    0.8630     +0.0580    +0.0152   ← 超可检测下限，显著
 ```
 
-注意 ΔCP 比 ΔnDCG 大一个量级 —— 说明条目级指标一直在低估块级改动。
-治本仍是块级质量判据（CARVE, arXiv 2606.13141 主张「模态与粒度该 per-chunk
-决定」），现在至少有了能验证它的指标。
+ΔCP 比 ΔnDCG 大一个量级 —— 条目级指标一直在低估块级改动。治本仍要块级质量判据
+（CARVE, arXiv 2606.13141 主张「模态与粒度该 per-chunk 决定」），现在至少有了能验证它的指标。
+
+### 抓取
+
+```bash
+python -m bili_digest fetch BVxxxxxxxxxx            # 单条（默认抓字幕/弹幕/评论）
+python -m bili_digest fetch bilibili:BVxxxxxxxxxx   # 平台前缀会被剥掉
+python -m bili_digest fetch BVTestExample BVxxxxxxxxxx   # 一次多条
+python -m bili_digest fetch BVTestExample --meta-only    # 只取元数据，不抓内容
+```
+
+> `--meta-only` 只写 `item` 表（标题 / 时长 / 封面），**不产生任何内容块** ——
+> 这样建出来的条目检索不到，要等之后正常抓一次才有内容。
+
+`fetch` 是**单条 / 小批**工具：没有条数上限参数，也不带风控退避。要批量就交给
+`python -m bili_digest.ingest.batch_refine` —— 它才是有退避、断点续跑、边抓边提炼的入口。
+
+素材选择（`meta` / `sub` / `dm` / `reply`）在 `ingest.fetcher` 层可用，但 `fetch`
+子命令只暴露「全抓 / 只抓元数据」两态。`batch_refine` 固定用 `meta,sub,reply` ——
+不含弹幕，因为短视频常无字幕，而评论的信息密度比弹幕稳。触发风控（HTTP 412）时
+批处理自适应冷却，实测可连抓 60 条以上。
+
+### 提炼
+
+```bash
+python -m bili_digest derive --limit 10    # 提炼 10 条（自动建索引）
+python -m bili_digest refine BVxxxxxxxxxx  # 重抓并按新提示词重提炼
+```
 
 ### 维护
 
@@ -180,75 +203,33 @@ python -m bili_digest health                      # 库健康总览（一个入�
 python -m bili_digest health --full               # 加依赖自检与登录态（会出网）
 python -m bili_digest.quality.check_index         # 深检：索引一致性 / 孤儿块 / 陈旧向量
 python -m bili_digest.quality.kb_cov --library    # 覆盖率分级
-python -m bili_digest graph                       # 知识图谱（同 UP / 共享主题 / 双链）
 ```
 
-`health` 把分散在各处的检查合成一张表：索引一致性、陈旧向量、关键词基线、
-切段完整性、提炼覆盖、规模与可读性、抓取失败记录、重排缓存。全绿退出码 0，
-有 WARN 是 1，有 FAIL 是 2，可以直接当 CI 门禁。
+`health` 把分散在各处的检查合成一张表：索引一致性、陈旧向量、关键词基线、切段完整性、
+提炼覆盖、规模与可读性、抓取失败记录、重排缓存。全绿退出码 0，有 WARN 是 1，
+有 FAIL 是 2，可直接当 CI 门禁。
 
-为什么单列这个入口：检查器此前分散在四处，想知道整体状态得挨个跑再在脑子里拼，
-而「拼起来」这一步没人做 —— 本项目真出现过某个维度坏了两周没被发现（关键词
-基线只有读没有写，refresh 每次都走重建路径）。
+> 为什么单列这个入口：检查器此前分散在四处，想知道整体状态得挨个跑再在脑子里拼，
+> 而「拼起来」这一步没人做 —— 本项目真出现过某维度坏两周没被发现（关键词基线
+> 只有读没有写，refresh 每次都走重建路径）。
 
-### 速度
-
-| 场景 | 感受 |
-|---|---|
-| `python -m bili_digest stats` | 秒内 |
-| `python -m bili_digest search` | 数秒（冷启动的大头是模型与词典加载） |
-| `python -m bili_digest search -g item --rerank` | 十余秒 |
-| 常驻进程内的单次检索 | 百毫秒内 |
-| 全量重建索引 | 一刻钟上下 |
-
-**冷启动的大头不是检索，是模型与词典加载。**
-所以 `python -m bili_digest.mcp.server` 那种常驻进程会把这两笔摊掉，之后每次只要几十毫秒；
-而 CLI 每跑一次都得重付——这就是下面「重排按场景默认不同」的原因。
-
-### 可选：晚交互重排（按场景默认不同）
-
-条目粒度默认按 RRF 融合名次排序，那反映的是「两路排名的融合」，不反映语义。
-装上晚交互重排后，会把候选按 token 级匹配重新排序：
-
-```
-                     R@10    top-1    MRR
-默认（RRF 名次）      98.0%   81.5%   0.8793
-晚交互重排            98.5%   97.0%   0.9758
-```
-
-代价是**多下 1.25 GB 模型**、**一次 76 秒的缓存构建**（28.9 MB），以及**冷启动多约 5 秒**
-（加载那 1.25 GB 模型——实测 `item` 粒度首次 1.44 秒 → 6.49 秒）。
-
-所以它**按场景默认不同**：
-
-- **MCP 服务端**（`python -m bili_digest.mcp.server`，常驻进程）：**默认开启** —— 模型只加载一次，之后每次 +48 ms。
-- **CLI**（`python -m bili_digest search`，每次冷启动）：**默认关闭** —— 要精度就显式加 `--rerank`。
-
-不装模型完全不影响使用。
+### 图谱与浏览
 
 ```bash
-python -m bili_digest lateon --build    # 构建缓存（首次会下模型）
-python -m bili_digest lateon            # 查看状态
-python -m bili_digest lateon --build --force   # 强制重建
+python -m bili_digest graph --build                    # 建边（同 UP / 共享主题 / 双链）
+python -m bili_digest browse --topic 检索增强生成       # 按主题浏览
+python -m bili_digest trends --hot 30                  # 最近哪些话题被多个 UP 在讲
+python -m bili_digest highlights <uid>                 # 哪段值得看（弹幕密度）
+python -m bili_digest popularity --by play --top 10    # 哪个更值得看
 ```
 
-构建完成后 `python -m bili_digest search` 与 MCP 的 `kb_search` 自动启用，无需改配置。
-缓存指纹对新增/删除/改写敏感，过期后 `python -m bili_digest lateon` 会提示重建。
-
-### 复习：间隔重复（可选）
-
-`quiz` 默认随机抽题。接上 FSRS 后可以按遗忘曲线出题：
+### 导出
 
 ```bash
-python -m bili_digest.distill.quiz --rate     # 揭晓后给四档评分（1忘记/2困难/3记得/4轻松）
-python -m bili_digest.distill.quiz --due      # 只出到期的题
+python -m bili_digest note --vault D:\\Obsidian --uid bilibili:BVxxxxxxxxxx
 ```
 
-实测按计划连续评「记得」的间隔：**10 分钟 → 2 天 → 10 天 → 41 天**。
-需要 `pip install fsrs`（可选依赖）；不装时 `--rate` 只提示一句，不影响出题。
-评分记录写在 `quiz_card` / `quiz_log` 两张表里，可随时删掉重来。
-
-## 🏗️ 它是怎么工作的
+## 它是怎么工作的
 
 ```
 收藏夹 / 稍后再看 / 合集 / 专栏
@@ -270,7 +251,7 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 
 | 目录 | 职责 |
 | :--- | :--- |
-| `cli/` `mcp/` | 两个入口：命令行与 MCP server |
+| `cli/` `mcp/` | 两个入口：命令行（`cli/commands/` 按职责分组）与 MCP server |
 | `schema/` | 通用 schema（平台无关）与 uid 约定 |
 | `adapters/` | 平台适配：B站 / YouTube / 知乎 |
 | `ingest/` | 抓取、入库、批量编排、迁移 |
@@ -282,42 +263,25 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 | `tools/` | 标定、评估、实验 |
 | `paths.py` | 路径与配置的唯一来源 |
 
-## 🎛️ 设计取舍
+## 设计取舍
 
-每条都有实测依据，不是偏好。
+**不引入向量数据库。** 全部块（14 万）的向量塞进一个 usearch 索引，f16 量化后
+182 MB，检索在 100ms 量级。换来的是零运维：没有服务要起、没有端口、备份就是复制文件。
 
-**为什么嵌入用 `bge-small-zh-v1.5` 而不是更大的模型**
+**RRF 而不是加权求和。** 向量距离与 BM25 分数量纲不同，直接加权（`0.7*vec + 0.3*bm25`）
+参数极难调。RRF 只看排名，`k=60`，无需校准。
 
-实测它优于 `bge-base`（R@1 86.0% vs 83.0%）与 `Qwen3-Emb-0.6B`，且编码快 2 倍。
-榜单（C-MTEB Retrieval）测的是「短 query → 长文档」，而本库是「短文本块互匹」——
-**场景不同，榜单排名在这里是反向的**。
+**条目多样性配额。** 段落级检索会「局部化」—— 一个视频有多句沾边就把整屏占满。
+配额限制同一视频的席位，实测 top-10 里的不同视频数从 3.5 升到 6.9，而 top-1 不变。
 
-**为什么两路融合用等权 RRF**
+**关键词二部图按需物化。** 它是「词 × 块」的全量边（97 万行、占库 41%），但检索本身
+不读它（IDF 读的是 `keyword.df`）。改成默认不建边后，库从 186 MB 降到 110 MB。
+需要那三个能力（`kw_weight` / community / coherence）时说显式加 `--edges`。
 
-```
-配置              R@10   top-1      MRR
-默认等权          98.7%   98.0%   0.9822
-加权（w_vec=0.35） 96.0%   95.3%   0.9556   <- 连单路都不如
-单路（不融合）      96.7%   96.0%   0.9622
-```
+**剥离注释发布。** 仓库里的代码带完整注释（解释为什么这么写），发布产物剥掉它们
+（1081 → 793 KB）。注释是写给维护者的，不是给使用者的。
 
-外部印证：*Cross-Validated Weighted RRF*（arXiv 2608.02112）在 14,500 条查询上做十折
-交叉验证搜索融合权重，结论是「留一数据集选择每次都选等权」。
-
-**为什么不用 BGE-M3**
-
-1. `fastembed` 不支持（官方支持列表里没有，相关 issue 仍开着）——而整套嵌入链路都建在它上面；
-2. 它是 568M / 1024 维，比 `bge-base` 还大 5 倍，而本项目实测**更大的模型反而更差**；
-3. 它的三个能力与现有分工**重叠而非互补**：dense 有 `bge-small`、sparse 有 FTS5、
-   colbert 有 `mLateOn`——后者可以按需关掉，而 568M 是常驻。
-
-**为什么 `LITERAL_BOOST` 是 2.0 而不是别的数**
-
-因为**它只有开/关两态**。它是乘性因子，乘任何正数都保持排序不变，实测
-`1.0 / 1.5 / 2.0 / 3.0` 的 R@10 完全一样（block 粒度 97.3%，item 粒度 98.7%）；
-只有乘 0 才会让排序崩（block 36.0%，item 70.7%）。
-
-## 🧩 作为 MCP 服务
+## 作为 MCP 服务
 
 `python -m bili_digest.mcp.server` 让 AI 助手直接查这个库，不用你自己复制粘贴：
 
@@ -334,19 +298,20 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 ```
 
 | 工具 | 用途 |
-|---|---|
-| `kb_search` | 混合检索，支持时间过滤与粒度选择 |
-| `kb_item` | 取条目详情：元数据 + 摘要/要点/主题/洞察/评分 + 人的批注 |
-| `kb_related` | 图谱多跳扩展 |
+| :--- | :--- |
+| `kb_search` | 混合检索（向量 + 中文全文 + RRF），支持时间过滤 |
+| `kb_item` | 条目详情：元数据 + 摘要/要点/主题/洞察/评分 + 批注 |
+| `kb_related` | 图谱多跳扩展：同 UP / 共享主题 / 双链 |
+| `kb_expand` | 按时间轴展开上下文（命中段前后各 2 块） |
 | `kb_synthesize` | 横向合成：综述 / 矛盾点 / 待验证问题 / 行动项 |
 | `kb_trends` | 时间维度：热点 / UP 时间线 / 沉寂 / 首发 |
 | `kb_highlights` | 弹幕密度曲线，判「在叫好还是争论」 |
 | `kb_popularity` | 按播放/点赞/弹幕排序 |
 | `kb_stats` | 规模与覆盖统计 |
 
-## 🗂️ 数据来源
+## 数据来源
 
-四种 B站来源，统一写进 `shelf.db`，再由 `import_collections.py` 带进知识库：
+四种 B站来源，统一写进 `shelf.db`，再由 `import_collections` 带进知识库：
 
 ```bash
 python -m bili_digest.ingest.bili_shelf sync                  # 收藏夹
@@ -356,10 +321,10 @@ python -m bili_digest.ingest.bili_shelf articles --up <MID>   # 某 UP 的专栏
 python -m bili_digest.ingest.import_collections               # 以上四种 → knowledge.db（幂等）
 ```
 
-`python -m bili_digest import --digest <目录>` 是另一回事：它导入旧的 `bili-digest-out/` 单视频产物，
-不读 `shelf.db`。
+`python -m bili_digest import --digest <目录>` 是另一回事：它导入旧的
+`bili-digest-out/` 单视频产物，不读 `shelf.db`。
 
-## 📄 许可与隐私
+## 许可与隐私
 
 MIT，见 [LICENSE](./LICENSE)。
 
