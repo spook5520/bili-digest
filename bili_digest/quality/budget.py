@@ -61,7 +61,12 @@ DIMENSIONS = [
      "step='inbox_reply' 且 status='ok' 的行数"),
 ]
 
-REBUILD_STEPS = ("index", "seg_boundary", "lateon", "keywords")
+# 重建类动作的 step 名。★ 必须同时覆盖【命令名】与【selfheal 的动作 id】：
+#   selfheal 的 id 是 reindex / reindex-stale，而底层命令叫 index ——
+#   实测（2026-11-01）：selfheal 跑完 index + keywords，rebuilds 只 +1，
+#   因为 reindex 不在这个元组里。口径漏一个名字，预算就少记一次全库重写。
+REBUILD_STEPS = ("index", "seg_boundary", "lateon", "keywords",
+                 "reindex", "reindex-stale")
 LEASE_TTL = 1800            # 租约 30 分钟不续期视为失效（防进程崩溃后永久占额）
 
 
