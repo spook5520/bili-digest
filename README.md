@@ -1,3 +1,5 @@
+<a id="readme-top"></a>
+
 <div align="center">
 
 # bili-digest
@@ -37,6 +39,7 @@ python -m bili_digest search "我收藏里有哪些视频讲过某个主题"
 - [用法](#用法) — [检索](#检索) · [抓取](#抓取) · [提炼](#提炼) · [维护](#维护) · [图谱与浏览](#图谱与浏览) · [导出](#导出)
 - [它是怎么工作的](#它是怎么工作的)
 - [设计取舍](#设计取舍)
+- [Roadmap](#roadmap)
 - [作为 MCP 服务](#作为-mcp-服务)
 - [数据来源](#数据来源)
 - [许可与隐私](#许可与隐私)
@@ -229,6 +232,8 @@ python -m bili_digest popularity --by play --top 10    # 哪个更值得看
 python -m bili_digest note --vault D:\\Obsidian --uid bilibili:BVxxxxxxxxxx
 ```
 
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
 ## 它是怎么工作的
 
 ```
@@ -263,6 +268,8 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 | `tools/` | 标定、评估、实验 |
 | `paths.py` | 路径与配置的唯一来源 |
 
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
 ## 设计取舍
 
 **不引入向量数据库。** 全部块（14 万）的向量塞进一个 usearch 索引，f16 量化后
@@ -280,6 +287,20 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 
 **剥离注释发布。** 仓库里的代码带完整注释（解释为什么这么写），发布产物剥掉它们
 （1081 → 793 KB）。注释是写给维护者的，不是给使用者的。
+
+## Roadmap
+
+按「值不值得做」排序，不是按「想不想做」：
+
+| 状态 | 事项 | 说明 |
+|:---|:---|:---|
+| 进行中 | 抓取扩库 | 632 条空壳待抓。这是唯一同时提升检索质量与评估分辨率的变量 |
+| 待做 | 块级质量判据 | 现在只有 kind 级权重与长度惩罚。CARVE（arXiv 2606.13141）主张「模态与粒度该 per-chunk 决定」，但落地要先有块级评估集（已有 `CP@k` 指标，缺样本） |
+| 待做 | 图增强接进检索 | `graph.expand` 只是「拿邻居」，缺打分函数与结构距离编码 —— 这是它收益低的原因（SubgraphRAG, ICLR 2025） |
+| 观察 | int8 量化 | 能省 91 MB，代价约 1% 召回。但 1pt 落在现有评估的可检测下限附近，测不准，所以不动默认 |
+| 不做 | Web UI / 多用户 / 云端同步 | 这是单人本地工具。加这些会带来运维与隐私面，而收益是别人用得上 |
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 ## 作为 MCP 服务
 
