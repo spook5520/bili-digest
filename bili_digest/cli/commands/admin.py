@@ -35,6 +35,24 @@ DEFAULT_VEC = str(cs_paths.VEC)
 from bili_digest.cli.helpers import db_of, _as_uid
 
 
+def cmd_moc(a):
+    """为主题生成 MOC 枢纽笔记（Obsidian Graph View 的星形中心）
+
+    视频笔记之间互链形成的是「点对点」的网；真正的知识网络是
+    「视频 → 主题 → 另一个视频」。要让 Graph View 出现后一种形状，
+    必须有主题节点 —— 就是 MOC。
+    """
+    from bili_digest.output import obsidian_out as oo
+    con = db_of(a)
+    r = oo.write_moc(con, a.vault, min_members=a.min_members)
+    print(f"  生成 {r['written']} 个主题笔记（成员 >= {a.min_members}）→ {a.vault}/_主题/")
+    for t, c in list(r["topics"].items())[:12]:
+        print(f"    {t:<20} {c} 条")
+    if r["written"]:
+        print()
+        print("视频笔记的「主题」段会链到这些节点 —— 用 kb note 重新导出即可生效")
+
+
 def cmd_init(a):
     con = db_of(a)
     mode = cs.ensure_fts(con)

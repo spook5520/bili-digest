@@ -52,7 +52,7 @@ from bili_digest.cli.commands.search import cmd_search
 from bili_digest.cli.commands.fetch import cmd_fetch, cmd_import, cmd_discover, cmd_refine
 from bili_digest.cli.commands.distill import cmd_derive, cmd_synth
 from bili_digest.cli.commands.inspect import cmd_graph, cmd_health, cmd_stats, cmd_expand, cmd_browse, cmd_weekly, cmd_quiz, cmd_rot, cmd_highlights, cmd_popularity, cmd_trends
-from bili_digest.cli.commands.admin import cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
+from bili_digest.cli.commands.admin import cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
 
 
 def main():
@@ -286,6 +286,12 @@ def main():
     p.add_argument("--check", action="store_true",
                    help="跑完整的索引一致性检查（多 4 秒；深度检查用 python -m bili_digest.quality.check_index）")
     p.set_defaults(fn=cmd_stats)
+
+    p = sub.add_parser("moc", help="为主题生成 MOC 枢纽笔记（Obsidian Graph View 的星形中心）")
+    p.add_argument("--vault", required=True, help="Obsidian vault 路径")
+    p.add_argument("--min-members", type=int, default=3,
+                   help="成员数达到该值的主题才建 MOC（默认 3）")
+    p.set_defaults(fn=cmd_moc)
 
     p = sub.add_parser("health", help="库健康总览：一致性 / 新鲜度 / 覆盖 / 失败记录")
     p.add_argument("--full", action="store_true", help="加依赖自检与登录态（会出网）")

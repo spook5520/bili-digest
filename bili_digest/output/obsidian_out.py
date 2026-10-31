@@ -260,6 +260,14 @@ def _collect_note_context(con: sqlite3.Connection, item_uid: str) -> dict:
     ctx["colls"] = [r[0] for r in con.execute(
         "SELECT c.name FROM collection c JOIN collection_member m "
         "ON m.collection_id=c.id WHERE m.item_uid=?", (item_uid,))]
+    # 有 MOC 的主题（成员 >= 3，与 write_moc 的口径一致）。
+    # 主题段要据此决定用双链还是 hashtag：链到不存在的笔记会得到悬空链接，
+    # 在 Graph View 里表现为一个孤立的小点，比不链更差。
+    try:
+        ctx["moc_topics"] = {r[0] for r in con.execute(
+            "SELECT topic FROM topic_member GROUP BY topic HAVING COUNT(*) >= 3")}
+    except sqlite3.OperationalError:
+        ctx["moc_topics"] = set()
     return ctx
 
 
@@ -293,8 +301,13 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
         plan.append(("摘要", [provided["summary"]], "h2"))
 
     if provided.get("topics"):
-        plan.append(("主题",
-                     [" · ".join(f"#{t}" for t in provided["topics"])], "h2"))
+        # 有 MOC 的主题写成双链 [[主题]]，没有的保持 hashtag。
+        # 这一条是 Graph View 出现「视频 → 主题 → 另一个视频」这种形状的关键：
+        # 双链才是边，hashtag 不是。实测 42 个主题有 MOC（成员 >= 3），
+        # 它们覆盖了前 18 个高频主题，其余 696 个只有 1~2 个成员，不建 MOC。
+        _moc = ctx.get("moc_topics") or set()
+        parts = [(f"[[{t}]]" if t in _moc else f"#{t}") for t in provided["topics"]]
+        plan.append(("主题", [" · ".join(parts)], "h2"))
 
     if provided.get("key_points"):
         # 兼容两种形态：字符串数组（旧）与 {point, cites} 数组（新）
@@ -512,7 +525,11 @@ def suggest_related(con: sqlite3.Connection, item_uid: str,
     """
     row = con.execute("SELECT author_uid,author_name FROM item WHERE uid=?",
                       (item_uid,)).fetchone()
-    out = {"同UP": [], "同标签": []}
+    # ★ 必须初始化成空 dict，不能预置两个空列表。
+    #   预置的话 if not out 永远为 False（dict 有两个键就非空），
+    #   下面「图谱没建时退回元数据」整段是死代码 —— 而测试恰好用的是无 edge 表的
+    #   内存库，于是它一直返回 {"同UP": [], "同标签": []}，谁都没发现。
+    out = {}
     if not row:
         return out
 
@@ -526,21 +543,107 @@ def suggest_related(con: sqlite3.Connection, item_uid: str,
     def link(title, pid):
         return note_filename({"title": title, "item_id": pid})[:-3]
 
-    if row["author_uid"]:
-        for r in con.execute(
-                "SELECT i.title,i.item_id FROM item i "
-                "WHERE i.author_uid=? AND i.uid!=? LIMIT ?",
-                (row["author_uid"], item_uid, limit)):
-            out["同UP"].append(link(r[0], r[1]))
+    # ★ 走图谱边，而不是只查 tag/author。
+    #   edge 表有 18739 条边（shared_topic 15926 / same_batch 1392 /
+    #   same_author 1268 / shared_tag 520 / wikilink 187），而这里此前只查
+    #   tag 与 author —— 最大的 shared_topic（占总边数 85%）一条都没用上。
+    #   后果是导出的笔记之间只有「同 UP / 同标签」两种线，Obsidian 的
+    #   Graph View 因此很稀：一个笔记连 5 个左右，看不出知识网络。
+    #
+    #   用 graph.neighbors 而不是自己写 SQL：它已经处理了「空壳邻居」
+    #   （一侧没有内容块的条目，实测 28/840 条边会返回这种），自己写会漏。
+    from bili_digest.graph import graph as _gp
+    _LABEL = (("same_author", "同一 UP"), ("shared_topic", "共享主题"),
+              ("same_batch", "同批收藏"), ("shared_tag", "同标签"),
+              ("wikilink", "已有双链"))
+    # 跨组去重：同一条笔记只出现在最强的那个关系里。
+    # 否则「同标签」与「已有双链」会列出同一批（wikilink 边本来就是从标签派生的），
+    # Obsidian 的 Graph View 里表现为两条线连向同一个节点，看着像重复。
+    # _LABEL 的顺序即强弱序：同一 UP > 共享主题 > 同批收藏 > 同标签 > 已有双链。
+    _seen = set()
+    for kind, label in _LABEL:
+        try:
+            nbs = _gp.neighbors(con, item_uid, kinds=[kind], limit=limit)
+        except Exception:
+            nbs = []
+        picked = []
+        for n in nbs:
+            pid = n["dst"].split(":")[-1]
+            if pid in _seen:
+                continue
+            _seen.add(pid)
+            picked.append(link(n["title"], pid))
+        if picked:
+            out[label] = picked
 
-    for r in con.execute(
-            "SELECT DISTINCT i.title,i.item_id FROM tag t "
-            "JOIN tag t2 ON t2.name=t.name AND t2.item_uid!=t.item_uid "
-            "JOIN item i ON i.uid=t2.item_uid "
-            "WHERE t.item_uid=? LIMIT ?", (item_uid, limit)):
-        out["同标签"].append(link(r[0], r[1]))
+    # 图谱没建（edge 空）时退回元数据，保证至少有东西可链
+    if not out:
+        if row["author_uid"]:
+            for r in con.execute(
+                    "SELECT i.title,i.item_id FROM item i "
+                    "WHERE i.author_uid=? AND i.uid!=? LIMIT ?",
+                    (row["author_uid"], item_uid, limit)):
+                out.setdefault("同一 UP", []).append(link(r[0], r[1]))
+        for r in con.execute(
+                "SELECT DISTINCT i.title,i.item_id FROM tag t "
+                "JOIN tag t2 ON t2.name=t.name AND t2.item_uid!=t.item_uid "
+                "JOIN item i ON i.uid=t2.item_uid "
+                "WHERE t.item_uid=? LIMIT ?", (item_uid, limit)):
+            out.setdefault("同标签", []).append(link(r[0], r[1]))
 
     return out
+
+
+
+
+def write_moc(con: sqlite3.Connection, vault: str | Path, min_members: int = 3,
+              outdir: str = "_主题") -> dict:
+    """为主题生成枢纽笔记（MOC, Map of Content）
+
+    为什么需要：Obsidian 的 Graph View 里，边只来自双链。视频笔记之间互链
+    （同 UP / 共享主题）形成的是一张「点对点」的网，看不到结构；而知识网络真正
+    的形状是「视频 → 主题 → 另一个视频」。要出现后一种形状，必须有【主题节点】，
+    也就是 MOC。
+
+    只对成员 >= min_members 的主题生成：实测 738 个主题里 667 个只有 1 个成员，
+    给它们建 MOC 会得到几百个只连一条线的孤儿节点，反而把图弄脏。
+
+    返回 {"written": n, "topics": {主题: 成员数}}，供视频笔记判断该不该链过去。
+    """
+    vault = Path(vault)
+    out = vault / outdir
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        rows = con.execute(
+            "SELECT topic, COUNT(*) c FROM topic_member GROUP BY topic "
+            "HAVING c >= ? ORDER BY c DESC", (min_members,)).fetchall()
+    except sqlite3.OperationalError:
+        return {"written": 0, "topics": {}}
+
+    def safe(name: str) -> str:
+        # 文件名里不能出现路径分隔符与 Obsidian 的非法字符；其余原样保留，
+        # 因为主题名本身就是给人看的（[[安卓逆向]] 比 [[android_reverse]] 好读）。
+        return re.sub(r'[\\/:*?"<>|]', "_", name).strip() or "未命名主题"
+
+    written = 0
+    topics = {}
+    for topic, cnt in rows:
+        topics[topic] = cnt
+        members = con.execute(
+            "SELECT i.title, i.item_id FROM topic_member m "
+            "JOIN item i ON i.uid=m.item_uid WHERE m.topic=? "
+            "ORDER BY i.saved_at DESC", (topic,)).fetchall()
+        if not members:
+            continue
+        L = ["---", "type: moc", "topic: %s" % yaml_escape(topic),
+             "members: %d" % cnt, "---", "", "# %s" % topic, "",
+             "## 相关视频（%d）" % cnt, ""]
+        for t, pid in members:
+            L.append("- [[%s]]" % note_filename({"title": t, "item_id": pid})[:-3])
+        p = out / (safe(topic) + ".md")
+        p.write_text("\n".join(L) + "\n", encoding="utf-8")
+        written += 1
+    return {"written": written, "topics": topics}
 
 
 if __name__ == "__main__":
