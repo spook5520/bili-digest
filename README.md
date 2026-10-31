@@ -144,32 +144,11 @@ python -m bili_digest search "问题" --deep               # 口语查询改写�
 python -m bili_digest search "问题" --audience exclude   # 只要内容本身，不混评论与弹幕
 ```
 
-`--audience` 是观众反应（评论/弹幕）的总开关。两个粒度此前默认**不一致**
-（block 含、item 排除），现已统一，不给就跟各自原默认。
+`--audience` 是观众反应（评论/弹幕）的总开关：默认 block 粒度含、item 粒度排除，
+显式给了就覆盖两边。
 
-一个实测值得记：原以为混进 top-10 的评论是噪音，量下来**不是**。350 条里短垃圾
-（纯数字、「哈」、「好」）0 条，≥30 字的有信息内容占 68%，中位 40 字，甚至出现过
-「【内容总结】本视频围绕 PDF 这一文件格式展开…」这种高质量总结型评论。
-
-真正的结构问题是**席位分配**：
-
-```
-              占 top-10 席位     中位长度
-comment        51%（350/684）    40 字
-subtitle_seg   29%（197/684）   423 字
-```
-
-评论凭数据量霸占过半席位，而不是凭质量 —— 它的条数比字幕段高两个数量级。
-`--audience exclude` 的收益，按**块级**的 context precision（RAGAS 口径）实测：
-
-```
-              默认 CP   只内容 CP    ΔCP        ΔnDCG
-fragment      0.9143    0.9346     +0.0203    +0.0161
-title         0.8050    0.8630     +0.0580    +0.0152   ← 超可检测下限，显著
-```
-
-ΔCP 比 ΔnDCG 大一个量级 —— 条目级指标一直在低估块级改动。治本仍要块级质量判据
-（CARVE, arXiv 2606.13141 主张「模态与粒度该 per-chunk 决定」），现在至少有了能验证它的指标。
+**评论不是噪音**（实测 350 条里 68% 有实质内容），但它的条数比字幕段高两个数量级，
+会霸占 top-10 过半席位。`exclude` 换来的是更高的块级精度，代价是结果多样性略降。
 
 ### 抓取
 
@@ -186,10 +165,8 @@ python -m bili_digest fetch BVTestExample --meta-only    # 只取元数据，不
 `fetch` 是**单条 / 小批**工具：没有条数上限参数，也不带风控退避。要批量就交给
 `python -m bili_digest.ingest.batch_refine` —— 它才是有退避、断点续跑、边抓边提炼的入口。
 
-素材选择（`meta` / `sub` / `dm` / `reply`）在 `ingest.fetcher` 层可用，但 `fetch`
-子命令只暴露「全抓 / 只抓元数据」两态。`batch_refine` 固定用 `meta,sub,reply` ——
-不含弹幕，因为短视频常无字幕，而评论的信息密度比弹幕稳。触发风控（HTTP 412）时
-批处理自适应冷却，实测可连抓 60 条以上。
+`batch_refine` 固定抓元数据 + 字幕 + 评论（不含弹幕：短视频常无字幕，而评论的信息
+密度比弹幕稳），遇风控自适应冷却。
 
 ### 提炼
 
@@ -211,10 +188,6 @@ python -m bili_digest.quality.kb_cov --library    # 覆盖率分级
 提炼覆盖、规模与可读性、抓取失败记录、重排缓存。全绿退出码 0，有 WARN 是 1，
 有 FAIL 是 2，可直接当 CI 门禁。
 
-> 为什么单列这个入口：检查器此前分散在四处，想知道整体状态得挨个跑再在脑子里拼，
-> 而「拼起来」这一步没人做 —— 本项目真出现过某维度坏两周没被发现（关键词基线
-> 只有读没有写，refresh 每次都走重建路径）。
-
 ### 图谱与浏览
 
 ```bash
@@ -225,10 +198,7 @@ python -m bili_digest highlights <uid>                 # 哪段值得看（弹�
 python -m bili_digest popularity --by play --top 10    # 哪个更值得看
 ```
 
-`highlights` 用弹幕密度当「值不值得看」的信号 —— 观众在哪个时刻发弹幕，就是在标注
-那个时刻。这与 VideoRAG（ACL 2025 Findings）的「视频帧选择」是同一件事：该文说
-`not all frames are equally important`，挑最有信息量的子集；只是它用 LVLM 判帧，
-这里用免费的观众注意力代替，不需要 GPU。
+`highlights` 用弹幕密度当「值不值得看」的信号 —— 观众在哪一刻发弹幕，就是在标注那一刻。
 
 ### 导出
 
