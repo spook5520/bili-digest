@@ -32,6 +32,15 @@ from bili_digest import paths
 from bili_digest.paths import DB
 
 
+def _tok_any(text: str) -> set:
+    """把主题名分词（与问题池比对用）—— 走 agenda 的同一个分词器"""
+    try:
+        from bili_digest.quality.agenda import _tokens
+        return _tokens(text or "")
+    except Exception:
+        return set(text or "")
+
+
 def gaps(con, thin_topic: int = 5, min_empty_ratio: float = 0.5) -> list:
     """从结构里找缺口，返回 [{kind, what, why, hint}]"""
     out = []
@@ -64,25 +73,66 @@ def gaps(con, thin_topic: int = 5, min_empty_ratio: float = 0.5) -> list:
     except Exception:
         pass
 
-    # ① 接近成型的选题：只差 1~2 条就能到阈值
+    # ① 差一点成型 —— 但只报【与问题池相关】的那些
     #
-    # 第一版报「710 个主题成员少于 5 条」—— 等于没说，因为 738 个主题里
-    # 有 710 个都是长尾单条。**可执行的不是「哪些薄」，而是「哪些补一下就能立住」。**
-    # 所以只报成员 = 阈值-2 到 阈值-1 的：它们已经有 2~3 条同类内容，
-    # 说明这个方向是真的（不是随机单词），补 1~2 条就能形成一条路径。
+    # 第一版只按「成员数 = 阈值-2 ~ 阈值-1」筛，报了 14 个（Any Austin / GTA /
+    # KernelSU / R星 / 历史考据 / 大语言模型…）。被问了一句「R星 你觉得有必要补吗」
+    # 才反应过来：**那是个形式指标，不是价值指标。**
+    #
+    # 用户只收藏了 4 条 R星，说明他本来就不太关注这个方向；问题池里也没有相关
+    # 问题。补到 5 条唯一的后果是「MOC 里多一个看起来立住的节点」—— 为了图谱
+    # 好看而囤积内容，正是这个项目一直在反对的事。
+    #
+    # 修法：加一条硬约束 —— 该主题至少要和一个开放问题沾边（词面有交集），
+    # 或者该主题下已有内容的质量明显偏高（平均块数 >= 30）。两者都不满足的，
+    # 无论差几条都不报。
     try:
+        # 问题池的词面集合
+        qwords = set()
+        try:
+            from bili_digest.quality.agenda import _tokens
+            for (_qid, q) in con.execute(
+                    "SELECT id, question FROM open_question WHERE status='open'"):
+                qwords |= _tokens(q)
+        except Exception:
+            pass
+
         rows = con.execute(
-            "SELECT topic, COUNT(*) c FROM topic_member GROUP BY topic "
-            "HAVING c BETWEEN ? AND ? ORDER BY c DESC, topic",
+            "SELECT m.topic, COUNT(*) c, "
+            "  (SELECT AVG(n) FROM (SELECT COUNT(*) n FROM content_block cb "
+            "     JOIN topic_member m2 ON m2.item_uid=cb.item_uid "
+            "     WHERE m2.topic=m.topic GROUP BY cb.item_uid)) avg_blocks "
+            "FROM topic_member m GROUP BY m.topic HAVING c BETWEEN ? AND ? "
+            "ORDER BY c DESC, m.topic",
             (max(2, thin_topic - 2), thin_topic - 1)).fetchall()
-        if rows:
+
+        # ★ 只认「与开放问题相关」一个理由。
+        #
+        # 第一版还加了「内容厚（平均块数 >= 30）」当第二个理由，结果 14 个全部
+        # 命中 —— 因为任何有字幕的视频平均都有 100+ 块，30 的门槛形同虚设。
+        # 更根本的是：**「内容厚」不是补内容的理由**，它说明这块已经够好了。
+        # 判据写错方向，等于把噪音包装成建议。
+        keep = []
+        for t, c, _avg_b in rows:
+            if qwords & _tok_any(t):
+                keep.append((t, c, "与问题相关"))
+        if keep:
             out.append({
-                "kind": "差一点成型",
-                "what": "%d 个主题只差 1~2 条就到 %d" % (len(rows), thin_topic),
-                "why": "已经有 %d~%d 条同类内容，说明这个方向是真的；"
-                       "补一两条就能在 MOC 里立住" % (max(2, thin_topic - 2), thin_topic - 1),
-                "hint": "值得补：" + "、".join("%s(%d)" % (r[0], r[1]) for r in rows[:6]),
-                "action": "把这些主题名当关键词去 B站搜，能直接补到缺口上",
+                "kind": "值得补的主题",
+                "what": "%d 个主题差 1~2 条，且【有理由】补" % len(keep),
+                "why": "光「差几条」不算理由 —— 补齐只是让 MOC 好看。"
+                       "这里只留两种：与开放问题沾边的，或该主题下内容本身很厚的",
+                "hint": "、".join("%s(%d,%s)" % x for x in keep[:6]),
+                "action": "这些主题的关键词值得去 B站搜；其余「差一条」的主题忽略即可",
+            })
+        elif rows:
+            out.append({
+                "kind": "薄主题（不建议补）",
+                "what": "%d 个主题差 1~2 条，但没有一个值得补" % len(rows),
+                "why": "它们与开放问题都没有交集。补到 5 条的唯一后果是"
+                       "MOC 里多一个看起来立住的节点 —— 为了图谱好看而囤积内容，"
+                       "正是这个项目一直在反对的事",
+                "action": "忽略。想要这些方向的内容，先在 kb question --add 里登记问题",
             })
     except Exception:
         pass
