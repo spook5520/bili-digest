@@ -57,6 +57,7 @@ except Exception:
 
 HERE = Path(__file__).parent
 
+from bili_digest import paths  # noqa: E402
 from bili_digest.paths import DB, PLATFORM, bili_uid, item_url  # noqa: E402
 
 try:
