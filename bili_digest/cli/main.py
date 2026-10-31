@@ -55,6 +55,7 @@ from bili_digest.cli.commands.inspect import cmd_graph, cmd_health, cmd_stats, c
 from bili_digest.cli.commands.admin import cmd_why, cmd_harvest, cmd_bases, cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
 from bili_digest.cli.commands.asr import cmd_asr
 from bili_digest.cli.commands.budget import cmd_budget
+from bili_digest.cli.commands.status import cmd_status
 
 
 def main() -> int:
@@ -313,6 +314,11 @@ def main() -> int:
     p.add_argument("--no-index", action="store_true", help="只写块，不建向量索引")
     p.add_argument("--dry", action="store_true", help="只看时长/估算/依赖，不下载不转写")
     p.set_defaults(fn=cmd_asr)
+
+    p = sub.add_parser("status",
+                       help="统一状态视图：整体怎么样、下一步该做哪一件（复用 health/budget/harvest/gate）")
+    p.add_argument("--json", action="store_true", help="机器可读")
+    p.set_defaults(fn=cmd_status)
 
     p = sub.add_parser("budget",
                        help="自主动作的预算与账本：今天系统自己做了什么、超没超额度")

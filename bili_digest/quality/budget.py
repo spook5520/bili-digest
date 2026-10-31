@@ -54,6 +54,11 @@ DIMENSIONS = [
      "step ∈ index / seg_boundary / lateon / keywords"),
     ("concurrent", "并发自主进程", 2,
      "status='running' 且未过期的租约数"),
+    # ★ 新增维度：对外回复。此前最容易被忽略的一类自主性 —— 常驻轮询、无人看着、
+    #   发出去的消息不可撤回。原有五个维度没有一个覆盖「对外部世界造成不可逆影响」，
+    #   write_rows 只数库内行。20 条/天 ≈ 90 秒一轮跑一小时的量级，超出就该问人。
+    ("inbox_replies", "对外回复次数", 20,
+     "step='inbox_reply' 且 status='ok' 的行数"),
 ]
 
 REBUILD_STEPS = ("index", "seg_boundary", "lateon", "keywords")
@@ -146,9 +151,14 @@ def usage(con, since: int = None) -> dict:
               SUM(CASE WHEN step LIKE 'refine%' OR step LIKE 'derive%'
                        THEN 1 ELSE 0 END),
               SUM(CASE WHEN step IN ('index','seg_boundary','lateon','keywords')
+                       THEN 1 ELSE 0 END),
+              -- 对外回复只数【真的发出去了】的：dry 与 failed 都不占额，
+              -- 否则「先演练看一眼」会吃掉额度，人就不敢先看
+              SUM(CASE WHEN step='inbox_reply' AND status='ok'
                        THEN 1 ELSE 0 END)
             FROM job_log WHERE ts >= ?""", (since,)).fetchone()
-        for i, k in enumerate(("fetch_items", "write_rows", "llm_calls", "rebuilds")):
+        for i, k in enumerate(("fetch_items", "write_rows", "llm_calls",
+                               "rebuilds", "inbox_replies")):
             u[k] = float((row[i] if row else 0) or 0)
         # 历史行没有 rows 列，但 detail 里写了 "blocks=N" —— 解析它，
         # 否则「今天写了多少行」会显示 0，而这个 0 会被当成「系统今天没做事」。
@@ -177,7 +187,7 @@ def active_leases(con) -> int:
 
 def check(con, *, actor: str, step: str, rows: int = 0,
           llm: int = 0, rebuild: int = 0, concurrent: int = 1,
-          allow_over: bool = False) -> dict:
+          inbox: int = 0, allow_over: bool = False) -> dict:
     """动作前检查额度；超了 raise BudgetStop（并被记成 blocked）
 
     allow_over=True 是「人已经点头」的通道（CLI 的 --yes）。
@@ -185,11 +195,21 @@ def check(con, *, actor: str, step: str, rows: int = 0,
     lim = limits(con)
     u = usage(con)
     need = {"fetch_items": 0, "write_rows": rows, "llm_calls": llm,
-            "rebuilds": rebuild, "concurrent": concurrent}
+            "rebuilds": rebuild, "concurrent": concurrent,
+            "inbox_replies": inbox}
     if step and "fetch" in step:
         need["fetch_items"] = 1
     for k, n in need.items():
         if n and u.get(k, 0) + n > lim.get(k, 0):
+            # allow_over 是「人已经点头」的通道：语义是【放行但留痕】，
+            # 不是【静默跳过】—— 超额的这一次照样记账，只是不抛。
+            # 此前这个参数只在签名里、循环里没用到，于是 selfheal --yes
+            # 名义上能放行、实际仍被拦。放行通道必须真的连着，否则「问人」是假的。
+            if allow_over:
+                record(con, actor=actor, step=step, status="ok",
+                       detail=f"{k} {u[k]:g}+{n:g} > {lim[k]:g}（人已放行）",
+                       rows=0, reversible=True)
+                continue
             record(con, actor=actor, step=step, status="blocked",
                    detail=f"{k} {u[k]:g}+{n:g} > {lim[k]:g}", rows=0,
                    reversible=True)
