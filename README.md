@@ -226,6 +226,11 @@ python -m bili_digest highlights <uid>                 # 哪段值得看（弹�
 python -m bili_digest popularity --by play --top 10    # 哪个更值得看
 ```
 
+`highlights` 用弹幕密度当「值不值得看」的信号 —— 观众在哪个时刻发弹幕，就是在标注
+那个时刻。这与 VideoRAG（ACL 2025 Findings）的「视频帧选择」是同一件事：该文说
+`not all frames are equally important`，挑最有信息量的子集；只是它用 LVLM 判帧，
+这里用免费的观众注意力代替，不需要 GPU。
+
 ### 导出
 
 ```bash
