@@ -206,6 +206,40 @@ python -m bili_digest.distill.quiz --due      # 只出到期的题
 需要 `pip install fsrs`（可选依赖）；不装时 `--rate` 只提示一句，不影响出题。
 评分记录写在 `quiz_card` / `quiz_log` 两张表里，可随时删掉重来。
 
+## 🏗️ 它是怎么工作的
+
+```
+收藏夹 / 稍后再看 / 合集 / 专栏
+        │  bili_shelf sync          （只拿标题与元数据）
+        ▼
+    shelf.db ──import_collections──▶ knowledge.db
+                                       ▲
+B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + 打分分档
+                    │
+                    └─ LLM 提炼 ─▶ 摘要/要点/主题/洞察/评分 ─▶ 切段 ─▶ 索引
+                                                              │
+                                          search / MCP ◀───────┘
+```
+
+两个库分工：`shelf.db` 存「我收藏了什么」（来自 B站，可重新同步），
+`knowledge.db` 存「内容讲了什么」（抓取 + 提炼的产物，不可重建）。
+
+代码收在单一包 `bili_digest/` 下，按职责分层：
+
+| 目录 | 职责 |
+| :--- | :--- |
+| `cli/` `mcp/` | 两个入口：命令行与 MCP server |
+| `schema/` | 通用 schema（平台无关）与 uid 约定 |
+| `adapters/` | 平台适配：B站 / YouTube / 知乎 |
+| `ingest/` | 抓取、入库、批量编排、迁移 |
+| `distill/` | LLM 提炼：摘要 / 要点 / 主题 / 洞察 / 评分 |
+| `retrieve/` | 检索内核：向量 + 全文 + RRF 融合 + 重排 |
+| `graph/` | 知识图谱边（同 UP / 共享主题 / 双链） |
+| `output/` | Obsidian 导出、提示词索引 |
+| `quality/` | 体检与诊断 |
+| `tools/` | 标定、评估、实验 |
+| `paths.py` | 路径与配置的唯一来源 |
+
 ## 🎛️ 设计取舍
 
 每条都有实测依据，不是偏好。
