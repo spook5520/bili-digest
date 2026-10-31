@@ -611,8 +611,21 @@ def cmd_search(a):
     # 段级（-g seg）：只召回语义段。用 kinds 限定即可 ——
     # 段就是块，只是要把「字幕行 / 弹幕 / 评论」排除在外，
     # 这样返回的才是「那一段」，而不是围绕它的零散碎片。
-    _kinds = ["subtitle_seg"] if seg_mode else (
-        a.kinds.split(",") if a.kinds else None)
+    #
+    # --content-only：只召回「内容本身」的块（字幕段 / 摘要 / 要点 / 洞察 /
+    # 观众视角 / 元数据），排除评论与弹幕。实测（fragment 档 40 条）：
+    #   默认      不同视频 6.20 · 平均 228 字 · 每条查询混入 4.78 条评论/弹幕
+    #   只内容类   不同视频 5.83 · 平均 316 字 · 混入 0 条
+    # 即：信息密度 +40%、噪音归零，代价是多样性 -6%。默认行为已被大量评估
+    # 验证过（R@10 三档都不变），所以做成开关而不是改默认。
+    _CONTENT = ("subtitle", "subtitle_seg", "summary", "key_points",
+                "insights", "audience", "seg_summary", "meta")
+    if seg_mode:
+        _kinds = ["subtitle_seg"]
+    elif getattr(a, "content_only", False):
+        _kinds = list(_CONTENT)
+    else:
+        _kinds = a.kinds.split(",") if a.kinds else None
     hits = rc.hybrid(con, vi, a.query, top_k=k,
                      no_vector=_fast,
                      item_filter=a.uid, kinds=_kinds,
@@ -1480,6 +1493,8 @@ def main():
     p.add_argument("--auto-k", action="store_true", help="按问题复杂度自适应 top-k")
     p.add_argument("--uid", help="限定单个条目")
     p.add_argument("--kinds", help="限定内容块类型，逗号分隔")
+    p.add_argument("--content-only", action="store_true",
+                   help="只返回内容本身（字幕段/摘要/要点/洞察），不混评论与弹幕")
     p.add_argument("--since", help="起始时间：7d / 30d / last_week / 2026-01-01")
     p.add_argument("--until", help="结束时间，省略表示到现在")
     p.add_argument("--time-field", default="saved_at",

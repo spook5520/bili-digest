@@ -102,11 +102,14 @@ def keyword_staleness(con) -> dict:
         prev = None
     # 没记过基线时判为新鲜（下次建图会写基线），避免第一次就触发全量重建。
     missing = (expect - prev) if prev is not None else 0
+    # kw_stored 报「建图时收录了多少块」。边改成按需物化之后 keyword_block 可能是空的
+    # （默认就不建），此时 COUNT(DISTINCT block_id) 是 0，会被误读成「图空了」。
+    # 真值记在 meta_kv 的基线里，优先用它。
     return {
-        "kw_stored": stored,
+        "kw_stored": prev if prev is not None else stored,
         "kw_expect": expect,
         "kw_missing": missing,
-        "kw_stale": bool(stored is None or missing >= KW_MIN_NEW),
+        "kw_stale": bool(prev is None and stored is None) or missing >= KW_MIN_NEW,
     }
 
 

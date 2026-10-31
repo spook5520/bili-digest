@@ -100,7 +100,8 @@ def ensure_table(con):
 
 
 def build(con, kinds=("subtitle", "subtitle_seg", "danmaku", "comment", "meta"),
-          min_df: int = 2, max_df_ratio: float = 0.02, verbose: bool = True) -> dict:
+          min_df: int = 2, max_df_ratio: float = 0.02, verbose: bool = True,
+          edges: bool = False) -> dict:
     """从 content_block 抽关键词并建二部图
 
     min_df        只保留出现在 ≥N 个块里的词（单次词不成结构，同 topics 的口径）
@@ -160,18 +161,28 @@ def build(con, kinds=("subtitle", "subtitle_seg", "danmaku", "comment", "meta"),
     con.executemany("INSERT OR REPLACE INTO keyword(term,df,n_blocks) VALUES(?,?,?)",
                     [(t, d, d) for t, d in kept.items()])
 
-    # ④ 写 keyword_block（tf-idf 权重）
+    # ④ 写 keyword_block（tf-idf 权重）—— 按需
+    #
+    # 默认不写。这张表是「词 × 块」的全量边（实测 97 万行，约 45 MB），
+    # 而它的三个消费者全在默认路径之外：
+    #   · keywords.search 的一跳扩展   —— 只经 kw_weight>0 启用，而默认是 0
+    #   · community 的共现图          —— community 表没有下游读者
+    #   · topics.coherence_report     —— 只被测试调用
+    # 检索本身不用它：query_terms 的 IDF 读的是 keyword.df。
+    #
+    # 所以要跑现成的那三个能力时显式传 edges=True。
     batch = []
-    for bid, c in per_block.items():
-        for t, tf in c.items():
-            if t not in kept:
-                continue
-            # 子线性 tf + 平滑 idf（经典 BM25 前的 TF-IDF 形式）
-            w = (1 + math.log(tf)) * math.log((n_blocks + 1) / (df[t] + 1))
-            batch.append((t, bid, tf, round(w, 4)))
-    con.executemany(
-        "INSERT OR REPLACE INTO keyword_block(term,block_id,tf,weight) VALUES(?,?,?,?)",
-        batch)
+    if edges:
+        for bid, c in per_block.items():
+            for t, tf in c.items():
+                if t not in kept:
+                    continue
+                # 子线性 tf + 平滑 idf（经典 BM25 前的 TF-IDF 形式）
+                w = (1 + math.log(tf)) * math.log((n_blocks + 1) / (df[t] + 1))
+                batch.append((t, bid, tf, round(w, 4)))
+        con.executemany(
+            "INSERT OR REPLACE INTO keyword_block(term,block_id,tf,weight) VALUES(?,?,?,?)",
+            batch)
     # 记下「这次建图扫了多少块」—— 它是「是否该重建」的唯一基线。
     #
     # ★ 此前这个基线【只有读，没有任何写入】：
@@ -182,8 +193,12 @@ def build(con, kinds=("subtitle", "subtitle_seg", "danmaku", "comment", "meta"),
                 (str(n_blocks),))
     con.commit()
     if verbose:
-        print(f"  二部图：{len(kept)} 词 × {len(batch)} 条边")
-    return {"terms": len(kept), "edges": len(batch), "blocks": n_blocks}
+        if edges:
+            print(f"  二部图：{len(kept)} 词 × {len(batch)} 条边")
+        else:
+            print(f"  词表：{len(kept)} 词（未建边；需要时加 edges=True）")
+    return {"terms": len(kept), "edges": len(batch), "blocks": n_blocks,
+            "edges_written": edges}
 
 
 def search(con, query: str, k: int = 128, expand: bool = True,

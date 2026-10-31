@@ -139,7 +139,20 @@ python -m bili_digest search "问题" -g item --rerank     # 同上，再加晚�
 python -m bili_digest search "问题" --fast               # 纯全文检索，不加载嵌入模型（2.2 秒 → 1.8 秒，R@10 略降）
 python -m bili_digest search "问题" --since 30d          # 时间过滤
 python -m bili_digest search "问题" --deep               # 口语查询改写后再搜（多一次 LLM 调用）
+python -m bili_digest search "问题" --content-only       # 只要内容本身，不混评论与弹幕
 ```
+
+`--content-only` 值得单独说：默认会召回全部块，而库里评论 9.9 万条、弹幕 4.4 万条，
+占数据量的 96%，它们信息密度低但常常排进前列。实测（片段档 40 条查询）：
+
+```
+              不同视频数   平均文本长   每条查询混入评论/弹幕
+默认            6.20       228 字      4.78 条
+--content-only  5.83       316 字      0 条
+```
+
+信息密度 +40%、噪音归零，代价是多样性 -6%。默认行为已被多轮评估验证过（R@10
+三档都不变），所以做成开关而不是改默认。
 
 ### 维护
 
