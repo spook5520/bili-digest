@@ -331,18 +331,21 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
                 # 时 DELETE + 重插，块 ID 全变，而 derived.cites 仍指向旧 ID。
                 # 实测：238 条有引用的条目里 49% 至少有一条失效。
                 missing += 1
+        alive = len(lines)
         if missing:
             lines.append(f"*（另有 {missing} 条引用在原库中已找不到 —— "
                          f"块被重建过，引用未同步）*")
-        if lines:
+        if alive:
             plan.append(("证据", lines, "h2"))
+        else:
+            # ★ 全部引用都失效时不硬撑「证据」段。
+            #   实测一条 7 条引用全丢的条目，导出的笔记里「证据」只有一句
+            #   免责声明 —— 读者看到的是「有段落但没内容」，比没有这段更差。
+            #   derived.cites 的旧格式（1348 条）只存 block_id、没有 quote，
+            #   块重建后无法重映射，所以只能退回到现有素材。
+            _append_top_comments(plan, blocks)
     else:
-        # 没有显式证据时，附高赞评论（截断避免笔记膨胀）
-        top_cm = sorted([b for b in blocks if b["kind"] == KIND_COMMENT],
-                        key=lambda x: -(x.get("weight") or 0))[:5]
-        if top_cm:
-            plan.append(("高赞评论",
-                         [f"- {fmt_loc(b)} {b['text'][:200]}" for b in top_cm], "h2"))
+        _append_top_comments(plan, blocks)
 
     if provided.get("related"):
         lines = []
@@ -355,6 +358,19 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
 
     return plan
 
+
+def _append_top_comments(plan: list, blocks: list, limit: int = 5) -> None:
+    """没有可用证据时退回高赞评论（截断避免笔记膨胀）
+
+    抽成函数是因为两条路径都要用它：一条是「压根没有 evidence_ids」，
+    另一条是「有 evidence_ids 但全部失效」。此前只有前者，后者会导出一段空的
+    「证据」标题 + 一句免责声明。
+    """
+    top_cm = sorted([b for b in blocks if b["kind"] == KIND_COMMENT],
+                    key=lambda x: -(x.get("weight") or 0))[:limit]
+    if top_cm:
+        plan.append(("高赞评论",
+                     [f"- {fmt_loc(b)} {b['text'][:200]}" for b in top_cm], "h2"))
 
 def _render_note(ctx: dict, budget: dict, provided: dict,
                  plan: list, archive_dir: str = None) -> str:
