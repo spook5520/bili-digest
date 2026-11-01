@@ -275,9 +275,21 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
     # 先把字幕读到内存，再删库 —— 反过来会读到空
     all_subs = {}
     for uid in targets:
+        # ★ 必须把 extras 一起读出来 —— 里面有 page 和 page_duration。
+        #   没有它，切段层只能看到「P 内相对 offset」，无法按 P 分组，
+        #   也无法给第 k 个 P 加 Σ(前 k-1 个 P 时长) 让全局时间轴单调。
         rows = [dict(r) for r in con.execute(
-            "SELECT id, offset_sec, text FROM content_block WHERE item_uid=? "
+            "SELECT id, offset_sec, text, extras FROM content_block WHERE item_uid=? "
             "AND kind='subtitle' ORDER BY offset_sec", (uid,))]
+        import json as _j
+        for r in rows:
+            ex = {}
+            try:
+                ex = _j.loads(r.get("extras") or "{}")
+            except Exception:
+                pass
+            r["page"] = ex.get("page")
+            r["page_duration"] = ex.get("page_duration")
         if rows:
             all_subs[uid] = rows
 
@@ -316,13 +328,39 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
     t0 = time.time()
 
     for uid, subs in all_subs.items():
-        texts = [(s.get("text") or "").strip() for s in subs]
-        try:
-            vecs = np.array(list(model.embed(texts)), dtype=np.float32)
-        except Exception:
-            vecs = None
-        segs = segment_item(subs, vecs, pause, jump, min_chars, max_chars)
+        # ★ 必须【按 P 分组切段】，且段的 offset 加上前面所有 P 的累计时长。
+        #
+        #   为什么：多 P 的 `offset_sec` 是【P 内相对值】，8 个 P 都从 0 开始。
+        #   全局按 offset 排序会把 8 个 P 的开场白排到一起 ——
+        #   实测 Princeton 切成 1051 段，其中 7 段都是不同 P 的开场白、offset 全挤在 00:03~00:04，
+        #   而检索定位 / 时间锚 / 笔记里的 00:00 全依赖它，等于整条时间轴失效。
+        #
+        #   偏移用「前面所有 P 的时长之和」累加，让全局时间轴单调 ——
+        #   这是渲染层要的东西，所以在这里加一次（而不是让每个消费者自己算）。
+        by_page = {}
+        for s in subs:
+            by_page.setdefault(int(s.get("page") or 1), []).append(s)
         ts = now_sec()
+        acc = 0.0          # 前面所有 P 的累计时长
+        segs_all = []
+        for page_no in sorted(by_page):
+            psubs = sorted(by_page[page_no], key=lambda x: x.get("offset_sec") or 0)
+            ptexts = [(s.get("text") or "").strip() for s in psubs]
+            try:
+                pvecs = np.array(list(model.embed(ptexts)), dtype=np.float32)
+            except Exception:
+                pvecs = None
+            for sg in segment_item(psubs, pvecs, pause, jump, min_chars, max_chars):
+                sg = dict(sg)
+                sg["start"] = float(sg["start"]) + acc
+                sg["page"] = page_no
+                segs_all.append(sg)
+            # 本 P 的时长用「最后一行 offset 的最大值」或 page_duration 估
+            pdur = max([float(s.get("page_duration") or 0) for s in psubs] + [0])
+            if not pdur:
+                pdur = max([float(s.get("offset_sec") or 0) for s in psubs] + [0])
+            acc += pdur
+        segs = segs_all
         for sg in segs:
             # 指纹走 core_schema.block_hash（全项目唯一实现）。
             # ★ 必须把 offset_sec 一起传：该函数公式是 `kind|offset|seq|text`，
@@ -333,8 +371,9 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
             h = block_hash("subtitle_seg", sg["text"], sg["start"])
             con.execute(
                 "INSERT INTO content_block(item_uid,kind,offset_sec,text,"
-                "author,weight,hash,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                (uid, "subtitle_seg", sg["start"], sg["text"], None, None, h, ts))
+                "author,weight,hash,created_at,extras) VALUES(?,?,?,?,?,?,?,?,?)",
+                (uid, "subtitle_seg", sg["start"], sg["text"], None, None, h, ts,
+                 json.dumps({"page": sg.get("page")}, ensure_ascii=False)))
             made += 1
         n_items += 1
     con.commit()

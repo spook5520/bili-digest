@@ -462,13 +462,24 @@ def import_item(con: sqlite3.Connection, adapter: Adapter, item_id: str,
                 actor="import", rows=0, reversible=True)
         return {"skipped": True, "reason": why}
 
+    # ★ extras 必须带上 pages / cid / aid（2026-11-02 修）：
+    #   fetch_meta 把这三样放在【meta 顶层】，而这里此前只传 meta["extras"]，
+    #   于是入库后 item.extras 里没有 pages —— 连锁后果是：
+    #     extract.subtitle_suspect 拿不到 pages → 用【总时长】做分母
+    #     → 多 P 视频的字幕（只覆盖 P1）被判「覆盖率 15%，不可信」
+    #     → select_evidence 丢掉全部字幕 → 提炼只剩 meta/弹幕/评论
+    #   实测：Princeton 8P 抓回 1066 块字幕（289062 字），提炼时一条都没用上。
+    _extras = dict(meta.get("extras") or {})
+    for _k in ("pages", "cid", "aid", "danmaku"):
+        if meta.get(_k) is not None and _k not in _extras:
+            _extras[_k] = meta[_k]
     uid = upsert_item(
         con, platform=meta["platform"], item_id=meta["item_id"],
         title=meta.get("title"), url=meta.get("url"),
         author_uid=meta.get("author_uid"), author_name=meta.get("author_name"),
         published_at=meta.get("published_at"), saved_at=meta.get("saved_at"),
         duration_sec=meta.get("duration_sec"), language=meta.get("language"),
-        cover=meta.get("cover"), extras=meta.get("extras"))
+        cover=meta.get("cover"), extras=_extras)
     for t in tags:
         add_tag(con, uid, t, kind="system", source=adapter.platform)
 
@@ -477,9 +488,20 @@ def import_item(con: sqlite3.Connection, adapter: Adapter, item_id: str,
         for b in adapter.fetch_blocks(meta["item_id"]):
             if is_blocked(rules, text=b.get("text"))[0]:
                 continue
+            # ★ 必须把 page 带进块的 extras —— 否则切段层永远分不清 P 边界。
+            #   实测后果：Princeton 8 个 P 的字幕块都没有 page，
+            #   seg_boundary 只能 ORDER BY offset_sec 全局排（而 offset 是 P 内相对值），
+            #   于是 8 个 P 的开场白被排到一起，切出 1051 个时间轴无意义的段，
+            #   而检索定位 / 时间锚 / 笔记里的 00:00 全依赖它。
+            _ex = {}
+            if b.get("page") is not None:
+                _ex["page"] = b.get("page")
+            if b.get("page_duration") is not None:
+                _ex["page_duration"] = b.get("page_duration")
             if add_block(con, uid, b["kind"], b["text"],
                          offset_sec=b.get("offset_sec"), seq=b.get("seq"),
-                         author=b.get("author"), weight=b.get("weight")):
+                         author=b.get("author"), weight=b.get("weight"),
+                         extras=_ex or None):
                 n_blocks += 1
 
     d = decide(con, uid, rules, apply=True,
