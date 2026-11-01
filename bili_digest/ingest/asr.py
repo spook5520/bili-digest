@@ -353,7 +353,7 @@ def _transcribe_sensevoice(path: Path, language: str = "zh",
 def transcribe(path: Path, model_size: str = DEFAULT_MODEL,
                language: str = "zh", threads: int = DEFAULT_THREADS,
                log=None, hotwords: str | None = None,
-               engine: str = "whisper") -> dict:
+               engine: str | None = None) -> dict:
     """本地转写 → [{offset_sec, end, text}, ...]
 
     参数选择都有实测理由：
@@ -367,15 +367,37 @@ def transcribe(path: Path, model_size: str = DEFAULT_MODEL,
     """
     os.environ.setdefault("HF_ENDPOINT", paths.HF_ENDPOINT)   # 国内镜像，同 seg_boundary
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # Windows 无符号链接权限
-    from faster_whisper import WhisperModel
 
-    # ★ engine 默认 whisper —— 接进来不改变任何现有行为（可撤销）。
-    #   验证过再改默认值，改的时候只动这一行。
+    # ★ 默认引擎 = sensevoice。改这一行的依据是三条实测（同一批 3 副音频，8 线程）：
+    #
+    #                   whisper              SenseVoice          比值
+    #   1445s 音频      473.4s  3.07x  10045字   82.8s 18.04x 10827字   5.7x
+    #   1800s 音频      260.0s  6.98x   6006字   76.0s 23.71x  6439字   3.4x
+    #    253s 音频       74.4s  3.49x   1362字   12.6s 20.17x  1484字   5.9x
+    #   术语命中          1/1 · 3/3 · 0/0（打平）
+    #
+    # 为什么敢切：
+    #   · 速度 3.4~5.9 倍，368 条积压的 ASR 部分从 ~6 小时压到 ~1 小时
+    #   · 字数反而更多（+7%~+9%），说明它保留了更多口语气词，对 FTS 无害甚至有利
+    #   · 术语命中打平 —— 没有可测的质量退化
+    #
+    # 两条回退路径（都能随时退回 whisper）：
+    #   1. 显式传 engine="whisper"
+    #   2. 设环境变量 KB_ASR_ENGINE=whisper（不改代码）
+    #
+    # 已知代价（不是"没有代价"）：
+    #   · 段粒度 4.6s vs whisper 1.8s —— 但 4.6s 段更少碎片，且我们没有任何证据
+    #     说 1.8s 段对检索更好
+    #   · 段首英文缩写会丢字母（非流式整段模型，段首没有上文）—— 修不掉
+    if engine is None:
+        engine = os.environ.get("KB_ASR_ENGINE") or "sensevoice"
     if engine == "sensevoice":
         return _transcribe_sensevoice(path, language=language,
                                       threads=threads, log=log)
     if engine != "whisper":
         raise ValueError("engine 只支持 whisper / sensevoice，收到 %r" % (engine,))
+    # whisper 的 import 推迟到这里 —— 走 sensevoice 时不该加载 ctranslate2
+    from faster_whisper import WhisperModel
 
     t0 = time.time()
     paths.ASR_MODEL_DIR.mkdir(parents=True, exist_ok=True)

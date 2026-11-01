@@ -879,6 +879,15 @@ def write_note(con: sqlite3.Connection, item_uid: str, vault: str | Path,
         except OSError:
             pass
     path.write_text(text, encoding="utf-8")
+    # 发布落账：发出去的动作必须留痕，否则「发布 → 反馈」这一环不可观测。
+    # 实测：vault 里 1372 篇笔记全量重导过，而 job_log 844 行里 publish 一条都没有 ——
+    # 回路第一环不是空的，是看不见的（看不见的环节进不了任何回路）。
+    try:
+        from bili_digest.quality import budget as _bg
+        _bg.record(con, actor="publish", step="publish", rows=1,
+                   scope=item_uid, detail=str(path.name)[:80])
+    except Exception:
+        pass
     return path
 
 
