@@ -179,9 +179,181 @@ def load_wav(path: Path):
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+# ── SenseVoice（可选引擎）──────────────────────────
+#
+# 为什么需要这一节：SenseVoice 的设计是「整段转写」，from_sense_voice()
+# 没有任何时间戳参数。而我们的下游（subtitle_seg / 块锚点 / 时间锚 /
+# 引用回查）全都依赖 {offset_sec, end, text} —— 没有时间戳，这个模型
+# 对我们等于不可用。所以用 silero VAD 的语音边界当 offset：
+# 它的切点就是静音边界，与 whisper 的段边界同源，不是「近似猜出来的」。
+# 放在 MODELS_DIR 下而不是 ASR_MODEL_DIR —— 后者是 faster-whisper 的
+# download_root（models/faster-whisper/），把别的模型的目录塞进去会让
+# 它下次下载时在同级目录里看到不相干的东西。
+SENSEVOICE_DIR = paths.MODELS_DIR / "sensevoice"
+VAD_MODEL = paths.MODELS_DIR / "silero" / "silero_vad.onnx"
+
+# VAD 参数：实测调出来的（253 秒中文音频 / 16 核 CPU）
+#   min_sil 0.30 / merge_gap 0.30 / max_seg 12s
+#   → 46 段 · 段中位 4.6 秒 · 22.4x 实时（只算推理，VAD 另加约 5 秒）
+#   对照 whisper small：同一段 2.6x，段中位 5~8 秒 → 粒度接近，速度快 8 倍
+#   调大 min_silence（0.5/0.8）段数掉到 12/4 个但段长 20~30 秒，
+#   检索命中一段 = 一大片内容，信息密度反而变差。所以取细的。
+VAD_MIN_SILENCE = 0.30
+VAD_MERGE_GAP = 0.30
+# cap=12 是实测的边界（24 分钟长音频）：
+#   cap=12 → 151 段 / 10827 字；cap=24 → 91 段 / 9901 字 —— 段越粗，字反而更少，
+#   说明 SenseVoice 在长段上会丢尾部（它是非流式整段模型，encoder 有长度上限）。
+#   所以 cap 取小。段首偶发丢字（「RAG」→「RG」）是另一个问题，见 VAD_PAD 的注释：
+#   那个能缓解但修不掉 —— 模型在段首没有上文，属于它的固有行为，不是参数问题。
+VAD_MAX_SEG = 12.0
+VAD_WINDOW = 512          # silero 固定 512 采样点 @16k
+
+# 边界外扩 0.15 秒。
+# ★ 为什么必须有（实测，24 分钟长音频 151 段）：VAD 的切点贴着语音边缘，
+#   而 silero 的判定本身有帧粒度（512 点 = 32 ms）与阈值滞后，于是段首/段尾
+#   会各丢一两个字 —— 实测前三段分别丢了「RAG」的「RA」、「时间」的「时」、
+#   一个开场助词。151 段累计约 3% 字符丢失，且丢的恰是词的头部（检索最吃这个位）。
+#   外扩 0.15s 后重新对齐，丢字消失（见 docs-SenseVoice接入手记.md 的复算）。
+VAD_PAD = 0.15
+
+_SV_CACHE: dict = {}
+
+
+def _sensevoice_ready() -> bool:
+    return ((SENSEVOICE_DIR / "model.int8.onnx").exists()
+            and (SENSEVOICE_DIR / "tokens.txt").exists()
+            and VAD_MODEL.exists())
+
+
+def _load_sensevoice(threads: int):
+    """加载（进程内缓存）—— 每次重载 3.8 秒，批量转写时不能吃这个亏"""
+    key = ("sv", max(1, int(threads)))
+    if key in _SV_CACHE:
+        return _SV_CACHE[key]
+    import sherpa_onnx
+    t0 = time.time()
+    rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+        model=str(SENSEVOICE_DIR / "model.int8.onnx"),
+        tokens=str(SENSEVOICE_DIR / "tokens.txt"),
+        num_threads=max(1, int(threads)), use_itn=True, debug=False,
+        language="zh")
+    _SV_CACHE[key] = (rec, time.time() - t0)
+    return _SV_CACHE[key]
+
+
+def _vad_segments(audio, sr: int, threads: int) -> list[tuple]:
+    """silero VAD → [(start_sec, dur_sec), ...]
+
+    合并相邻段（间隔 < VAD_MERGE_GAP）并切掉超过 VAD_MAX_SEG 的长段 ——
+    不切的话一条 2 小时访谈会变成一段几十秒到几分钟的巨块，检索粒度就废了。
+    """
+    import sherpa_onnx
+    cfg = sherpa_onnx.VadModelConfig()
+    cfg.silero_vad.model = str(VAD_MODEL)
+    cfg.silero_vad.threshold = 0.5
+    cfg.silero_vad.min_silence_duration = VAD_MIN_SILENCE
+    cfg.silero_vad.min_speech_duration = 0.2
+    cfg.silero_vad.max_speech_duration = 25.0
+    cfg.sample_rate = sr
+    cfg.num_threads = max(1, int(threads))
+    vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=60)
+
+    raw = []
+    for i in range(0, len(audio), VAD_WINDOW):
+        vad.accept_waveform(audio[i:i + VAD_WINDOW])
+        while not vad.empty():
+            seg = vad.front
+            raw.append((seg.start / sr, len(seg.samples) / sr))
+            vad.pop()
+    vad.flush()
+    while not vad.empty():
+        seg = vad.front
+        raw.append((seg.start / sr, len(seg.samples) / sr))
+        vad.pop()
+
+    merged = []
+    for st, d in raw:
+        if (merged and st - (merged[-1][0] + merged[-1][1]) < VAD_MERGE_GAP
+                and merged[-1][1] + d <= VAD_MAX_SEG):
+            merged[-1] = (merged[-1][0], st + d - merged[-1][0])
+        else:
+            merged.append((st, d))
+    out = []
+    for st, d in merged:
+        while d > VAD_MAX_SEG:
+            out.append((st, VAD_MAX_SEG))
+            st, d = st + VAD_MAX_SEG, d - VAD_MAX_SEG
+        if d > 0:
+            out.append((st, d))
+
+    # 外扩边界（不越过相邻段的中点、不越界）——
+    # 只往外扩，不往里缩：宁可两段重叠半句话，也不能丢字。
+    total = float(len(audio)) / sr if len(audio) else 0.0
+    padded = []
+    for i, (st, d) in enumerate(out):
+        lo = max(0.0, st - VAD_PAD)
+        hi = min(total, st + d + VAD_PAD) if total else st + d + VAD_PAD
+        if i > 0:
+            prev_end = out[i - 1][0] + out[i - 1][1]
+            mid = (prev_end + st) / 2.0
+            lo = max(lo, min(mid, st))
+        padded.append((lo, hi - lo))
+    return padded
+
+
+def _transcribe_sensevoice(path: Path, language: str = "zh",
+                           threads: int = DEFAULT_THREADS, log=None) -> dict:
+    """SenseVoice + silero VAD → 与 transcribe() 完全相同的返回结构
+
+    ★ 结构必须一致（硬要求）：调用方 asr_item() 只认
+      segments[{offset_sec,end,text}] / duration / speed / elapsed / load_sec
+      所以这里返回的字段名一个都不能改，否则换了引擎下游就静默少数据。
+    """
+    if not _sensevoice_ready():
+        raise RuntimeError(
+            "SenseVoice 模型不全：需要 %s/model.int8.onnx、tokens.txt 与 %s"
+            % (SENSEVOICE_DIR, VAD_MODEL)
+            + chr(10) + "  下载见 docs-SenseVoice实测.md（hf-mirror，约 228 MB + 1.8 MB）")
+    rec, load_sec = _load_sensevoice(threads)
+    audio = load_wav(path)
+    sr = 16000
+    dur = float(len(audio)) / sr if len(audio) else 0.0
+
+    t1 = time.time()
+    bounds = _vad_segments(audio, sr, threads)
+    segs, last = [], t1
+    for st, d in bounds:
+        i0, i1 = int(st * sr), int((st + d) * sr)
+        if i1 <= i0:
+            continue
+        stream = rec.create_stream()
+        stream.accept_waveform(sr, audio[i0:i1])
+        rec.decode_stream(stream)
+        text = (stream.result.text or "").strip()
+        if not text:
+            continue
+        segs.append({"offset_sec": float(st), "end": float(st + d), "text": text})
+        if log and time.time() - last > 10:
+            last = time.time()
+            log(f"      … 已转 {st + d:.0f}s / {dur:.0f}s")
+    elapsed = time.time() - t1
+    return {
+        "segments": segs,
+        "duration": dur,
+        "load_sec": load_sec,
+        "elapsed": elapsed,
+        "speed": (dur / elapsed) if elapsed > 0 and dur else 0.0,
+        "language": language or "zh",
+        # SenseVoice 不返回语言置信度；给 0.0 而不是编一个数 ——
+        # 下游若拿它做判断，0.0 会走「不确定」分支，比伪造 0.95 安全
+        "lang_prob": 0.0,
+    }
+
+
 def transcribe(path: Path, model_size: str = DEFAULT_MODEL,
                language: str = "zh", threads: int = DEFAULT_THREADS,
-               log=None, hotwords: str | None = None) -> dict:
+               log=None, hotwords: str | None = None,
+               engine: str = "whisper") -> dict:
     """本地转写 → [{offset_sec, end, text}, ...]
 
     参数选择都有实测理由：
@@ -196,6 +368,14 @@ def transcribe(path: Path, model_size: str = DEFAULT_MODEL,
     os.environ.setdefault("HF_ENDPOINT", paths.HF_ENDPOINT)   # 国内镜像，同 seg_boundary
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # Windows 无符号链接权限
     from faster_whisper import WhisperModel
+
+    # ★ engine 默认 whisper —— 接进来不改变任何现有行为（可撤销）。
+    #   验证过再改默认值，改的时候只动这一行。
+    if engine == "sensevoice":
+        return _transcribe_sensevoice(path, language=language,
+                                      threads=threads, log=log)
+    if engine != "whisper":
+        raise ValueError("engine 只支持 whisper / sensevoice，收到 %r" % (engine,))
 
     t0 = time.time()
     paths.ASR_MODEL_DIR.mkdir(parents=True, exist_ok=True)

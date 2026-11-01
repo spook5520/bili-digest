@@ -184,22 +184,26 @@ def snapshot(full: bool = False) -> dict:
 
     # ⑦b 向量索引容量余量
     #
-    # usearch 的 capacity 是 HNSW 的预留空间，而它【没有 reserve()】、
-    # 构造时也没有 capacity 参数 —— 容量不够时只能扩图（158k 规模下极慢，
-    # 实测 idx.add >5 分钟 CPU 满载且不报错，看起来就是卡死）。
+    # ★ 这条检查原先基于一个已被证否的假设。原注释说「capacity 不够时只能扩图，
+    #   158k 规模下极慢，实测 idx.add >5 分钟 CPU 满载且不报错」。
+    #   但那次实测的归因是错的 —— 真实原因是两个索引进程并发抢文件，不是扩容慢。
+    #   rag_core.py 里记着复核结论：「capacity 158455 时直接 idx.add 一条 → 0.0 秒，
+    #   capacity 自己涨到 262144。usearch 的扩容只是预留空间，不重排图」。
     #
-    # 所以余量必须提前看：剩得少就提示 rebuild，别等到 add 挂住才发现。
-    # 阈值 2%：一次扩库几十条时不会撞上，又不至于留太多浪费。
+    #   所以 size == capacity **不是故障**，rag_core 在 load 时还会主动 reserve 15%。
+    #   这里保留检查只为一件事：capacity 异常为 0（文件损坏或维度不符）。
+    #   仍然报出 size/capacity 数字，但不因「余量为 0」判 WARN ——
+    #   否则每次扩库后都亮一个假警报，久了就没人看它了。
     try:
         from bili_digest.retrieve import rag_core as _rc
         _vi = _rc.VectorIndex(str(paths.VEC), readonly=True)
         _sz, _cap = _vi.size, int(getattr(_vi.idx, "capacity", 0) or 0)
         _free = _cap - _sz
-        if _cap and _free <= max(3, int(_cap * 0.02)):
-            rows["索引余量"] = ("WARN", "仅剩 %d 位（%d/%d）" % (_free, _sz, _cap),
-                                "跑 kb index --rebuild 重置水位")
+        if not _cap:
+            rows["索引余量"] = ("WARN", "capacity 读不到（%d/%d）" % (_sz, _cap),
+                                "索引文件可能损坏，跑 kb index --rebuild")
         else:
-            rows["索引余量"] = ("OK", "剩 %d 位（%d/%d）" % (_free, _sz, _cap), "")
+            rows["索引余量"] = ("OK", "剩 %d 位（%d/%d，不足时自动扩）" % (_free, _sz, _cap), "")
     except Exception as e:
         rows["索引余量"] = ("WARN", "-", str(e)[:40])
 

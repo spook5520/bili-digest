@@ -186,14 +186,26 @@ def rate(con, item_uid: str, stars: int, now=None):
     return due
 
 
-def due_now(con, limit: int = 20):
-    """到期该复习的条目（按 due 升序）；没记录过的条目不算到期"""
+def due_now(con, limit: int = 20, now=None):
+    """到期该复习的条目（按 due 升序）；没记录过的条目不算到期
+
+    now 可选：不传就用真实时间。**加这个参数是因为测试与实现曾经不一致** ——
+    `rate(..., now=X)` 用测试给的假时间算 due，而 `due_now()` 一直拿真实时间比较，
+    于是「刚评完不该到期」这条断言在假时间早于真实时间时必然失败。
+    可测性要求时间源可以从外面注入，这也是项目里其他地方（now_sec）已有的做法。
+    """
     try:
         _ensure_tables(con)
         from datetime import datetime, timezone
+        if now is None:
+            now = datetime.now(timezone.utc)
+        elif hasattr(now, "isoformat") is False:
+            now = datetime.fromtimestamp(float(now), timezone.utc)
+        if getattr(now, "tzinfo", None) is None:
+            now = now.replace(tzinfo=timezone.utc)
         return [r[0] for r in con.execute(
             "SELECT item_uid FROM quiz_card WHERE due <= ? ORDER BY due LIMIT ?",
-            (datetime.now(timezone.utc).isoformat(), limit))]
+            (now.isoformat(), limit))]
     except Exception:
         return []
 
