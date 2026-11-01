@@ -51,7 +51,7 @@ HISTORY = None          # 延迟绑定：paths 在被 import 时才确定 DATA_D
 TOP_K = 10
 KIND_KEYS = ("subtitle", "subtitle_seg", "summary", "key_points", "insights",
              "audience", "growth", "meta", "annotation", "comment", "danmaku")
-SCALAR_KEYS = ("literal_boost", "short_chars", "short_penalty")
+SCALAR_KEYS = ("literal_boost", "short_chars", "short_penalty", "cite_bonus")
 
 # 实测区间（2026-11-01 块级审计）。超出区间不阻止改动，只提示 —— 这里的定位是
 # 「守卫提示」，不是「守卫拦截」：拦截会把一个可撤销的操作变成不可撤销的拒绝。
@@ -99,7 +99,7 @@ def _apply_val(key, val):
         rc.KIND_WEIGHT = kw
         return lambda: setattr(rc, "KIND_WEIGHT", saved)
     attr = {"literal_boost": "LITERAL_BOOST", "short_chars": "SHORT_CHARS",
-            "short_penalty": "SHORT_PENALTY"}.get(key)
+            "short_penalty": "SHORT_PENALTY", "cite_bonus": "CITE_BONUS"}.get(key)
     if not attr:
         raise SystemExit(f"未知键 {key}；可用：{', '.join(KIND_KEYS + SCALAR_KEYS)}")
     saved = getattr(rc, attr)

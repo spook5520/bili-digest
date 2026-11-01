@@ -112,6 +112,12 @@ RRF_K = 60
 #              ★ 数值现在住在 weights.toml（唯一来源），这里只做绑定。
 LITERAL_BOOST = _CFG["literal_boost"]
 
+# CITE_BONUS 引用通道加分（默认 0 = 关闭）
+#   查询里出现【成句引文】时，给 cites.quote 指向的那块加分。
+#   与 LITERAL_BOOST 的分工：后者是词级（查询词出现在块里），前者是句级（引文→原块）。
+#   触发很窄（>=12 字、不含疑问词），正常问句不参与，见 retrieve/cite_channel.py。
+CITE_BONUS = _CFG.get("cite_bonus", 0.0)
+
 # SHORT_CHARS / SHORT_PENALTY  短块降权。
 #
 # 为什么需要：弹幕里大量「666」「Too」「Yukikaze」这类无信息量的短块，
@@ -1425,6 +1431,14 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
             "score": sc * boost * rw * sw * kw,
         })
     out.sort(key=lambda x: -x["score"])
+    if CITE_BONUS:
+        from bili_digest.retrieve import cite_channel as _cc
+        _tgt = _cc.lookup(con, question)
+        if _tgt is not None:
+            for _h in out:
+                if _h.get('block_id') == _tgt:
+                    _h['score'] = (_h.get('score') or 0) + CITE_BONUS
+        out.sort(key=lambda x: -x['score'])
     res = out[:top_k]
     # 查询级的向量相似度：融合分只有相对次序（实测有/无内容的融合分
     # 完全重叠）；而下面这个量【同样分不开】—— 实测无意义字符串也在 0.59~0.85。

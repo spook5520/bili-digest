@@ -457,7 +457,7 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
         for i, bid in enumerate(ev_ids, 1):
             b = by_id.get(bid)
             if b:
-                lines.append(f"[{i}] {fmt_loc(b)} {_clip(b['text'])}")
+                lines.append(f"[{i}] {fmt_loc(b)} {_clip(b['text'])}{_anchor(b['id'])}")
             else:
                 # 引用的块在库里已找不到 —— 此前是静默跳过，于是笔记看起来
                 # 「证据完整」而实际少了几条。成因见 seg_boundary：它重建段落块
@@ -494,12 +494,41 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
     return plan
 
 
+def _anchor(block_id) -> str:
+    """把块 id 渲染成 Obsidian 块锚点，让笔记与检索指向同一个 thing
+
+    为什么是「写」与「读」的桥：检索返回的是 content_block.id，而笔记此前只把
+    引用渲染成数字（「证据 12, 34」），读者在笔记里跳不回去。加了锚点之后
+    [[某篇笔记#^b211859]] 与检索返回的 block 211859 是同一个地址 ——
+    这正是 Ingwersen 的 polyrepresentation 要求的前提：多表示必须能互相指认。
+
+    为什么加 b 前缀，而不是裸 ^211859：
+      第三方解析器（moss-core）实现的正则是「空格 + ^ + 字母数字连字符」，
+      据此纯数字是合法的；但 Obsidian 本体无法在本机实测，而前缀让结果
+      在任何一种读法下都成立。代价是链接多一个字符，收益是不依赖未验证的假设。
+      要改回裸数字也只是一处改动（可撤销）。
+
+    为什么只加在「单行段落」上：Obsidian 的块锚点作用于整段，
+    多行段落（列表 / callout / 多行引用）的行尾语义实测不了 —— 见
+    docs-块锚点桥接.md。这里只锚单行证据行与单行列表项，不碰多行结构。
+    """
+    # 前置空格由本函数负责：Obsidian 要求 ^ 前有空格，而调用点多处拼接。
+    # 少一个空格在渲染上几乎看不出来，链接却会失效 —— 这类错误只能靠
+    # 「唯一出口保证格式」来防，不能靠每个调用点记得加。
+    if block_id in (None, ""):
+        return ""
+    return " ^b%s" % block_id
+
+
 def _clip(text, limit: int = 240) -> str:
     """证据正文截断
 
     段落块（subtitle_seg）常 400~800 字，整段贴进「证据」等于在笔记里放第二份
     正文，读者反而找不到重点。时间戳在，回原文即可 —— 这里只留能辨认的头部。
     """
+    # ★ 必须先压平换行：Obsidian 的块锚点作用于「一行/一段」。
+    #   评论块里常有换行（实测一条热门评论里带 5 个 \n），
+    #   不压平的话 ^id 会落在最后一行，锚到的是半句话而不是这一段。
     t = " ".join(str(text or "").split())
     return t if len(t) <= limit else t[:limit].rstrip() + "……"
 
@@ -515,7 +544,8 @@ def _append_top_comments(plan: list, blocks: list, limit: int = 5) -> None:
                     key=lambda x: -(x.get("weight") or 0))[:limit]
     if top_cm:
         plan.append(("高赞评论",
-                     [f"- {fmt_loc(b)} {b['text'][:200]}" for b in top_cm], "h2"))
+                     [f"- {fmt_loc(b)} {_clip(b['text'], 200)}{_anchor(b['id'])}"
+                      for b in top_cm], "h2"))
 
 def _render_note(ctx: dict, budget: dict, provided: dict,
                  plan: list, archive_dir: str = None,
