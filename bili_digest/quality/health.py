@@ -42,6 +42,31 @@ def _q(con, sql, args=()) -> object:
         return None
 
 
+def shell_stats(con) -> dict:
+    """空壳归因：没有内容块的条目，分别是「从未尝试」还是「试过失败」
+
+    纯 SQL，不碰 LLM 与索引。health 的一行与 harvest 的建议都从这里取数，
+    避免同一事实两处实现（此前 harness 自己数 total/empty，health 也数一遍）。
+    """
+    total = con.execute("SELECT COUNT(*) FROM item").fetchone()[0] or 0
+    empty = [r[0] for r in con.execute(
+        "SELECT uid FROM item WHERE uid NOT IN "
+        "(SELECT DISTINCT item_uid FROM content_block)")]
+    tried = {r[0] for r in con.execute(
+        "SELECT DISTINCT scope FROM job_log WHERE scope LIKE 'bilibili:%'")}
+    oked = {r[0] for r in con.execute(
+        "SELECT DISTINCT scope FROM job_log WHERE scope LIKE 'bilibili:%' AND status='ok'")}
+    never = [u for u in empty if u not in tried]
+    failed = [u for u in empty if u in tried and u not in oked]
+    other = len(empty) - len(never) - len(failed)
+    pct = (100.0 * len(empty) / total) if total else 0.0
+    note = "从未尝试 %d · 尝试失败 %d" % (len(never), len(failed))
+    if other:
+        note += " · 其它 %d" % other
+    return {"total": total, "empty": len(empty), "never": len(never),
+            "failed": len(failed), "other": other, "pct": pct, "note": note}
+
+
 def snapshot(full: bool = False) -> dict:
     """采集全部维度 —— 每项给 (状态, 值, 说明)"""
     from bili_digest.quality import check_index as ci
@@ -108,6 +133,24 @@ def snapshot(full: bool = False) -> dict:
         rows["提炼覆盖"] = ("OK" if not n else "WARN", "%d 条 knowledge 档缺提炼" % (n or 0), "")
     except Exception as e:
         rows["提炼覆盖"] = ("WARN", "-", str(e)[:50])
+
+    # ⑤b 空壳归因：487 条没有内容块的条目，到底卡在哪
+    #
+    # 为什么必须分开算：三种情况的处置完全不同 ——
+    #   从未尝试  → 排进抓取队列就有救（受预算与风控约束）
+    #   尝试失败  → 要看懂失败原因（退避/登录态/条目已删）
+    #   其它      → 试过、有成功记录却没块，那是提炼/切段链路的问题
+    # 混成一个「空壳 487」只会得到一个没人能处置的数字。
+    # 纯 SQL，不碰 LLM、不碰索引。实现收在 shell_stats 一处，harvest 也调它。
+    try:
+        _st = shell_stats(con)
+        if not _st["empty"]:
+            rows["空壳"] = ("OK", "0 条", "")
+        else:
+            rows["空壳"] = ("WARN", "%d 条（%.1f%%）" % (_st["empty"], _st["pct"]),
+                            _st["note"])
+    except Exception as e:
+        rows["空壳"] = ("WARN", "-", str(e)[:50])
 
     # ⑥ 规模与可读性 —— 已删除
     #
@@ -199,7 +242,7 @@ def _full_checks() -> dict:
 
 def render(rows: dict) -> list:
     lines = ["", "  ── 库健康 ─────────────────────────────", ""]
-    order = ["索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖",
+    order = ["索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖", "空壳",
              "抓取失败", "索引余量", "重排缓存", "核心依赖", "B站登录态"]
     for k in order:
         if k not in rows:

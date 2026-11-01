@@ -55,15 +55,17 @@ def gaps(con, thin_topic: int = 5, min_empty_ratio: float = 0.5) -> list:
     # 「再抓新主题」不是下一步，「先把已有的抓完」才是。否则它就变成
     # 鼓励囤积的工具 —— 正好是它想解决的问题。
     try:
-        total = con.execute("SELECT COUNT(*) FROM item").fetchone()[0]
-        empty = con.execute(
-            "SELECT COUNT(*) FROM item i WHERE NOT EXISTS("
-            "  SELECT 1 FROM content_block cb WHERE cb.item_uid=i.uid)").fetchone()[0]
+        # 归因走 health.shell_stats —— 同一事实只允许一处实现。
+        # 此前这里是自己数一遍（total/empty），而 health 那边也数一遍；
+        # 现在两边共用一份，「从未尝试 / 尝试失败」的拆分也只有一处。
+        from bili_digest.quality import health as _h
+        st_shell = _h.shell_stats(con)
+        total, empty = st_shell["total"], st_shell["empty"]
         if total and empty / total > 0.25:
             out.append({
                 "kind": "先清积压",
-                "what": "%d/%d 条还没有任何内容（%.0f%%）"
-                        % (empty, total, 100.0 * empty / total),
+                "what": "%d/%d 条还没有任何内容（%.0f%%）· %s"
+                        % (empty, total, 100.0 * empty / total, st_shell["note"]),
                 "why": "下面所有「该补哪个主题」的建议都建立在「已有内容处理完」之上。"
                        "积压过半时再去找新主题，就是收集不处理 —— 项目自己的 "
                        "discover 护栏也会拦（它的原话：PKM 的典型反模式）",

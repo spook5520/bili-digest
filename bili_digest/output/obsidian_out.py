@@ -575,6 +575,16 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
             #   免责声明 —— 读者看到的是「有段落但没内容」，比没有这段更差。
             #   derived.cites 的旧格式（1348 条）只存 block_id、没有 quote，
             #   块重建后无法重映射，所以只能退回到现有素材。
+            #
+            # ★ 但「静默不显示」也是一种静默失效（2026-11-01 审计）：
+            #   实测 28 篇笔记属于这一类（insights 有 cites、指向的块全被重建删除），
+            #   读者只会看到「没有证据段」，不知道是「本来没有」还是「引用坏了」。
+            #   fix_cites.repair 实测对这批是 unrecoverable（quote 在新块里也回查不到），
+            #   所以修不了 —— 但可以说清楚。这里加一行说明，**不新建证据段**
+            #   （新建只有一句免责声明的段落，比没有这段更差，见上面的判断）。
+            if ev_ids:
+                plan.append((None, ["*本条的 %d 条引用指向的块已被重建删除，无法回查 —— "
+                                    "重新提炼可恢复，否则忽略本行。*" % missing], "raw"))
             _append_top_comments(plan, blocks)
     else:
         _append_top_comments(plan, blocks)
