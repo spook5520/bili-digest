@@ -1169,6 +1169,9 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     #   通用词，那恰恰是「用户在描述情境」的证据。用净化后的长度会让长查询变短、
     #   触发不了降权 —— 那就等于这个开关不存在。
     _q_len = len(question or "")
+    # 疑问类型：「怎么做 / 是什么 / 哪个好」—— 用于调 kind 权重（见下方 kw 那段）
+    from bili_digest.retrieve.coverage import intent as _intent_of
+    _intent = _intent_of(question or "")
 
     q_vec = question
     try:

@@ -74,8 +74,8 @@ def shell_stats(con) -> dict:
     #     stale_never  >365 天且从未尝试 → 单列「历史沉积」，不作判据、不催动作
     #     recent_never ≤365 天且从未尝试 → 这才是真待办（有 31.8%/9.6% 的触达概率支撑）
     #   只有当某人某天真的搜到它们（触达）时，才按需抓那一条。
-    import time as _t
-    _cut = int(_t.time()) - 365 * 86400
+    from bili_digest.retrieve.temporal import now_sec as _now
+    _cut = _now() - 365 * 86400
     _saved = {}
     try:
         _saved = {r[0]: r[1] for r in con.execute(
@@ -102,6 +102,26 @@ def snapshot(full: bool = False) -> dict:
     con = sqlite3.connect(str(DB))
     con.row_factory = sqlite3.Row
     rows = {}
+
+    # ⓪ 金丝雀 —— 唯一能抓「请求成功但结果空」的检查，放最前面
+    #
+    #   为什么它排第一：下面所有检查都是「比对型」（库 vs 向量、基线 vs 实际、
+    #   声明 vs 实抓），而【空的时候没有任何东西可比】——
+    #   多 P 视频一个分 P 都没抓到时，「库 0 / 向量 0」也是相等的，全绿。
+    #   只有「我预先知道这条应该在」的探针能说话。
+    #
+    #   四步全过才算通：块在 → FTS 里 → 向量里 → 检索 top1 是它。
+    #   前三步查「存在」，第四步查「可用」—— 缺第四步，
+    #   「索引里有一条但检索拿不到」会被漏掉。
+    try:
+        from bili_digest.quality import canary as _can
+        _can.ensure(con)
+        _r = _can.check(con, None)
+        rows["金丝雀"] = ("OK" if _r["ok"] else "FAIL",
+                          "四步全过" if _r["ok"] else "有环节不通",
+                          _r["note"])
+    except Exception as e:
+        rows["金丝雀"] = ("WARN", "-", "%s: %s" % (type(e).__name__, str(e)[:40]))
 
     # ① 索引一致性（复用 check_index 的判断，不重写）
     try:
@@ -258,7 +278,7 @@ def snapshot(full: bool = False) -> dict:
               AND NOT EXISTS(SELECT 1 FROM job_log k
                              WHERE k.scope=j.scope
                                AND k.status IN ('ok','skip') AND k.ts > j.ts)
-            """, (int(_t.time()) - 7 * 86400,))
+            """, (_now() - 7 * 86400,))
         rows["抓取失败"] = ("OK" if not n else "WARN",
                             "%d 条近期未修复的失败" % (n or 0), "")
     except Exception as e:
@@ -328,8 +348,10 @@ def _full_checks() -> dict:
 
 def render(rows: dict) -> list:
     lines = ["", "  ── 库健康 ─────────────────────────────", ""]
-    order = ["索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖", "空壳",
-             "抓取失败", "索引余量", "重排缓存", "核心依赖", "B站登录态"]
+    # 金丝雀排第一 —— 它是唯一能抓「请求成功但结果空」的检查，
+    # 其余都是比对型（库 vs 向量、基线 vs 实际），而空的时候没有东西可比。
+    order = ["金丝雀", "索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖",
+             "空壳", "抓取失败", "索引余量", "重排缓存", "核心依赖", "B站登录态"]
     for k in order:
         if k not in rows:
             continue

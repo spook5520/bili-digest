@@ -333,6 +333,14 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
 
         vi = _get_index()
         ks = [k.strip() for k in kinds.split(",")] if kinds else None
+        # ★ 没显式指定 kinds 时，按疑问类型自动选 —— 只在「怎么做」类上过滤。
+        #
+        #   实测：问「安卓逆向 hook 怎么实现」时不过滤，前 4 条里有 3 条是
+        #   同一个 21 秒标题党的 summary/key_points/insights（它只在讲「有个视频宣称…」），
+        #   而真正有步骤的 seg_summary 排在第二。过滤到步骤类之后，标题党消失、教程到第一位。
+        #   「是什么」类不加限制：实测过滤前后几乎一样，加了只是减少候选。
+        # 不做 kind 硬过滤 —— 改在 rag_core 里按疑问类型软加权（见那里的说明）。
+        # 硬过滤会误杀：视频本身是教程时，它的 summary 也是步骤型的。
         hits = rc.hybrid(con, vi, query, top_k=top_k, item_filter=item_uid,
                          kinds=ks, since=since, until=until,
                          time_field=time_field, recency=recency)

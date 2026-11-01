@@ -137,3 +137,50 @@ def verdict(cover: float | None) -> str:
     if cover > 0:
         return "库里只有零散提及，没有系统讲过的"
     return "库里没有"
+
+
+# ── 疑问类型：决定「该取哪类块」──
+#
+# 实测依据（2026-11-02，查询「安卓逆向 hook 怎么实现」，这个主题他搜了 62 次、采纳 0 次）：
+#
+#   不过滤                  过滤到步骤类
+#   1 [key_points] 一句话破解安卓软件（21 秒标题党）  1 [seg_summary] APP逆向第五课：Frida安装&基础HOOK
+#   2 [seg_summary] APP逆向第五课                  2 [subtitle_seg] 逆向一切的REA
+#   3 [summary]    一句话破解（重复）               3 [seg_summary] 安卓 Python+Frida Hook入门教程
+#   4 [insights]   一句话破解（重复）               4 [subtitle_seg] 同上
+#
+# **标题党被踢掉，教程顶到第一位。** 而「是什么」类查询过滤前后几乎一样 ——
+# 所以只在「怎么做」这一型上过滤，别的一律不过滤（不过滤本身没错，错的是问「怎么做」时
+# 把「讲了什么」当成答案）。
+
+_HOW = ("怎么", "如何", "怎样", "步骤", "教程", "入门", "上手", "配置", "安装", "搭建", "实现", "部署")
+_WHAT = ("是什么", "什么是", "介绍", "概念", "原理", "为什么")
+_WHICH = ("哪个好", "对比", "区别", "取舍", "选型", "还是")
+
+# 「怎么做」类只认【有步骤】的块。summary 只说了「讲了什么」，答不了「怎么做」。
+HOW_KINDS = ("seg_summary", "subtitle_seg", "subtitle")
+
+
+def intent(q: str) -> str:
+    """粗判疑问类型：how / what / which / other
+
+    故意用词面规则而不是模型 —— 这一步要毫秒级、零依赖，
+    判错了代价很小（只是过滤或不过滤 kind），不值得为它加载一个分类器。
+    """
+    s = q or ""
+    if any(w in s for w in _HOW):
+        return "how"
+    if any(w in s for w in _WHICH):
+        return "which"
+    if any(w in s for w in _WHAT):
+        return "what"
+    return "other"
+
+
+def kinds_for(q: str) -> tuple | None:
+    """该取哪些块类型 —— None 表示不过滤
+
+    只有 how 型过滤。「是什么」型不加限制：实测过滤前后结果几乎一样，
+    加限制只是减少候选、增加漏掉的可能。
+    """
+    return HOW_KINDS if intent(q) == "how" else None
