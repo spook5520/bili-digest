@@ -119,6 +119,23 @@ def load_credential(explicit: str | None = None) -> dict:
     if sess:
         return {"sessdata": sess, "bili_jct": "", "dedeuserid": ""}
 
+    # ★ 最后回落到 fetcher.load_credential —— 它会读项目根的 .env。
+    #
+    #   曾经这里是直接 raise，而 fetcher 那边读 .env 能拿到登录态，
+    #   于是出现「同一个进程里两个模块结论相反」：
+    #     bili_inbox --check  → 凭据有、能读私信 21 条
+    #     bili_shelf sync     → 未提供登录态
+    #   A 排查字幕 bug 时正是被这个坑误导，把「每 P 返回空轨」归因成「凭证失效」（nav 其实是 -101）。
+    #   凭据来源只该有一套，这里直接复用。
+    try:
+        fallback = _bd.load_credential()
+        if fallback and fallback.get("sessdata"):
+            return fallback
+    except SystemExit:
+        pass
+    except Exception:
+        pass
+
     raise SystemExit(
         "未提供登录态。三种方式任选：\n"
         "  1) 命令行加 --sessdata <你的 SESSDATA>\n"
