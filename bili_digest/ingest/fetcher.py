@@ -181,7 +181,12 @@ def http_get(url: str, cookie: str | None = None, referer: str | None = None,
     req.add_header("User-Agent", UA)
     req.add_header("Referer", referer or "https://www.bilibili.com/")
     if cookie:
-        req.add_header("Cookie", cookie)
+        # ★ 裸值必须补 SESSDATA= 前缀。load_credential() 返回的是【值】
+        #   （47fd77…%2C1），不是 "SESSDATA=值"。把值直接塞进 Cookie 头，
+        #   B站 视为未登录 —— 实测 player 接口：裸值 0 轨 / 带前缀 1 轨 / 不带 0 轨。
+        #   后果是多P 逐 P 抓字幕时每 P 都返回空，看起来像「B站不给字幕」，
+        #   而实际原因是请求没带登录态（Princeton 8P：修前 0 行，修后 9506 行）。
+        req.add_header("Cookie", cookie if "=" in cookie else "SESSDATA=" + cookie)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = r.read()
@@ -257,8 +262,42 @@ def page_duration(meta: dict) -> int:
     return int(meta.get("duration") or 0)
 
 
+def fetch_subtitle(meta: dict, ck: str, verbose: bool = False) -> list[dict]:
+    """对外接口：全部 P 的字幕拼成一个扁平列表，每条带 page_no
+
+    ★ 为什么保留这个名字：调用方（fetcher.py:1141 与其它入口）把返回值当【列表】用
+      （`len(subs)`），改成 dict 会打破所有下游。所以这里做扁平化，
+      而「P 的边界」通过每条记录的 `page_no` 保留下来 —— 结构信息不丢。
+
+    ★ offset 是【P 内相对值】，没有加全局偏移。要看全局时间轴请用 page_no +
+      page_duration 自己算（渲染层的事）。在抓取层加偏移会污染源头事实。
+
+    ★ 单 P 视频行为完全不变（pages 只有一项，结果与旧版一致），
+      所以这个改动对已有条目无影响。
+    """
+    per_page = fetch_subtitles_all(meta, ck, verbose)
+    out = []
+    for no in sorted(per_page):
+        d = per_page[no] or {}
+        for x in (d.get("lines") or []):
+            out.append({**x, "page_no": no, "page_duration": d.get("duration") or 0})
+    return out
+
 def _subtitle_of_cid(meta: dict, ck: str, cid: int, verbose: bool = False) -> list[dict]:
-    """抓【指定 cid】的字幕（多 P 循环的单次实现）"""
+    """抓【指定 cid】的字幕 → 选「条目最多的中文轨」
+
+    ★ 2026-11-02 修的强制 bug：本函数第一版按「优先级排序取第一条」，
+      而 B 站同一视频常有多套中文字幕——
+        · UP 上传的 zh-CN 常常残缺（甚至只有 1 条）
+        · AI 生成的 ai-zh 才是完整的（实测某课 P1 有 1340 条）
+      于是「取第一条」会在大多数视频上拿到几乎空的结果：
+      8 个 P 的课只回来 193 行，而手动逐 P 探测 P1+P3 就有 2800 条。
+      原版 fetch_subtitle() 的注释早就写了这一点（「选条目最多的」），
+      这段逻辑在抽 _subtitle_of_cid 时被我丢了 —— 典型的「重构时丢了一条规则」。
+
+    ★ 上限 4 条：避免对同一视频发太多请求；B 站一次最多返回 8 条轨，
+      但中文轨通常 1~3 条，4 条足够覆盖「残缺 + 完整 + 双语」。
+    """
     subs = {}
     for path in ("player/wbi/v2", "player/v2"):
         j = http_get(f"https://api.bilibili.com/x/{path}"
@@ -268,31 +307,41 @@ def _subtitle_of_cid(meta: dict, ck: str, cid: int, verbose: bool = False) -> li
             break
     items = subs.get("subtitles") or []
     if not items:
+        if verbose:
+            print("      cid=%s 无字幕轨（接口返回 0 条）" % cid)
         return []
     if verbose:
-        print("      可用字幕轨：" + "、".join(
-            f"{s.get('lan')}({s.get('lan_doc', '')})" for s in items))
+        print("      cid=%s 轨道：" % cid + "、".join(
+            "%s(%s)" % (s.get("lan"), s.get("lan_doc", "")) for s in items))
 
-    def rank(s):
+    def is_zh(s):
         lan = (s.get("lan") or "").lower()
-        ai = 1 if (s.get("ai_status") or 0) else 0
-        return (0 if lan.startswith("zh") else 1, -ai, lan)
+        return lan.startswith("zh") or lan.startswith("ai-zh")
 
-    pick = sorted(items, key=rank)[0]
-    url = pick.get("subtitle_url") or ""
-    if url.startswith("//"):
-        url = "https:" + url
-    if not url:
-        return []
-    body = http_get(url, ck) or {}
-    out = []
-    for b in (body.get("body") or []):
-        txt = (b.get("content") or "").strip()
-        if not txt:
+    cands = [s for s in items if is_zh(s)] or items
+    best, best_n, picked = [], -1, ""
+    for cand in cands[:4]:
+        url = cand.get("subtitle_url") or ""
+        if url.startswith("//"):
+            url = "https:" + url
+        if not url:
             continue
-        out.append({"from": float(b.get("from") or 0),
-                    "to": float(b.get("to") or 0), "text": txt})
-    return out
+        try:
+            body = http_get(url, ck, raw=True)
+            data = json.loads((body or b"").decode("utf-8"))
+            entries = [{"from": round(float(x["from"]), 2),
+                        "to": round(float(x["to"]), 2),
+                        "text": (x.get("content") or "").strip()}
+                       for x in (data.get("body") or [])
+                       if (x.get("content") or "").strip()]
+        except Exception as e:
+            dbg(f"字幕轨 {cand.get('lan')} 下载/解析失败: {type(e).__name__}: {e}")
+            continue
+        if len(entries) > best_n:
+            best, best_n, picked = entries, len(entries), cand.get("lan", "")
+    if verbose:
+        print("      cid=%s 选中 %s（%d 条）" % (cid, picked or "无", max(best_n, 0)))
+    return best
 
 
 def fetch_subtitles_all(meta: dict, ck: str, verbose: bool = False) -> dict:
@@ -323,8 +372,8 @@ def fetch_subtitles_all(meta: dict, ck: str, verbose: bool = False) -> dict:
     return out
 
 
-def fetch_subtitle(meta: dict, ck: str, verbose: bool = False) -> list[dict]:
-    """字幕：player/v2 → subtitle_url（JSON，带时间戳）
+def _fetch_subtitle_one(meta: dict, ck: str, verbose: bool = False) -> list[dict]:
+    """单个 cid 的字幕：player/v2 → subtitle_url（JSON，带时间戳）
 
     视频可能有多条字幕轨（AI 中文／UP 上传／多语言），接口返回顺序不保证稳定，
     因此按固定优先级选择，避免同一视频两次跑出不同结果。

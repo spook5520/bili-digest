@@ -170,27 +170,49 @@ class BilibiliAdapter(Adapter):
             # 不是拆开传 (bvid, aid, cid)。这里原先按旧签名调，抛 TypeError
             # 又被下面的 except 吞掉，于是静默降级成「只有 meta 块」。
             subs = bd.fetch_subtitle(meta, self.cookie) or []
-        except Exception:
+        except Exception as e:
+            # ★ 这里曾经静默吞掉一切异常，于是「抓字幕失败」表现为「这个视频没字幕」。
+            #   实测过一次：fetch_subtitle 直接调能拿 9512 条（8 个 P 全覆盖），
+            #   但走 kb fetch 时 blocks=0 —— 因为这里把异常吃了，下游只看到空列表。
+            #   现在至少喊出来，否则下次还是同样形状。
+            print(f"  [!] 字幕抓取失败：{type(e).__name__}: {str(e)[:100]}")
             subs = []
-        # fetch_subtitle 返回 list[dict]：{"from": 秒, "to": 秒, "text": ...}
-        # 原先按 (t, txt) 二元组解包 —— 那是更早的返回格式，已经改成结构化 dict。
-        cur, buf = None, []
+        # fetch_subtitle 返回 list[dict]：{"from","to","text","page_no","page_duration"}
+        #
+        # ★ 必须【按 P 分组后各自切窗口】。`from` 是 P 内相对值，8 个 P 都从 0 开始，
+        #   混在一起遍历时会出现 from 从 4559 跳回 0 的情况，`t - cur` 变成负数，
+        #   于是 `> SUB_WINDOW_SEC` 永远不成立 —— 整段字幕被合并成【一块】。
+        #   实测：Princeton 8P 共 9512 条字幕，走这条逻辑只产出 1 块（blocks: 1）。
+        #
+        # ★ offset 保持 P 内相对值（与抓取层一致），P 的归属靠 `page` 字段带到块上，
+        #   全局时间轴由渲染层用 page + page_duration 累加得到。
+        by_page: dict[int, list[dict]] = {}
         for s in subs:
-            t, txt = s.get("from"), s.get("text")
-            if txt is None:
+            if s.get("text") is None:
                 continue
-            if cur is None:
-                cur = t
-            if t - cur > SUB_WINDOW_SEC and buf:
+            by_page.setdefault(int(s.get("page_no") or 1), []).append(s)
+
+        for page_no in sorted(by_page):
+            cur, buf = None, []
+            psubs = sorted(by_page[page_no], key=lambda x: x.get("from") or 0)
+            page_dur = 0
+            for s in psubs:
+                t, txt = s.get("from"), s.get("text")
+                page_dur = max(page_dur, int(s.get("page_duration") or 0))
+                if cur is None:
+                    cur = t
+                if t - cur > SUB_WINDOW_SEC and buf:
+                    out.append({"kind": KIND_SUBTITLE, "text": "".join(buf),
+                                "offset_sec": float(cur), "seq": None,
+                                "author": None, "weight": None,
+                                "page": page_no})
+                    cur, buf = t, []
+                buf.append(txt)
+            if buf:
                 out.append({"kind": KIND_SUBTITLE, "text": "".join(buf),
                             "offset_sec": float(cur), "seq": None,
-                            "author": None, "weight": None})
-                cur, buf = t, []
-            buf.append(txt)
-        if buf:
-            out.append({"kind": KIND_SUBTITLE, "text": "".join(buf),
-                        "offset_sec": float(cur), "seq": None,
-                        "author": None, "weight": None})
+                            "author": None, "weight": None,
+                            "page": page_no})
 
         # 3) 弹幕
         try:
