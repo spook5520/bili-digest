@@ -17,6 +17,9 @@ _audit_portability.py
 _mutation_test.py
 _sweep_params.py
 
+# ── 运行时游标（每个库不同，不该入库）──
+shelf-state.json
+
 # ── 数据（体积大、可由代码重新生成）──
 *.db
 *.db-shm
