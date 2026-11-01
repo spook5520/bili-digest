@@ -634,6 +634,21 @@ def normalize_scores(raw: dict) -> dict:
             v = max(1, min(5, v))
         out[k] = v
     vals = [v for v in out.values() if v is not None]
+
+    # ★ total / mean 是「把正交维度平均掉」的现场，禁止用于排序或筛选。
+    #
+    #   五个维度（informativeness / coherence / credibility / depth / usefulness）
+    #   互相不可替换：credibility=2 与 depth=2 是两回事，加起来 13 分不对应任何语义。
+    #   NeurIPS 2025 的 Kairos 论文把这件事写成了结论 ——
+    #   「novelty 与 correctness 是正交维度，在验证系统里平均会退化」。
+    #
+    #   现状：全库 878 条 scores 里这两个字段【没有任何消费者做筛选/排序/检索】，
+    #   只有 digest_one.py 打印给人看。所以现在没造成伤害，但它是个诱因 ——
+    #   下一个人想「按质量排序」时，会直接抓 mean。那一步就是退化。
+    #
+    #   保留而不删的原因：旧数据已经在库里（字段名历史上还漂移过：
+    #   actionability / novelty / relevance 都出现过），删字段救不了历史数据，
+    #   反而让读取方猜。**每个维度独立用，要排序就按单维排。**
     out["total"] = sum(vals) if vals else None
     out["mean"] = round(sum(vals) / len(vals), 2) if vals else None
     return out

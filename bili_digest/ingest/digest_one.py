@@ -146,7 +146,8 @@ def render(result: dict) -> None:
     for k in extract.SCORE_KEYS:
         print(f"  {k:<16} {sc.get(k)}")
     if sc.get("mean") is not None:
-        print(f"  {'mean':<16} {sc['mean']}")
+        # 只给人看，**不要拿这个数排序或筛选**（见 extract.py 里 total/mean 那段说明）
+        print(f"  {'mean':<16} {sc['mean']}  （仅供人读，五维正交，平均无排序意义）")
     if sc.get("reason"):
         print(f"  依据: {sc['reason']}")
 
