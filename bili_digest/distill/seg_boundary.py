@@ -369,11 +369,20 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
             #   当成新块（唯一索引按 (item,kind,hash) 判重）。库里 729 条走的都是
             #   「带真实 offset」的算法，所以这里是漏传，不是约定不同。
             h = block_hash("subtitle_seg", sg["text"], sg["start"])
-            con.execute(
+            cur = con.execute(
                 "INSERT INTO content_block(item_uid,kind,offset_sec,text,"
                 "author,weight,hash,created_at,extras) VALUES(?,?,?,?,?,?,?,?,?)",
                 (uid, "subtitle_seg", sg["start"], sg["text"], None, None, h, ts,
                  json.dumps({"page": sg.get("page")}, ensure_ascii=False)))
+            # ★ 必须同时写 FTS —— 这条 INSERT 是绕过 add_block 直接写的，
+            #   所以不会自动进 FTS。实测代价：1716 个 subtitle_seg 不在 block_fts 里
+            #   （占当时全部 seg 的 34%），它们只能走向量路，字面搜索完全命中不到。
+            #   而这个库的术语档 R@10 只有 0.50、本来就依赖字面路——补上是必要的。
+            from bili_digest.schema.core_schema import index_block as _ib
+            try:
+                _ib(con, cur.lastrowid, sg["text"], uid, "subtitle_seg")
+            except Exception:
+                pass          # 索引失败不该让切段整体失败（同 add_block 的约定）
             made += 1
         n_items += 1
     con.commit()
