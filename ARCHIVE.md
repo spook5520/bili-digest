@@ -79,3 +79,24 @@ C4 批注 >=10      现在 4    -> kb search "…" --note N "…"
 
 *写这份文件花的时间，比再写一个模块少得多。Greg Wilson 说过一句反直觉的话：*
 *preparing for the end can make it less likely —— 写清楚了，反而敢开始用了。*
+
+## 七、同类项目（2026-11-01 实查，不是「据我所知」）
+
+**先纠一条自己说错的**：曾判断「跨视频的收藏夹→个人知识库在学术上没有可比研究，这个细分是空白」。
+**这句话是错的**，实际去查至少三类可比，其中两个几乎同构：
+
+| 项目 | 形态 | 与我们差别 |
+|:---|:---|:---|
+| [star-owner（星藏家）](https://github.com/Fenglin-Maple/star-owner) | B站收藏夹桌面应用：同步 + 缓存 + ASR + **关键帧** + 字幕比较 + AI 总结 + Markdown 库 + RAG 对话 + GUI | **比我们更全面**（有 GUI、有多模态关键帧）。我们用 CLI、有分级与评估体系 |
+| [tars1230/douyin-favorites-to-knowledge](https://github.com/tars1230/douyin-favorites-to-knowledge) | 抖音收藏 → 本地 Markdown（MIT） | 单平台、纯转写落盘，无提炼分级 |
+| PVCAIS (IEEE) | 个人视频会议归档索引 | 学术，但语料是会议录像 |
+| Personal video manager | managing and mining home video collections | 家庭录像，非收藏 |
+
+**所以「我们是唯一」不成立**；能说的是「我们的侧重不同」：
+
+- 我们没做 GUI，做了**分级 + 评估 + 可观测**（lifecycle / gate / budget / health / status）；
+- 我们没做关键帧，做了**弹幕/评论作为内容信号**（权重比 1.9 是关键）；
+- 我们最大的差异不是功能，是**留了一份完整的失败记录**（5 份 Rejected ADR + 113 份 docs）。
+
+**写「空白」这个词之前必须搜**：同类项目在 GitHub 上随手可见。
+一旦把「据我所知 X 是空白」写进文档，下一个人就不会再去搜了。
