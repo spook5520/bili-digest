@@ -414,6 +414,28 @@ def main() -> int:
     sub.add_parser("adapter", help="列出平台适配器").set_defaults(fn=cmd_adapter)
 
     a = ap.parse_args()
+
+    # ★ 只读命令也记一行账 —— 否则「这个入口有没有人用」永远查不到。
+    #
+    #   起因：查「kb gaps / highlights / quiz / status 有没有人跑」时发现 job_log 里
+    #   这四个一条都没有。但那不能推出「没跑过」，只能推出「跑了也不留痕」，
+    #   因为只有写操作会记账。于是「该不该保留这个入口」这个判断没有依据 ——
+    #   而它恰恰是清理无用功能时唯一的依据。
+    #
+    #   记成 step="view:<cmd>"，与写操作（refine / index / publish）分开，
+    #   这样 health 里「本周各入口被打开次数」能直接 GROUP BY step 得到。
+    #   记账失败不阻断命令（观测不得成为主流程的失败点，同 budget.record 的约定）。
+    try:
+        _cmd = sys.argv[1] if len(sys.argv) > 1 else "?"
+        from bili_digest.schema.core_schema import connect as _conn
+        from bili_digest.quality import budget as _budget
+        from bili_digest.paths import DB as _DB
+        _c = _conn(_DB)
+        _budget.record(_c, actor="cli", step="view:" + _cmd, rows=0, reversible=False)
+        _c.close()
+    except Exception:
+        pass
+
     # 检查类命令返回语义退出码（0/2/3）；其余命令返回 None → 0。
     # 返回值必须往上抛，否则 P0 与「一切正常」在脚本眼里是同一个信号。
     return a.fn(a) or 0

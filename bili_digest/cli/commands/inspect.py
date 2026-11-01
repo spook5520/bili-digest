@@ -179,29 +179,16 @@ def cmd_browse(a) -> None:
 
 
 def cmd_weekly(a) -> None:
-    """每周简报（weekly.py）—— 把「该看什么」主动送到眼前"""
+    """每周简报（weekly.py）—— 把「该看什么」主动送到眼前
 
+    ★ 2026-11-02：改调 weekly.render()。此前这里自己复制了一遍打印逻辑，
+      于是给简报加新段（主题维度）时 CLI 上完全不生效 —— 与 selfheal 同形。
+    """
     from bili_digest.distill import weekly as _w
     con = db_of(a)
     try:
-        d = _w.build(con)
-        c, s = d[chr(34)+chr(34)+chr(34) if False else 'cold'], d['shells']
-        print('  ── 每周简报 ─────────────────────────────')
-        print()
-        print('  从没被查过   %d / %d 条' % (c['total'], c['items']))
-        print('  （有检索记录的只有 %d 条）' % c['touched'])
-        for b in c['sample'][:a.top]:
-            print('    %4d 天  %-14s %s' % (b['days'], b['uid'].split(':')[-1], b['title'][:44]))
-        print()
-        print('  空  壳       %d 条（收藏了但没内容）' % s['total'])
-        for b in s['sample'][:3]:
-            print('    %4d 分  %-14s %s' % ((b['duration_sec'] or 0) // 60, b['uid'].split(':')[-1], b['title'][:44]))
-        print()
-        ps = _w.proposals(d)
-        if ps:
-            print('  这周可以做')
-            for i, x in enumerate(ps, 1):
-                print('    %d. %s' % (i, x))
+        for ln in _w.render(con, getattr(a, "top", 8)):
+            print(ln)
     finally:
         con.close()
 
