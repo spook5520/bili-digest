@@ -285,6 +285,10 @@ SHORT_PENALTY = _CFG["short_penalty"]
 #   全库只有一个地方写数，改值必须走 tools/weights.py（它会留前值与排序指纹）。
 KIND_WEIGHT = dict(_CFG["kind_weight"])
 
+# 长查询时对闲聊类块的额外降权（理由见 weights.toml 的 [scoring] 节）
+LONG_QUERY_CHARS = int(_CFG.get("long_query_chars", 15))
+LONG_CHAT_PENALTY = float(_CFG.get("long_chat_penalty", 0.82))
+
 
 def cliff(hits: list, min_ratio: float = 0.6, min_keep: int = 2) -> dict:
     """相关度断崖：找分数排序里的「骤降点」
@@ -1160,6 +1164,12 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     # 这个修复原本只在 aggregate.py 里做（聚合场景），但实测 block/item 粒度的
     # 「覆盖式查询」同样被噪声主导（top1 是「还真是好传统」这种），
     # 所以下沉到这里 —— 一致性该建立在共用实现上，不是各模块各自复制。
+    # 查询长度 —— 用于「长查询时对闲聊类块额外降权」（见 weights.toml [scoring]）。
+    # ★ 用【原查询】的长度，不是净化后的：净化会去掉「我收藏里」「都讲了什么」这类
+    #   通用词，那恰恰是「用户在描述情境」的证据。用净化后的长度会让长查询变短、
+    #   触发不了降权 —— 那就等于这个开关不存在。
+    _q_len = len(question or "")
+
     q_vec = question
     try:
         # 用 query_terms（基础层）而不是 aggregate（加工层）——
@@ -1405,6 +1415,24 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
 
         # 来源分层权重（弹幕 < 评论 < 内容）—— 见 KIND_WEIGHT 的说明
         kw = KIND_WEIGHT.get(row["kind"], 1.0)
+
+        # ★ 长查询时对「闲聊类块」额外降权（comment / danmaku / annotation）。
+        #
+        #   实测（2026-11-02，10 组 × 3 种问法）：R@10 三组完全相同（90%），
+        #   但 R@1 从 70%（半句）掉到 50%（问题句）。看「我想在安卓上 hook 一个函数，
+        #   用 Frida 应该怎么下手？」的 top-10 —— 前 5 条全是「提到 Frida 但不回答问题」的短块：
+        #     [annotation] [comment] [seg_summary] [comment] [summary]，金标第 6 位才出现。
+        #
+        #   机制不是语义稀释（否则 R@10 会掉，它没掉），是【长查询让字面命中变多】：
+        #   问题句里有 Frida/hook/安卓/函数，而 comment 短、关键词密度高，字面路把它们顶上来。
+        #
+        #   为什么按查询长度而不是一律降：短查询（「Frida」）时评论里那句「frida 能在安卓上装
+        #   hook 虚拟机吗」是有用的旁证；长查询（用户在描述情境）时他要的是讲解，不是闲聊。
+        #
+        #   可测：同样的 10 组问题句，看 R@1 是否 50% → 70%。
+        #   可撤销：两个参数都在 weights.toml，走 tools/weights revert。
+        if _q_len >= LONG_QUERY_CHARS and row["kind"] in ("comment", "danmaku", "annotation"):
+            kw *= LONG_CHAT_PENALTY
 
         # 近期加权：recency=0 时完全不启用（保持 RRF 原始行为）
         # recency>0 时按半衰期插值，0.5 表示新旧各占一半权重

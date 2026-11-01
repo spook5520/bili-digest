@@ -245,14 +245,19 @@ def snapshot(full: bool = False) -> dict:
     #
     # 改成两条都满足才算：
     #   · 最近 7 天内的失败
-    #   · 该条目之后【没有】成功记录（重试成功的不算失败）
+    #   · 该条目之后【没有】成功或【明确标记失效】的记录
+    #
+    # ★ 2026-11-02 加 skip：像「62012 稿件不可见」这种条目永远不会成功，
+    #   若只认 'ok'，它会永远挂在 WARN 里 —— 而那正是「失效条目该被标出来、
+    #   而不是永远报警」的反面。所以 status='skip' + detail 写清原因也算已处理。
     try:
         import time as _t
         n = _q(con, """
             SELECT COUNT(*) FROM job_log j
             WHERE j.status='fail' AND j.ts > ?
               AND NOT EXISTS(SELECT 1 FROM job_log k
-                             WHERE k.scope=j.scope AND k.status='ok' AND k.ts > j.ts)
+                             WHERE k.scope=j.scope
+                               AND k.status IN ('ok','skip') AND k.ts > j.ts)
             """, (int(_t.time()) - 7 * 86400,))
         rows["抓取失败"] = ("OK" if not n else "WARN",
                             "%d 条近期未修复的失败" % (n or 0), "")

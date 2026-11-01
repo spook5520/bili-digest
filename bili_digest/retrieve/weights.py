@@ -60,10 +60,17 @@ def load(path=None):
         "short_chars": int(sc["short_chars"]),
         "short_penalty": float(sc["short_penalty"]),
         "kind_weight": {k: float(v) for k, v in kw.items()},
+        # ★ 这两个键此前没进 cfg —— 于是 rag_core 里 `_CFG.get("long_chat_penalty", 0.82)`
+        #   永远拿到默认值，改 toml 完全没效果。**改配置却读不到，是最难发现的一种失效**：
+        #   toml 里明明写着 0.70，实测行为却是 0.82，而代码看上去也「读配置了」。
+        "long_query_chars": int(sc.get("long_query_chars", 15)),
+        "long_chat_penalty": float(sc.get("long_chat_penalty", 0.82)),
     }
     _check_range("literal_boost", cfg["literal_boost"], 1.0, 10.0)
     _check_range("short_penalty", cfg["short_penalty"], 0.0, 1.0)
     _check_range("short_chars", cfg["short_chars"], 1, 400)
+    _check_range("long_chat_penalty", cfg["long_chat_penalty"], 0.0, 1.0)
+    _check_range("long_query_chars", cfg["long_query_chars"], 1, 500)
     for k, v in cfg["kind_weight"].items():
         _check_range(f"kind_weight.{k}", v, 0.0, 2.0)
     return cfg
