@@ -579,7 +579,9 @@ def refine(limit: int = 5, order: str = "saved", do_extract: bool = True,
         con.close()
         return {"total": len(queue), "dry": True}
 
-    st = {"total": len(queue), "fetched": 0, "imported": 0,
+    # imported_bvs 逐条记「哪几条真的进了库」—— 批处理需要它来区分
+    # 「这批成功了」和「这批跑过但一条没进来」，否则 done 会假性增长（实测 403 条假 done）。
+    st = {"total": len(queue), "fetched": 0, "imported": 0, "imported_bvs": [],
           "extracted": 0, "promoted": 0, "discarded": 0, "failed": 0}
     th = throttle or FetchThrottle()
 
@@ -633,6 +635,7 @@ def refine(limit: int = 5, order: str = "saved", do_extract: bool = True,
             st["failed"] += 1
             continue
         st["imported"] += 1
+        st["imported_bvs"].append(bvid)
         n_blocks = sum(v for v in (r2.get("blocks") or {}).values()
                        if isinstance(v, int)) if isinstance(r2.get("blocks"), dict) else 0
         print(f"      入库 {n_blocks} 块")

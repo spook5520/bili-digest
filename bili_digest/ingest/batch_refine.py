@@ -189,9 +189,30 @@ def run(batch: int, cooldown: int, max_total: int = 0,
         failed = st.get("failed", 0)
         aborted = st.get("aborted", False)
         processed += got
-        for bv, _t in chunk:
-            state["done"].append(bv)
-            batch_uids.append("bilibili:" + bv)
+        # ★ 原实现对整个 chunk 无条件 append done —— 不管 got 是不是 0。
+        #   后果实测：done 记了 403 条、failed 记 0 条，而库里 538 条空壳一条没少，
+        #   因为 pending() 是「直接看库里有没有块」，不看 state。
+        #   于是「403 条已完成」是假的，断点续跑会跳过它们，永远不会再试。
+        #   现在只把一个 chunk 里【真的进了库】的条目记为 done；其余记进 failed，
+        #   failed 是「下轮还要再试」的意思，不是「永不再试」。
+        imported_bvs = set(st.get("imported_bvs") or [])
+        if imported_bvs:
+            for bv, _t in chunk:
+                if bv in imported_bvs:
+                    state["done"].append(bv)
+                    batch_uids.append("bilibili:" + bv)
+                else:
+                    state.setdefault("failed", []).append(bv)
+        elif got > 0:
+            # 退回粗判：拿不到逐条明细时，got>0 至少说明这批有产出，
+            # 但无法判断是哪几条 —— 仍然整批记 done（保守，避免无限重试）。
+            for bv, _t in chunk:
+                state["done"].append(bv)
+                batch_uids.append("bilibili:" + bv)
+        else:
+            # got == 0 且无明细：这批一条都没进来，全部记 failed，下轮重试。
+            for bv, _t in chunk:
+                state.setdefault("failed", []).append(bv)
         save_state(state)
 
         # 风控感知：批失败率高或触发中止 → 冷却翻倍（上限 15 分钟）
@@ -206,6 +227,18 @@ def run(batch: int, cooldown: int, max_total: int = 0,
         elif got == len(chunk):
             cur_cooldown, safe_cooldown = next_cooldown(
                 cur_cooldown, cooldown, False, safe_cooldown)
+
+        # ★ 被预算拦下 ≠ 风控。
+        #   实测踩过一次：fetch_items 到了 44/40，每批都是 fetched=0，
+        #   而这段判定只说「连续 N 批零成功 → 账号级风控，等 1~2 小时」——
+        #   给了完全错误的建议（该做的是改额度或换天，不是等）。
+        #   所以先把「预算拦」从「零成功」里摘出来：它既不该累计 dead_batches，
+        #   也不该触发风控结论，而应当直接结束本轮（再跑也还是被拦）。
+        if "blocked" in st:
+            print(f"\n  [!] 本轮被预算拦下：{st['blocked']}")
+            print(f"      这不是风控。要么 kb budget --set fetch_items=<更大值>，")
+            print(f"      要么今天就到这里 —— 再跑也还是被同一条预算拦住。")
+            break
 
         # 连续整批零成功 = 账号级限制，不是间隔不足。继续跑只会把封控拖长。
         # 实测：冷却从 60s 翻到 240s，两批仍然 4/4 全失败，说明冷却解决不了。
