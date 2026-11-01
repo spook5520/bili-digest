@@ -115,6 +115,42 @@ def snapshot(full: bool = False) -> dict:
     except Exception as e:
         rows["索引一致性"] = ("FAIL", "-", "%s: %s" % (type(e).__name__, str(e)[:50]))
 
+    # ①b FTS 覆盖 —— 「索引一致性」只比 库 vs 向量，FTS 少多少都不管。
+    #
+    #   实测过这个缺口有多大：`seg_boundary` 写 subtitle_seg 是绕过 add_block 直接 INSERT 的，
+    #   于是写完段从不写 FTS —— 1716 个段（占当时全部 seg 的 34%）只能走向量路，
+    #   字面搜索完全命中不到。而 health 一直是 ✓，因为向量和库对得上。
+    #
+    #   判据要带白名单，否则永久红：
+    #     · 要求覆盖：kind ∈ (subtitle_seg, subtitle, comment, danmaku, annotation)
+    #       且 info_len(text) >= MIN_INFO_CHARS（实义字符数，不是 LENGTH）
+    #     · 不要求：info_len < 2 —— 这类块向量也没有区分度，索引与 FTS 都不收是【设计】
+    #   实测当前：不在 FTS 的 3686 块，全部 info_len < 2 → 真缺口 0。
+    try:
+        from bili_digest.schema.core_schema import info_len as _il, MIN_INFO_CHARS as _MIC
+        _want = {}
+        for _r in con.execute("SELECT kind, text FROM content_block"):
+            if _r["kind"] not in ("subtitle_seg", "subtitle", "comment", "danmaku", "annotation"):
+                continue
+            if _il(_r["text"] or "") >= _MIC:
+                _want[_r["kind"]] = _want.get(_r["kind"], 0) + 1
+        _have = {}
+        for _r in con.execute(
+                "SELECT cb.kind, COUNT(*) AS n FROM content_block cb "
+                "JOIN block_fts f ON f.rowid = cb.id GROUP BY cb.kind"):
+            _have[_r["kind"]] = _r["n"]
+        _gaps = []
+        for _k, _n in _want.items():
+            _miss_n = _n - _have.get(_k, 0)
+            if _miss_n > max(3, int(_n * 0.005)):
+                _gaps.append("%s 缺 %d/%d" % (_k, _miss_n, _n))
+        rows["FTS 覆盖"] = ("OK" if not _gaps else "FAIL",
+                           "应进 %d 块 · 实进 %d 块" % (sum(_want.values()),
+                                                        sum(_have.get(k, 0) for k in _want)),
+                           " · ".join(_gaps))
+    except Exception as e:
+        rows["FTS 覆盖"] = ("WARN", "-", "%s: %s" % (type(e).__name__, str(e)[:40]))
+
     # ② 陈旧向量（Domino 点名的第一号退化源）
     try:
         n_stale = len(ci.check(verbose=False).get("stale") or [])
