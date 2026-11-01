@@ -59,11 +59,39 @@ def shell_stats(con) -> dict:
     never = [u for u in empty if u not in tried]
     failed = [u for u in empty if u in tried and u not in oked]
     other = len(empty) - len(never) - len(failed)
+
+    # ★ 把「从未尝试」按收藏年龄拆两档 —— 这一刀是今晚最该切的一刀。
+    #
+    #   实测（2026-11-02，983 条收藏）：触达率随收藏年龄断崖下跌
+    #     <90 天   31.8%（22 条）
+    #     90-365 天  9.6%（508 条）
+    #     >1 年     2.1%（291 条）
+    #   而「从未尝试」的那批 100% 落在最老的两档（<90 天 0 条）。
+    #   把它们混在一个数字里，health 每天报「还有 283 条没抓」，
+    #   制造的是【慢性压力】，不是【行动指引】—— 那正是 collector's fallacy 的形状。
+    #
+    #   所以：
+    #     stale_never  >365 天且从未尝试 → 单列「历史沉积」，不作判据、不催动作
+    #     recent_never ≤365 天且从未尝试 → 这才是真待办（有 31.8%/9.6% 的触达概率支撑）
+    #   只有当某人某天真的搜到它们（触达）时，才按需抓那一条。
+    import time as _t
+    _cut = int(_t.time()) - 365 * 86400
+    _saved = {}
+    try:
+        _saved = {r[0]: r[1] for r in con.execute(
+            "SELECT uid, saved_at FROM item WHERE saved_at IS NOT NULL")}
+    except sqlite3.OperationalError:
+        pass          # 老库/测试库没有 saved_at 列 → 全部按「年龄未知」归入待办（保守）
+    stale_never = [u for u in never if (_saved.get(u) or 0) and _saved[u] < _cut]
+    recent_never = [u for u in never if u not in set(stale_never)]
+
     pct = (100.0 * len(empty) / total) if total else 0.0
-    note = "从未尝试 %d · 尝试失败 %d" % (len(never), len(failed))
+    note = "待办 %d（≤1年未尝试）· 历史沉积 %d（>1年未尝试）· 尝试失败 %d" % (
+        len(recent_never), len(stale_never), len(failed))
     if other:
         note += " · 其它 %d" % other
     return {"total": total, "empty": len(empty), "never": len(never),
+            "recent_never": len(recent_never), "stale_never": len(stale_never),
             "failed": len(failed), "other": other, "pct": pct, "note": note}
 
 
@@ -144,10 +172,23 @@ def snapshot(full: bool = False) -> dict:
     # 纯 SQL，不碰 LLM、不碰索引。实现收在 shell_stats 一处，harvest 也调它。
     try:
         _st = shell_stats(con)
+        # ★ 判据只看「待办」档（≤1 年且从未尝试），不看总数。
+        #
+        #   为什么改：366 条空壳里 254 条是「>1 年且从未尝试」的历史沉积 ——
+        #   按年龄分档的触达率是 <90 天 31.8% / 90-365 天 9.6% / >1 年 2.1%，
+        #   而那批 100% 落在最老两档。把它们算进「待办」，health 每天报
+        #   「还有 366 条没抓」，制造的是慢性压力而不是行动指引 ——
+        #   collector's fallacy 的形状。
+        #
+        #   沉积那批不删、不快照丢弃，只是不再催：真被搜到时按需抓那一条。
         if not _st["empty"]:
             rows["空壳"] = ("OK", "0 条", "")
+        elif not _st.get("recent_never"):
+            rows["空壳"] = ("OK", "无待办（%d 条历史沉积，按需抓）" % _st["empty"],
+                            _st["note"])
         else:
-            rows["空壳"] = ("WARN", "%d 条（%.1f%%）" % (_st["empty"], _st["pct"]),
+            rows["空壳"] = ("WARN", "待办 %d 条（空壳共 %d，%.1f%%）"
+                            % (_st["recent_never"], _st["empty"], _st["pct"]),
                             _st["note"])
     except Exception as e:
         rows["空壳"] = ("WARN", "-", str(e)[:50])

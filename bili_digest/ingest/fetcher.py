@@ -145,7 +145,14 @@ def load_credential(explicit: str | None = None) -> dict:
 
     sess = os.environ.get(BILI_SESSDATA_ENV)
     if sess:
-        return {"sessdata": sess, "bili_jct": "", "dedeuserid": ""}
+        # ★ 必须一起读 DedeUserID / bili_jct（2026-11-02 修）：
+        #   只返回 sessdata 时，list_folders 拿 up_mid="" 请求
+        #   /x/v3/fav/folder/created/list-all?up_mid= → **-400 请求错误**，
+        #   而错误信息看着像凭证失效，实际是「凭证只带了一半」。
+        #   同一份 .env 里三个变量本来就在（KB_BILI_SESSDATA / JCT / DEDEUSERID）。
+        return {"sessdata": sess,
+                "bili_jct": os.environ.get("KB_BILI_JCT", ""),
+                "dedeuserid": os.environ.get("KB_BILI_DEDEUSERID", "")}
 
     # 扫码登录写进来的 .env
     env_sess = _env_file_value(BILI_SESSDATA_ENV)
