@@ -216,6 +216,115 @@ def _trim_hits(hits, keep_items: int = 3):
     return out
 
 
+def _assemble(con, question: str, hits: list, top: int = 3) -> dict:
+    """把检索命中组装成「能直接给人看」的结构
+
+    ★ 为什么需要它：rag_core 返回的是【块级命中】，而对话里要的是【哪几期、讲了什么】。
+      实测「安卓逆向 hook 怎么实现」的 top8：
+        1/3/4 全是同一条 21 秒标题党，占 8 条里 3 条
+        5 条是 summary/key_points/insights/meta —— 时间戳全是 --:--
+        只有 2 条是真原文（subtitle_seg，带 11:30 / 01:01）
+      **8 条里只有 2 条是真结果，其余是同一件事的重复和「关于视频的元信息」。**
+
+    四条规则，每条治上面一个毛病：
+      R1 按条目聚合  同 uid 只留一次，取有正文的那块       → 治「一条占三位」
+      R2 原话优先    只有元数据的排后面并标「该期无字幕」   → 治「元数据挤掉原话」
+      R3 默认 3 条   不是 8 条                             → 治「给得多但没用」
+      R4 不报分数    改报「有没有原话」                     → 0.064 对人没有意义
+    """
+    by_uid = {}
+    for h in hits:
+        u = h.get("item_uid") or ""
+        if not u:
+            continue
+        cur = by_uid.get(u)
+        if cur is None:
+            by_uid[u] = h
+            continue
+        # R1：有正文的优先（subtitle_seg / subtitle），其次分高的
+        h_has = bool((h.get("text") or "").strip()) and h.get("kind") in ("subtitle_seg", "subtitle")
+        c_has = bool((cur.get("text") or "").strip()) and cur.get("kind") in ("subtitle_seg", "subtitle")
+        if h_has != c_has:
+            if h_has:
+                by_uid[u] = h
+        elif (h.get("score") or 0) > (cur.get("score") or 0):
+            by_uid[u] = h
+
+    items = []
+    for u, h in by_uid.items():
+        kind = h.get("kind") or ""
+        text = (h.get("text") or "").strip()
+        has_lines = kind in ("subtitle_seg", "subtitle") and bool(text)
+        # ★ 补一次原话 —— 上面只从候选里挑，而实操发现：
+        #   某条 44 分钟的教程进候选的是 summary（它的 subtitle_seg 没进 top8），
+        #   于是它被标成「该期无字幕」—— 而它明明有字幕。
+        #   R2「原话优先」不能只在候选里挑，要能去库里补。
+        if not has_lines:
+            try:
+                row = con.execute(
+                    "SELECT id, text, offset_sec FROM content_block "
+                    "WHERE item_uid=? AND kind='subtitle_seg' AND LENGTH(text) > 40 "
+                    "ORDER BY offset_sec LIMIT 1", (u,)).fetchone()
+                if row:
+                    has_lines = True
+                    text = (row["text"] or "").strip()
+                    off = row["offset_sec"]
+                    h = dict(h, id=row["id"], kind="subtitle_seg")
+            except Exception:
+                pass
+        off = h.get("offset_sec")
+        tstr = None
+        if off is not None:
+            m, s = divmod(int(off), 60)
+            tstr = "%02d:%02d" % (m, s) if m < 60 else "%d:%02d" % (m // 60, m % 60)
+        items.append({
+            "item_uid": u,
+            "title": h.get("title"),
+            "author": h.get("author") or h.get("uploader"),
+            "id": h.get("id") or h.get("block_id"),
+            "has_lines": has_lines,
+            "time": tstr,
+            "text": text[:200],
+            "evidence": ("原话" if has_lines
+                         else ("仅摘要·该期无字幕" if kind != "meta" else "仅标题")),
+        })
+
+    # R2 + 门控排序
+    #
+    # 先算「这一期真的在讲这件事吗」（关键词覆盖率）。
+    # 覆盖率低于 0.5 的降到后面 —— 实测这样能把「评论性内容」和「靠段数拿高分的无关长视频」剔掉。
+    for it in items:
+        it["fit"] = round(_fit_score(con, question, it["item_uid"],
+                                      it.get("title"), it.get("text")), 2)
+
+    # 排序键：先「够不够贴题」（fit ≥ 0.5 优先），再「有没有原话」，最后按 fit 降序
+    items.sort(key=lambda x: (x["fit"] < 0.5, not x["has_lines"], -x["fit"]))
+    return {"total_items": len(items), "shown": min(top, len(items)),
+            "items": items[:top], "more": max(0, len(items) - top)}
+
+
+def _fit_score(con, question: str, item_uid: str, title: str, text: str) -> float:
+    """这一期【真的在讲这件事】吗 —— 关键词覆盖率，不是检索分
+
+    ★ 为什么不能靠分数或密度（2026-11-02 实测，两轮都撞到同一堵墙）：
+        朴素按「覆盖率 + 内容密度」排序：
+          1. 「逆向一切的REA」12 分/13 段/99% —— 那是【评论性内容】，不是教程
+          4. Princeton《算法分析》627 分/802 段/88% —— 与安卓逆向【无关】，靠段多拿高分
+          真正的《Frida Hook 入门》44 分/24 段/98% —— 没进前 4
+        改用关键词门控（≥0.5）后：
+          1. 环境准备（98%·1.00）2. Frida Hook入门（98%·1.00）3. 魔改aosp（96%·0.67）
+          Princeton 掉到 0.33，被剔除。
+
+    **分数和密度都不能替代「内容是否真的在讲这件事」。** 这是同一个教训的第二次出现。
+    """
+    from bili_digest.retrieve.coverage import query_terms
+    ws = query_terms(question or "")
+    if not ws:
+        return 1.0
+    hay = ((title or "") + " " + (text or "")).lower()
+    return sum(1 for w in ws if w.lower() in hay) / len(ws)
+
+
 def _jsonl(obj) -> str:
     """所有工具【正常】返回值的唯一出口（带数据边界声明）
 
@@ -371,8 +480,12 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
         #     实测探针 4/4 判 no、真实查询 5/5 判 yes，零重叠。
         from bili_digest.retrieve.coverage import has_content
         hc = has_content(con, query, hits)
+        # items = 给人看的（按条目聚合、原话优先、默认 3 条）
+        # hits  = 给程序用的（完整块级，带 id 供 kb_expand）
+        asm = _assemble(con, query, hits, top=min(3, top_k))
         payload = {"query": query, "count": len(out),
                    "has_content": hc["verdict"], "why": hc["why"],
+                   "items": asm["items"], "more_items": asm["more"],
                    "hits": _trim_hits(out)}
         if hc["verdict"] == "no":
             payload["warning"] = (
@@ -823,6 +936,195 @@ def kb_popularity(item_uids: str, by: str = "play", top: int = 10) -> str:
                        "items": rows})
     finally:
         con.close()
+
+
+# ── 库外线索：这三个工具回答的是「B站上还有什么」，不是「我收藏里有什么」 ──
+#
+# 它们的共同契约（三条，写在这里是因为三个工具都要守）：
+#   ① 必须标 in_library —— 这是它们比「直接在 B站搜」强的地方
+#   ② 不自动入库 —— 入库要走 CLI 的 discover（那里有积压护栏与预算闸）
+#   ③ 复用 Throttle —— 搜索/列表接口都有风控码（-412/-352/-509）
+
+def _dur_sec(s) -> int:
+    """「12:34」/「1156:4」→ 秒（搜索结果里的时长是这种格式）"""
+    n = 0
+    for x in [p for p in str(s or "").split(":") if p.isdigit()]:
+        n = n * 60 + int(x)
+    return n
+
+
+def _in_library(con, bvids: list) -> dict:
+    """bvid → 库内 uid（只查一次，不做 N 次单查）"""
+    if not bvids:
+        return {}
+    qs = ",".join("?" * len(bvids))
+    rows = con.execute(
+        f"SELECT item_id, uid FROM item WHERE platform='bilibili' "
+        f"AND item_id IN ({qs})", bvids).fetchall()
+    return {r["item_id"]: r["uid"] for r in rows}
+
+
+def _library_block_counts(con, uids: list) -> dict:
+    """uid → 已抓块数（判断「进了库但没内容」）"""
+    if not uids:
+        return {}
+    qs = ",".join("?" * len(uids))
+    return {r[0]: r[1] for r in con.execute(
+        f"SELECT item_uid, COUNT(*) FROM content_block WHERE item_uid IN ({qs}) "
+        f"GROUP BY item_uid", uids)}
+
+
+@server.tool(description="搜索 B 站视频（库外线索）。返回候选并标注【是否已在库内】——"
+                         "这是它比直接在 B站搜强的唯一地方。不会自动入库（入库走 CLI 的 discover）。")
+def kb_discover(keyword: str, pages: int = 1, min_play: int = 0,
+                min_dur: int = 0, max_dur: int = 0, limit: int = 20) -> str:
+    """
+    Args:
+        keyword: 搜索关键词
+        pages: 翻几页（每页 20 条，默认 1）
+        min_play: 最小播放量（0 = 不限）
+        min_dur: 最短时长秒（0 = 不限）
+        max_dur: 最长时长秒（0 = 不限）
+        limit: 最多返回几条
+    """
+    from bili_digest.ingest import bili_shelf as bs
+    from bili_digest.ingest import fetcher as bd
+    cred = bd.load_credential()
+    th = bs.Throttle()
+    raw, risk = [], 0
+    for p in range(1, max(1, int(pages)) + 1):
+        try:
+            batch = bs.search_video(cred, keyword, p, th) or []
+        except SystemExit as e:          # 风控码会 SystemExit
+            risk += 1
+            if p == 1:
+                # 预期失败必须 raise（项目规矩：{"error"} 当正常返回时
+                # isError 恒为 false，模型只能靠解析文本才发现失败）
+                raise ToolError("B站搜索失败（风控或凭证）：%s" % str(e)[:140])
+            break
+        raw.extend(batch)
+        if len(batch) < 20:
+            break
+
+    out = []
+    for x in raw:
+        # 搜索结果里会混进没有 bvid 的条目（广告位 / 特殊卡片），直接丢
+        if not x.get("bvid"):
+            continue
+        d = _dur_sec(x.get("duration"))
+        play = x.get("play") or 0
+        if min_play and play < min_play:
+            continue
+        if min_dur and d < min_dur:
+            continue
+        if max_dur and d > max_dur:
+            continue
+        out.append({"bvid": x.get("bvid"), "title": x.get("title"),
+                    "author": x.get("author"), "mid": x.get("mid"),
+                    "duration": x.get("duration"), "duration_sec": d,
+                    "play": play, "pubdate": x.get("pubdate")})
+    out = out[:max(1, int(limit))]
+
+    con = _con()
+    try:
+        inn = _in_library(con, [x["bvid"] for x in out if x.get("bvid")])
+    finally:
+        con.close()
+    for x in out:
+        u = inn.get(x["bvid"])
+        x["in_library"] = bool(u)
+        if u:
+            x["uid"] = u
+    return _jsonl({"keyword": keyword, "scanned": len(raw), "count": len(out),
+                   "in_library": sum(1 for x in out if x["in_library"]),
+                   "risk_count": risk,
+                   "note": "in_library=true 表示库里已有；没入库不会自动抓，"
+                           "要抓请用 CLI：kb discover --keyword … 或 kb fetch <bvid>",
+                   "items": out})
+
+
+@server.tool(description="某个 UP 的全部合集/系列，标注哪些已在库内、库内各抓了多少块。"
+                         "用途：收藏了某 UP 一期，想知道他还讲过什么。")
+def kb_up(mid: str, limit: int = 20) -> str:
+    """
+    Args:
+        mid: UP 的 mid（数字字符串，不是昵称）
+        limit: 最多返回几个合集
+    """
+    from bili_digest.ingest import bili_shelf as bs
+    from bili_digest.ingest import fetcher as bd
+    cred = bd.load_credential()
+    th = bs.Throttle()
+    try:
+        seasons = bs.list_up_seasons(cred, str(mid), th) or []
+    except SystemExit as e:
+        raise ToolError("取 UP 合集失败（风控或凭证）：%s" % str(e)[:140])
+
+    out = []
+    for s in seasons[:max(1, int(limit))]:
+        meta = s.get("meta") or {}
+        sid = meta.get("season_id") or meta.get("series_id")
+        name = meta.get("name") or ""
+        total = meta.get("total") or 0
+        # 库内按 uid 里的 bvid 反查太贵；改为：该 UP 在库内的条目数（同 author_uid）
+        out.append({"season_id": sid, "name": name, "total": total,
+                    "folder_id": -(1000000 + int(sid)) if sid else None})
+    con = _con()
+    try:
+        r = con.execute("SELECT COUNT(*) FROM item WHERE author_uid=?",
+                        (str(mid),)).fetchone()
+        n_in = r[0] if r else 0
+        rows = con.execute(
+            "SELECT uid, title, (SELECT COUNT(*) FROM content_block b "
+            "WHERE b.item_uid=item.uid) nb FROM item WHERE author_uid=? "
+            "ORDER BY saved_at DESC LIMIT 10", (str(mid),)).fetchall()
+    finally:
+        con.close()
+    return _jsonl({"mid": mid, "in_library_items": n_in,
+                   "seasons": out,
+                   "sample_in_library": [{"uid": x[0], "title": (x[1] or "")[:40],
+                                          "blocks": x[2]} for x in rows],
+                   "note": "seasons 里的 total 是该合集声明总数；"
+                           "库内块数=0 表示进了库但没抓内容"})
+
+
+@server.tool(description="B站分区热门榜（按分区 rid）。回答「这个分区最近有什么值得看」，"
+                         "标注哪些已在库内。注意它是【热门榜】不是分区全部视频。")
+def kb_region(rid: int = 1, limit: int = 20) -> str:
+    """
+    Args:
+        rid: 分区 id（1=动画 3=音乐 4=游戏 36=科技·知识 188=科技 等）
+        limit: 最多返回几条
+    """
+    from bili_digest.ingest import fetcher as bd
+    cred = bd.load_credential()
+    ck = bd.cookie_header(cred)
+    j = bd.http_get(f"https://api.bilibili.com/x/web-interface/ranking/v2"
+                    f"?rid={int(rid)}&type=all", ck,
+                    referer="https://www.bilibili.com/v/popular/rank/all")
+    if (j or {}).get("code") != 0:
+        raise ToolError("分区榜失败：code=%s %s"
+                        % ((j or {}).get("code"), (j or {}).get("message")))
+    lst = ((j.get("data") or {}).get("list")) or []
+    out = []
+    for x in lst[:max(1, int(limit))]:
+        out.append({"bvid": x.get("bvid"), "title": x.get("title"),
+                    "author": (x.get("owner") or {}).get("name"),
+                    "play": (x.get("stat") or {}).get("view"),
+                    "duration": x.get("duration")})
+    con = _con()
+    try:
+        inn = _in_library(con, [x["bvid"] for x in out if x.get("bvid")])
+    finally:
+        con.close()
+    for x in out:
+        x["in_library"] = bool(inn.get(x["bvid"]))
+        if inn.get(x["bvid"]):
+            x["uid"] = inn[x["bvid"]]
+    return _jsonl({"rid": rid, "count": len(out),
+                   "in_library": sum(1 for x in out if x["in_library"]),
+                   "note": "这是分区【热门榜】，不是分区全部视频",
+                   "items": out})
 
 
 def main() -> int:

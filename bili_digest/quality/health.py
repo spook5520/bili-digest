@@ -271,7 +271,7 @@ def snapshot(full: bool = False) -> dict:
     #   若只认 'ok'，它会永远挂在 WARN 里 —— 而那正是「失效条目该被标出来、
     #   而不是永远报警」的反面。所以 status='skip' + detail 写清原因也算已处理。
     try:
-        import time as _t
+        from bili_digest.retrieve.temporal import now_sec as _now
         n = _q(con, """
             SELECT COUNT(*) FROM job_log j
             WHERE j.status='fail' AND j.ts > ?
