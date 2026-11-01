@@ -99,7 +99,7 @@ python -m bili_digest search "你的问题"
 $ kb search "卡塔兰数"
 
   混合检索 命中 8 条（top-k=8）
-  语义贴近度 0.64 · 其中 8/8 条来自《Princeton《算法分析》(中英字幕)》
+  语义贴近度 0.64 · 其中 8/8 条来自同一门《算法分析》课程
 
   [1] [视频原话 190:18] 作为生成函数的应用的典范接下来我们将看一下卡塔兰数
       这是一个在组合数学中具有重要意义的基本序列…
@@ -121,17 +121,17 @@ $ kb search "卡塔兰数"
 
 | 问法 | 命中 |
 |:--|:--|
-| Frida 和 Xposed 在 hook 上有什么取舍 | 安卓 Python+Frida Hook 入门 · APP 逆向第五课 |
+| Frida 和 Xposed 在 hook 上有什么取舍 | 一份 Frida Hook 入门 · 一份 APP 逆向实操课 |
 | Frida 怎么抓签名参数 | 同上两条 |
-| 安卓内核编译常见错误怎么解决 | Android 内核手动编译（涵盖 4.4–6.12）· DroidSpace 内核 |
-| USB HID 协议怎么从零实现 | USB HID 协议入门（沁恒 CH592） |
-| WebAssembly 为什么比 JS 快 | JS 杀手？浏览器里调 C/C++ · 100 秒介绍 WASM |
+| 安卓内核编译常见错误怎么解决 | 一份覆盖多个内核版本的手动编译教程 · 一份内核项目介绍 |
+| USB HID 协议怎么从零实现 | 一份基于国产 RISC-V 芯片的 HID 协议教程 |
+| WASM 为什么比 JS 快 | 一份「浏览器里跑 C/C++」的讲解 · 一份 100 秒概述 |
 | 计算机网络：考研速通和系统课差在哪 | 一小时速通 · 湖科大微课堂（946 分钟） |
-| 系统学 Java 该看黑马还是 JavaSE | 黑马（4511 分钟）· JavaSE（Java 25） |
+| 系统学 Java 该看哪套课 | 一份 75 小时基础课 · 一份新版语言特性课 |
 | 怎么用 DeepSeek 给收藏夹分类 | 花 4 分钱让 DeepSeek 分类 B 站收藏夹 |
 
 **能命中的问法有个共同点：问题里带具体的产品名或专有名词** ——
-Frida、BIOS、WebAssembly、JavaSE、Flac、沁恒 CH592。这些词真的在字幕或摘要里出现过。
+Frida、BIOS、WASM、JavaSE、Flac、RISC-V 芯片型号。这些词真的在字幕或摘要里出现过。
 
 反过来，纯抽象概念（「原型链」）、人物机构名、方法论问题通常搜不到。
 **这不是检索坏了，是你的收藏里没有系统讲过那个** ——
@@ -294,11 +294,11 @@ python -m bili_digest asr BVxxxxxxxxxx --all     # 整条转（2 小时视频约
 ```
 
 默认引擎是 **SenseVoice**（`pip install "bili-digest[asr]"`，另需 `yt-dlp` + `ffmpeg`）。
-实测 16 核 CPU：**3.4~5.9× 实时**，模型 228 MB，术语命中 7/8（whisper small 是 1/8）。
+CPU 上约 **3~6 倍实时**，模型 228 MB。相比 whisper small：更快、更小、专有名词识别更准。
 
 想换回 whisper 有两种显式办法（都不是默认）：`engine="whisper"` 或 `KB_ASR_ENGINE=whisper`。
 
-**默认限 30 分钟**，不做批量（待转写音频 81.6 小时；复算：`python -m bili_digest asr --queue`）。
+**默认限 30 分钟**，不做批量 —— 一条 2 小时的视频整条转写约 20~35 分钟机时。
 
 转写产出写进 `subtitle_seg`，与实际字幕切出的段落块同一口径，
 覆盖等级随之从「无字幕」变成「有字幕」，检索立刻能命中。
