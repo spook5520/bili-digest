@@ -1527,15 +1527,42 @@ def heuristic_rerank(hits: list[dict], question: str) -> list[dict]:
     return hits
 
 
+# 结果行的来源标签：写给人看，不是写给库看
+#
+# 判据：一个没用过这个库的人，看结果行要能分出「视频里说的」与「观众说的」。
+# 此前兜底分支直接吐 kind 名（subtitle_seg / annotation / meta），那是数据库词汇，
+# 读者读不懂，也就分不出这句话是谁说的。
+_KIND_LABEL = {
+    KIND_SUBTITLE: "视频原话",
+    "subtitle_seg": "视频原话",
+    KIND_DANMAKU: "观众弹幕",
+    KIND_COMMENT: "观众评论",
+    KIND_META: "视频简介",
+    "annotation": "我的批注",
+    "seg_summary": "段落摘要",
+    "summary": "AI 摘要",
+    "key_points": "AI 要点",
+    "insights": "AI 洞察",
+    "topics": "主题词",
+    "audience": "观众关注点",
+}
+
+
 def fmt_hit(h: dict) -> str:
-    """格式化为带定位的一行"""
-    if h["kind"] in (KIND_SUBTITLE, KIND_DANMAKU) and h["offset_sec"] is not None:
-        m, s = divmod(int(h["offset_sec"]), 60)
-        tag = "字幕" if h["kind"] == KIND_SUBTITLE else "弹幕"
-        return f"[{tag} {m:02d}:{s:02d}] {h['text']}"
-    if h["kind"] == KIND_COMMENT:
-        return f"[评论 👍{int(h['weight'] or 0)} {h['author'] or '匿名'}] {h['text']}"
-    return f"[{h['kind']}] {h['text']}"
+    """格式化为带定位的一行（标签用人类词汇，不用库里的 kind 名）"""
+    kind = h["kind"]
+    label = _KIND_LABEL.get(kind, kind)
+    off = h.get("offset_sec")
+    if off is not None:
+        m, s = divmod(int(off), 60)
+        head = "[%s %02d:%02d]" % (label, m, s)
+    elif kind == KIND_COMMENT:
+        head = "[%s 👍%d %s]" % (label, int(h["weight"] or 0), h["author"] or "匿名")
+    else:
+        head = "[%s]" % label
+    return "%s %s" % (head, h["text"])
+
+
 
 
 def rebuild_all(con: sqlite3.Connection, vindex_path: str | Path,

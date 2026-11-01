@@ -263,6 +263,65 @@ def fmt_loc(block: dict) -> str:
     return ""
 
 
+def _proc_record(con, item_uid: str, blocks: list) -> list:
+    """处理记录（折叠 callout）：这条笔记是怎么来的、有哪些没解决
+
+    对着同类的模板（Worker / 模型 / 工具 / 关键帧依据 / 未解决问题）填能填的那几项。
+    **没写「工具」与「关键帧」** —— 我们不抽帧，写上去就是编。
+
+    为什么必须折叠（[!note]-）：每篇多 10 行会把正文挤下去，
+    而它 99% 的时间是没人看的 —— 只在「这条为什么没有引用」时才被点开。
+    """
+    L = ["> [!note]- 处理记录（点开看：这条是怎么来的）"]
+    try:
+        rows = con.execute(
+            "SELECT kind, model, created_at FROM derived WHERE item_uid=? "
+            "ORDER BY created_at DESC", (item_uid,)).fetchall()
+    except Exception:
+        rows = []
+    models = sorted({r[1] for r in rows if r[1]})
+    last = max([r[2] or 0 for r in rows], default=0)
+    L.append("> 模型：%s" % ("、".join(models) if models else "无（该条没有 LLM 提炼记录）"))
+    if last:
+        L.append("> 提炼于：%s" % _iso(last))
+
+    n_by = {}
+    for b in blocks:
+        n_by[b["kind"]] = n_by.get(b["kind"], 0) + 1
+    name = {"subtitle_seg": "段落", "comment": "评论", "danmaku": "弹幕",
+            "summary": "摘要", "meta": "元信息", "annotation": "批注"}
+    parts = ["%s %d" % (name.get(k, k), v) for k, v in
+             sorted(n_by.items(), key=lambda x: -x[1])[:6]]
+    L.append("> 规模：%s" % (" · ".join(parts) if parts else "无内容块"))
+
+    by_id = {b["id"]: b for b in blocks}
+    # 走 extract.get_derived 而不是自己解 content 列 —— 项目里「同一逻辑两处实现」
+    # 已经坑过一次（其中一处落后）。这里第一版自己解 content，结果拿到 0 条引用，
+    # 而该条目实际有 4 条洞察各带 cites。
+    cites = []
+    try:
+        from bili_digest.distill import extract as _ex
+        for ins in (_ex.get_derived(con, item_uid).get("insights") or []):
+            if isinstance(ins, dict):
+                cites += ins.get("cites") or []
+    except Exception:
+        pass
+    if cites:
+        ok, real, unk, bad, total = _cite_state(cites, by_id)
+        L.append("> 引用：%d 条 · 可回查 %d · 重新对齐 %d · 仅编号 %d · 失效 %d"
+                 % (total, len(ok), len(real), len(unk), bad))
+    else:
+        L.append("> 引用：0 条（该条提炼没有给引用）")
+
+    todo = []
+    if cites and bad:
+        todo.append("%d 条引用在原库中已找不到（块被重建过，引用未同步）" % bad)
+    if not models:
+        todo.append("没有 LLM 提炼 —— 笔记只有原文与预算声明")
+    L.append("> 未解决：%s" % ("；".join(todo) if todo else "无"))
+    return L
+
+
 def _collect_note_context(con: sqlite3.Connection, item_uid: str) -> dict:
     """收集笔记所需的全部数据（纯读取，无判断）"""
     row = con.execute("SELECT * FROM item WHERE uid=?", (item_uid,)).fetchone()
@@ -272,6 +331,12 @@ def _collect_note_context(con: sqlite3.Connection, item_uid: str) -> dict:
     ctx["blocks"] = [{k: r[k] for k in r.keys()} for r in con.execute(
         "SELECT id,kind,offset_sec,seq,text,author,weight FROM content_block "
         "WHERE item_uid=?", (item_uid,))]
+    # 处理记录（折叠 callout）：与 supersede_lines 同一做法 —— 在这里预算成
+    # ready-to-render 的行，因为 _plan_sections 是纯逻辑、没有 con。
+    try:
+        ctx["proc_lines"] = _proc_record(con, item_uid, ctx["blocks"])
+    except Exception:
+        ctx["proc_lines"] = []
     ctx["tags"] = [r[0] for r in con.execute(
         "SELECT name FROM tag WHERE item_uid=?", (item_uid,))
         if not _TECH_TAG.search(r[0])]
@@ -469,6 +534,8 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
             lines.append(f"*（另有 {missing} 条引用在原库中已找不到 —— "
                          f"块被重建过，引用未同步）*")
         if alive:
+            _q = chr(96)
+            lines = ["*行尾的 %s^b<id>%s 是块锚点：%s[[本笔记#^b<id>]]%s 与检索返回的 block 是同一个地址，可从笔记跳回被命中的那一段。*" % (_q, _q, _q, _q), ""] + lines
             plan.append(("证据", lines, "h2"))
         else:
             # ★ 全部引用都失效时不硬撑「证据」段。
@@ -593,7 +660,19 @@ def _render_note(ctx: dict, budget: dict, provided: dict,
         # 阅读模式里完全不显示，而标题却占着一行。
         L += ["", "> [!note]- 我的思考", "> 写你的判断、疑问、待办"]
 
+    # 处理记录：真·末尾（在我的思考之后、验收指标之前）。
+    # 放这里而不是 plan 里 —— plan 的段都排在「我的思考」之前，
+    # 而它是台账，不该插在正文与人的批注之间。
+    if ctx.get("proc_lines"):
+        L += [""] + ctx["proc_lines"]
+
     # 写后验收指标（对齐 bili-note 的 score 环节）
+    # 块锚点用法：一行说明，放在页脚。读者看到行尾 ^b221306 需要知道它能跳。
+    if any(" ^b" in x for x in L):
+        _q2 = chr(96)
+        L.append("*行尾的 %s^b<id>%s 是块锚点：用 %s[[本笔记名#^b<id>]]%s 可从别处跳回这一行；"
+                 "它与检索返回的 block id 是同一个地址。*" % (_q2, _q2, _q2, _q2))
+        L.append("")
     L += ["", "---", ""]
     L.append(f"*笔记预算 {budget['word_budget'][0]}~{budget['word_budget'][1]} 字"
              f"（时长 {budget['duration_sec']}s，原文 {budget['total_chars']} 字，"
