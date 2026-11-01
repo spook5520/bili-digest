@@ -48,7 +48,15 @@ def _run(args: list, label: str, timeout: int = 900) -> tuple:
         return False, "%s: %s" % (type(e).__name__, str(e)[:40])
     if r.returncode != 0:
         tail = (r.stderr or r.stdout or "").strip().splitlines()
-        return False, tail[-1][:80] if tail else "返回码 %d" % r.returncode
+        msg = tail[-1][:80] if tail else "返回码 %d" % r.returncode
+        # ★ usearch 的 save() 报 Permission denied，几乎只有一个原因：
+        #   有常驻进程开着这个索引文件 —— 本项目里就是 bili_digest.mcp.serve。
+        #   实测：只要 MCP 开着，reindex 就永远失败，而 reindex 被标成
+        #   「auto=True 可逆 约 45s」，看上去随时能自动修，实际从来没成功过。
+        #   这属于「看起来在工作」那一类，把原因写进返回值，别只报原文。
+        if "Permission denied" in msg:
+            msg += "（索引文件被占用：多半是 bili_digest.mcp.serve 常驻，先停它再重试）"
+        return False, msg
     return True, "ok"
 
 
