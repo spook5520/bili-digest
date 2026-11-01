@@ -81,7 +81,14 @@ def collect(con) -> dict:
     except Exception as e:
         st["harvest"] = {"error": f"{type(e).__name__}: {e}"}
 
-    # ⑤ 认识论分层：gate.plan（只读，不写库）
+    # ⑤ 检索失败信号：零结果 / 重复查询（只读 query_log）
+    try:
+        from bili_digest.quality import retrieval_gaps as RG
+        st["retrieval"] = RG.report(con)
+    except Exception as e:
+        st["retrieval"] = {"error": f"{type(e).__name__}: {e}"}
+
+    # ⑥ 认识论分层：gate.plan（只读，不写库）
     try:
         from bili_digest.quality import gate as G
         st["gate"] = G.plan(con)
@@ -185,6 +192,37 @@ def priorities(st: dict) -> list:
                     "recheck": "kb harvest",
                 })
 
+    rg = st.get("retrieval") or {}
+    if isinstance(rg, dict) and "error" not in rg:
+        z = rg.get("zero") or {}
+        rep = rg.get("repeat") or {}
+        if z.get("real"):
+            # 判据：零结果率 >20% 说明是系统性问题（多数查询都落空），升 P1；
+            # 否则是局部表达不匹配（几条），P2 —— 与索引一致性同类但不升级，
+            # 因为索引坏是【系统性漏条】，而零结果是【某些查询表达不匹配】。
+            lvl = "P1" if (z.get("rate") or 0) > 0.2 else "P2"
+            acts.append({
+                "level": lvl,
+                "what": "检索失败：%d 条零结果（近 %d 天 %.1f%%），其中 %d 条是真缺口"
+                        % (z.get("n_zero", 0), rg.get("days", 30),
+                           100 * (z.get("rate") or 0), len(z["real"])),
+                "source": "retrieval_gaps",
+                "why": "搜不到 = 知识库看起来「没有」，与索引不一致是同一类误归因；"
+                       "但它是局部（某几个查询表达不匹配），不是系统性漏条",
+                "action": "kb gaps（看是哪几条）· 补同义词或改查询表达",
+                "recheck": "kb gaps",
+            })
+        if rep.get("n_zero_groups"):
+            acts.append({
+                "level": "P3",
+                "what": "重复查询里有 %d 组某一次是零结果（= 上次没找到）"
+                        % rep["n_zero_groups"],
+                "source": "retrieval_gaps",
+                "why": "行为本身就说明上一次没找到；不需要人标注",
+                "action": "kb gaps（看具体查询）",
+                "recheck": "kb gaps",
+            })
+
     g = st.get("gate") or {}
     if isinstance(g, dict) and "error" not in g:
         c = _gate_counts(g)
@@ -241,6 +279,16 @@ def render(con) -> list:
                             " ←超" if u.get(k, 0) > lim.get(k, 0) else "")
             for k in ("fetch_items", "write_rows", "llm_calls", "rebuilds", "concurrent"))
             + "   [budget]")
+
+    rg = st.get("retrieval") or {}
+    if isinstance(rg, dict) and "error" not in rg:
+        z = rg.get("zero") or {}
+        rep = rg.get("repeat") or {}
+        L.append("  检索      %d 条查询 · 零结果 %d（%.1f%%，真缺口 %d）· "
+                 "重复查询 %d 组   [retrieval_gaps]"
+                 % (z.get("n_queries", 0), z.get("n_zero", 0),
+                    100 * (z.get("rate") or 0), len(z.get("real") or []),
+                    rep.get("n", 0)))
 
     h = st.get("health") or {}
     if isinstance(h, dict) and "error" not in h:

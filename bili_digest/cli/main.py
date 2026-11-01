@@ -57,6 +57,7 @@ from bili_digest.cli.commands.asr import cmd_asr
 from bili_digest.cli.commands.budget import cmd_budget
 from bili_digest.cli.commands.status import cmd_status
 from bili_digest.cli.commands.gate import cmd_gate
+from bili_digest.cli.commands.gaps import cmd_gaps
 
 
 def main() -> int:
@@ -323,6 +324,11 @@ def main() -> int:
     p.add_argument("--no-index", action="store_true", help="只写块，不建向量索引")
     p.add_argument("--dry", action="store_true", help="只看时长/估算/依赖，不下载不转写")
     p.set_defaults(fn=cmd_asr)
+
+    p = sub.add_parser("gaps",
+                       help="检索失败信号：零结果 / 重复查询 / 低分（只读 query_log）")
+    p.add_argument("--days", type=int, default=30)
+    p.set_defaults(fn=cmd_gaps)
 
     p = sub.add_parser("gate",
                        help="认识论晋升门：validated / provisional / reject（默认只读）")

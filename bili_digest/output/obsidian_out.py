@@ -301,19 +301,21 @@ def _collect_note_context(con: sqlite3.Connection, item_uid: str) -> dict:
 
 
 def _cite_state(cites, by_id) -> tuple:
-    """核验一条断言的引用 → (已验证时间戳, 未验证时间戳, 对不上数, 引用总数)
+    """核验一条断言的引用 → (已验证, 重新对齐, 未验证, 对不上数, 引用总数)
 
-    三态而不是两态，因为「没有引文」和「引文对不上」是两回事：
-      verified  quote 在该块文本里 —— 可回查
-      unknown   只有 id、没有 quote（旧格式）—— id 可能对，但无法自证
-      bad       quote 不在该块里，或 id 查不到块 —— 块 id 复用后的错指
+    四态而不是两态：
+      verified   quote 在该块文本里，且是提炼时的原样
+      realigned  系统重新对齐过（realign 模块修复）—— 引文是块的真子串，
+                 但不是当初写引用的那句话。渲染时标 ↻，
+                 否则「系统猜的引用」会被读成「原文如此」，比不修更糟。
+      unknown    只有 id、没有 quote（旧格式）—— id 可能对，但无法自证
+      bad        quote 不在该块里，或 id 查不到块
 
-    把 unknown 也标成 ⚠ 会误伤「id 恰好正确」的那批（实测旧格式 102 条里
-    相当一部分块没被重建过），标记一旦大面积误报，读者就不看了。
+    把 unknown 也标成 ⚠ 会误伤「id 恰好正确」的那批，标记一旦大面积误报就没人看。
     """
     from bili_digest.quality import fix_cites as _fc
     from bili_digest.distill import extract as _ex
-    ok, unk, bad = [], [], 0
+    ok, real, unk, bad = [], [], [], 0
     raw = cites if isinstance(cites, list) else []
     for c in raw:
         cid, q = _fc._id_of(c), _fc._quote_of(c)
@@ -325,22 +327,28 @@ def _cite_state(cites, by_id) -> tuple:
         if not q:
             unk.append(ts)
         elif q in (b["text"] or ""):
-            ok.append(ts)
+            if isinstance(c, dict) and c.get("realign"):
+                real.append(ts)
+            else:
+                ok.append(ts)
         else:
             bad += 1
-    return ok, unk, bad, len(_ex.cite_ids(cites))
+    return ok, real, unk, bad, len(_ex.cite_ids(cites))
 
 
-def _cite_note(total: int, verified: int, unknown: int, bad: int) -> str:
-    """段首的一行核验说明 —— 只在这条笔记有未验证/对不上的引用时出现"""
-    if not (unknown or bad):
+def _cite_note(total: int, verified: int, realigned: int, unknown: int, bad: int) -> str:
+    """段首的一行核验说明 —— 只在有异常时出现"""
+    if not (realigned or unknown or bad):
         return ""
     bits = []
     if bad:
         bits.append("%d 条对不上原文（标 ⚠）" % bad)
+    if realigned:
+        bits.append("%d 条由系统重新对齐（标 ↻，引文取自该块原文，但不是当初写的那句）"
+                    % realigned)
     if unknown:
         bits.append("%d 条只有 id 没有引文，无法自证（标 ?）" % unknown)
-    return ("*引用核对：共 %d 条，%d 条已验证；%s。*"
+    return ("*引用核对：共 %d 条，%d 条原始可回查；%s。*"
             % (total, verified, "；".join(bits)))
 
 
@@ -411,7 +419,7 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
     if provided.get("insights"):
         by_id = {b["id"]: b for b in blocks}
         lines = []
-        n_bad = n_all = n_ok = n_unk = 0
+        n_bad = n_all = n_ok = n_unk = n_real = 0
         for it in provided["insights"]:
             claim = it.get("claim") if isinstance(it, dict) else str(it)
             if not claim:
@@ -421,22 +429,21 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
             # 于是一半的洞察会显示【错误的时间戳】，读者照着去核对会发现原文对不上。
             _cs = (it.get("cites") or []) if isinstance(it, dict) else []
             _q = chr(96)
-            ok, unk, bad, _tot = _cite_state(_cs, by_id)
-            n_all += _tot          # 按【引用】计数，不按洞察条数 —— 一条洞察可挂多条引用
+            ok, real, unk, bad, _tot = _cite_state(_cs, by_id)
+            n_all += _tot
             n_ok += len(ok)
+            n_real += len(real)
             n_unk += len(unk)
             n_bad += bad
-            ts = ok + unk
+            tags = list(ok) + ["↻" + t for t in real] + [t + "?" for t in unk]
+            line = "- " + claim
+            if tags:
+                line += "  " + _q + " ".join(tags) + _q
             if bad:
-                tag = ("  %s%s%s" % (_q, " ".join(ts), _q)) if ts else ""
-                lines.append("- " + claim + tag + "  %s⚠ %d 条对不上原文%s" % (_q, bad, _q))
-            elif unk:
-                lines.append("- " + claim + "  %s%s ?%s" % (_q, " ".join(ts), _q))
-            else:
-                lines.append("- " + claim + (
-                    ("  %s%s%s" % (_q, " ".join(ts), _q)) if ts else ""))
+                line += "  " + _q + "⚠ %d 条对不上原文" % bad + _q
+            lines.append(line)
         if lines:
-            note = _cite_note(n_all, n_ok, n_unk, n_bad)
+            note = _cite_note(n_all, n_ok, n_real, n_unk, n_bad)
             if note:
                 lines = [note, ""] + lines
             plan.append(("洞察", lines, "h2"))
