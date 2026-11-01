@@ -143,11 +143,11 @@ def verdict(cover: float | None) -> str:
 #
 # 实测依据（2026-11-02，查询「安卓逆向 hook 怎么实现」，这个主题他搜了 62 次、采纳 0 次）：
 #
-#   不过滤                  过滤到步骤类
-#   1 [key_points] 一句话破解安卓软件（21 秒标题党）  1 [seg_summary] APP逆向第五课：Frida安装&基础HOOK
-#   2 [seg_summary] APP逆向第五课                  2 [subtitle_seg] 逆向一切的REA
-#   3 [summary]    一句话破解（重复）               3 [seg_summary] 安卓 Python+Frida Hook入门教程
-#   4 [insights]   一句话破解（重复）               4 [subtitle_seg] 同上
+#   不过滤                        过滤到步骤类
+#   1 [key_points] 某条 21 秒标题党   1 [seg_summary] 某节 Frida 安装与基础 hook 课
+#   2 [seg_summary] 同一节课          2 [subtitle_seg] 某条概念讲解
+#   3 [summary]    同上条目（重复）   3 [seg_summary] 某份 Frida hook 入门教程
+#   4 [insights]   同上条目（重复）   4 [subtitle_seg] 同上
 #
 # **标题党被踢掉，教程顶到第一位。** 而「是什么」类查询过滤前后几乎一样 ——
 # 所以只在「怎么做」这一型上过滤，别的一律不过滤（不过滤本身没错，错的是问「怎么做」时
