@@ -510,7 +510,13 @@ def main() -> int:
         print(f"  topic {r['topics']} 个 · 归属 {r['members']} 条 · "
               f"被≥2条目共享的 {r['multi_item_topics']} 个")
         print(f"\n  规模最大的主题:")
-        for row in con.execute("SELECT name, n_items FROM topic ORDER BY n_items DESC LIMIT 12"):
+        # 不再读 topic.n_items —— 那是写入时的快照，之后 topic_member 变了它不跟着变。
+        # 实测漂移：安卓逆向 n_items=38 而实际 52、网络梗 1 vs 2。
+        # 这是「同一事实两处存」的典型：缓存下来的聚合值迟早会撒谎，改成实时 COUNT。
+        for row in con.execute(
+                "SELECT t.name, COUNT(m.item_uid) AS n_items FROM topic t "
+                "LEFT JOIN topic_member m ON m.topic = t.name "
+                "GROUP BY t.name ORDER BY n_items DESC LIMIT 12"):
             print(f"    {row['n_items']:>3}  {row['name']}")
     con.close()
 
