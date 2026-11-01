@@ -257,6 +257,72 @@ def page_duration(meta: dict) -> int:
     return int(meta.get("duration") or 0)
 
 
+def _subtitle_of_cid(meta: dict, ck: str, cid: int, verbose: bool = False) -> list[dict]:
+    """抓【指定 cid】的字幕（多 P 循环的单次实现）"""
+    subs = {}
+    for path in ("player/wbi/v2", "player/v2"):
+        j = http_get(f"https://api.bilibili.com/x/{path}"
+                     f"?aid={meta['aid']}&cid={cid}", ck)
+        subs = ((j or {}).get("data") or {}).get("subtitle") or {}
+        if subs.get("subtitles"):
+            break
+    items = subs.get("subtitles") or []
+    if not items:
+        return []
+    if verbose:
+        print("      可用字幕轨：" + "、".join(
+            f"{s.get('lan')}({s.get('lan_doc', '')})" for s in items))
+
+    def rank(s):
+        lan = (s.get("lan") or "").lower()
+        ai = 1 if (s.get("ai_status") or 0) else 0
+        return (0 if lan.startswith("zh") else 1, -ai, lan)
+
+    pick = sorted(items, key=rank)[0]
+    url = pick.get("subtitle_url") or ""
+    if url.startswith("//"):
+        url = "https:" + url
+    if not url:
+        return []
+    body = http_get(url, ck) or {}
+    out = []
+    for b in (body.get("body") or []):
+        txt = (b.get("content") or "").strip()
+        if not txt:
+            continue
+        out.append({"from": float(b.get("from") or 0),
+                    "to": float(b.get("to") or 0), "text": txt})
+    return out
+
+
+def fetch_subtitles_all(meta: dict, ck: str, verbose: bool = False) -> dict:
+    """遍历【全部 P】抓字幕 → {page_no: {cid, duration, lines}}
+
+    ★ 为什么必须有（2026-11-02）：fetch_subtitle() 只用 meta['cid']（P1）。
+      于是所有多 P 视频（长课/系列教程/合集）只抓到第一个 P：
+        某算法课 8 P / 627 分钟 → max offset 75 分（= P1 时长）
+        某前端长课 26 P / 276 分钟 → max offset 8 分（= P1 时长）
+
+    ★ offset 保留【P 内相对值】，这里不加全局偏移 —— 全局时间轴是渲染层的事，
+      在抓取层加偏移会把「P 内时间」这个源头事实永久污染。
+    """
+    pages = meta.get("pages") or [{"cid": meta.get("cid"), "page": 1,
+                                   "duration": page_duration(meta)}]
+    out = {}
+    for p in pages:
+        no = int(p.get("page") or 1)
+        cid = p.get("cid")
+        if not cid:
+            continue
+        lines = _subtitle_of_cid(meta, ck, cid, verbose=verbose)
+        out[no] = {"cid": cid, "duration": p.get("duration") or 0, "lines": lines}
+        if verbose:
+            n_char = sum(len(x["text"]) for x in lines)
+            print("      P%-3d cid=%-14s %5s 秒 · %3d 行 · %5d 字"
+                  % (no, cid, p.get("duration") or "?", len(lines), n_char))
+    return out
+
+
 def fetch_subtitle(meta: dict, ck: str, verbose: bool = False) -> list[dict]:
     """字幕：player/v2 → subtitle_url（JSON，带时间戳）
 

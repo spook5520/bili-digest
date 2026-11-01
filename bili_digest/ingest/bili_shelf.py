@@ -700,11 +700,34 @@ def list_season_archives(cred: dict, mid: str, season_id,
         f"https://api.bilibili.com/x/polymer/web-space/seasons_archives_list"
         f"?mid={mid}&season_id={season_id}&page_num={page}&page_size={ps}",
         cred, throttle)
-    d = request_json(url, cred, throttle=throttle,
-                     referer=f"https://space.bilibili.com/{mid}")
-    if d.get("code") != 0:
-        return []
-    return ((d.get("data") or {}).get("archives")) or []
+    # ★ 出错时必须【抛异常】，不能返回空数组。
+    #
+    #   原写法 `if code != 0: return []` 让上游的 `if not arch: break`
+    #   把「风控了」当成「这一页没有数据了」，于是合集永远停在第 1 页 ——
+    #   实测 Technicu 合集 89 条只抓到 20 条（正好是 page_size 第一页）。
+    #   同一个模式也让默认收藏夹 1076 条只进了 983 条（缺 93）。
+    #
+    #   「返回空」和「没抓到」是两件事：前者是事实，后者是失败。
+    #   把失败伪装成事实，下游就无法区分「真的只有 20 条」和「第 2 页撞了风控」。
+    #
+    #   风控码退避重试（-412 请求被拦截 / -352 风控校验失败 / -509 超频），
+    #   其余非 0 码直接抛 —— 那些是真错误，重试没用。
+    import time as _t
+    last_code = None
+    for _attempt in range(3):
+        d = request_json(url, cred, throttle=throttle,
+                         referer=f"https://space.bilibili.com/{mid}")
+        code = (d or {}).get("code")
+        if code == 0:
+            return ((d.get("data") or {}).get("archives")) or []
+        last_code = code
+        if code in (-412, -352, -509) and _attempt < 2:
+            _t.sleep(1.5 * (_attempt + 1))   # 退避：1.5s / 3s
+            continue
+        break
+    raise RuntimeError(
+        f"合集 {season_id} 第 {page} 页抓取失败（code={last_code}）—— "
+        f"不是「没有更多数据」，是请求被拒。上游应保留已有结果并记录缺口。")
 
 
 def sync_seasons(cred: dict, con: sqlite3.Connection, mids: list[str],

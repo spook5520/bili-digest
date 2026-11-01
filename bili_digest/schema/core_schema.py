@@ -848,6 +848,39 @@ _JOB_COLS = (("actor", "TEXT"), ("rows", "INTEGER"),
              ("seconds", "REAL"), ("reversible", "INTEGER"))
 
 
+def ensure_page_table(con) -> None:
+    """分 P 表：P 是一等公民
+
+    ★ 为什么要这张表（2026-11-02 实测）：多 P 视频此前只抓第一个 P 的字幕 ——
+      某算法课 8 个 P 共 627 分钟，字幕 max offset 只有 75 分（= P1 时长）；
+      某前端长课 26 个 P，max offset 8 分（= P1 时长）。
+      根因是 fetch_subtitle() 只用 meta['cid']（P1 的 cid），从来没有 for p in pages。
+
+    ★ 为什么用表而不是靠 offset 猜：offset 是 P 内相对值，P 之间不连续，
+      靠 offset 反推属于哪个 P 会在边界处错。page_no 是显式归属。
+
+    全部 additive：这张表与 content_block.page_no 都是新增，不读它们就等于没改。
+    """
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS page (
+            item_uid     TEXT NOT NULL,
+            page_no      INTEGER NOT NULL,
+            cid          INTEGER,
+            title        TEXT,
+            duration_sec INTEGER,
+            n_blocks     INTEGER NOT NULL DEFAULT 0,
+            status       TEXT NOT NULL DEFAULT 'pending',
+            fetched_at   INTEGER,
+            note         TEXT,
+            PRIMARY KEY (item_uid, page_no)
+        )""")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_page_item ON page(item_uid)")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(content_block)")}
+    if "page_no" not in cols:
+        con.execute("ALTER TABLE content_block ADD COLUMN page_no INTEGER DEFAULT 1")
+    con.commit()
+
+
 def _ensure_job_cols(con: sqlite3.Connection) -> None:
     """老库补列（幂等）—— CREATE TABLE IF NOT EXISTS 不会给已存在的表加列"""
     try:
