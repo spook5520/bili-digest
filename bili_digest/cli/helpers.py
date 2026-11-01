@@ -54,10 +54,11 @@ def _log_search(con, a, hits, mode, gran, t0, top_uid=None):
     为什么失败要吞：观测不该成为主流程的失败点。
     「为了记日志把搜索搞挂」是观测的常见反模式。
     """
+    qid = None
     try:
         from bili_digest.quality import obs
         import time as _t
-        obs.log_query(
+        qid = obs.log_query(
             con, getattr(a, "query", "") or "",
             mode=mode, granularity=gran, n_hits=len(hits),
             top_uid=top_uid, ms=(_t.time() - t0) * 1000.0,
@@ -84,6 +85,7 @@ def _log_search(con, a, hits, mode, gran, t0, top_uid=None):
             _sw.bump_usage(con, list(_uids))
     except Exception:
         pass
+    return qid
 
 
 def _auto_index(con, verbose: bool = True) -> bool:

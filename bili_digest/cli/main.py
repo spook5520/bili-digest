@@ -265,6 +265,17 @@ def main() -> int:
     p.add_argument("--kinds", help="限定内容块类型，逗号分隔")
     p.add_argument("--content-only", action="store_true",
                    help="同 --audience exclude（只返回内容本身，不混评论与弹幕）")
+    # 把「写」折进「读」：这三个标志让采纳/批注/登记问题都不必再开第二条命令。
+    # 依据是实测步数与 Excite 日志里 5% 的相关反馈使用率（见 docs-三交互摩擦.md）：
+    # 结果页上已有的提示语没有提高采纳（145 次检索 / 3 条采纳），所以改的是步数。
+    p.add_argument("--show-id", action="store_true",
+                   help="每条结果后附 block id（短 uid 本来就显示）")
+    p.add_argument("--pick", metavar="N[,M]",
+                   help="就地采纳第 N 条；可 --pick 1,4,6 一次采纳多条")
+    p.add_argument("--note", nargs=2, metavar=("N", "TEXT"),
+                   help="就地批注第 N 条所属的条目")
+    p.add_argument("--pin", action="store_true",
+                   help="把这次查询登记进问题池")
     p.add_argument("--audience", choices=["include", "exclude"],
                    help="观众反应（评论/弹幕）：include 纳入、exclude 排除。"
                         "不给则各粒度按原默认（block 含、item 排除）")

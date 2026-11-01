@@ -35,6 +35,98 @@ DEFAULT_VEC = str(cs_paths.VEC)
 from bili_digest.cli.helpers import db_of, _log_search
 
 
+def _hit_ids(h, a) -> str:
+    """每条结果后的短 id：短 uid 常驻，block id 只在 --show-id 时给
+
+    为什么短 uid 要常驻：annotate --add 这条老路要的是 uid，
+    而搜索结果此前完全不显示 uid —— 于是那条路实际走不通，
+    用户得先去别处把 bilibili:BV1xxx 找出来。这一步是批注最大的摩擦。
+    """
+    uid = str(h.get("item_uid") or h.get("uid") or "")
+    short = uid.split(":")[-1] if uid else ""
+    out = (" · " + short) if short else ""
+    if getattr(a, "show_id", False):
+        bid = h.get("block_id")
+        out += (" · block %s" % bid) if bid is not None else ""
+    return out
+
+
+def _parse_ranks(raw, n: int) -> list:
+    """解析 --pick 1,4,6 → [1,4,6]；越界/非法一律丢掉（不静默改数）"""
+    out = []
+    for part in str(raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            k = int(part)
+        except ValueError:
+            continue
+        if 1 <= k <= n and k not in out:
+            out.append(k)
+    return out
+
+
+def _apply_feedback(con, a, hits, qid) -> None:
+    """--pick / --note / --pin：把反馈折进检索这一条命令
+
+    为什么必须折进来（实测，不是推想）：
+      pick N 要 2 次进程（search + pick），且绑定 last_query；
+      annotate --add 要的 uid 在屏幕上根本不存在；
+      而结果页上的提示语早就写着这两件事 —— 145 次检索只换来 3 条采纳。
+    提醒已经试过且无效，所以这里改的是「少开一条命令」，不是「说得好听一点」。
+    """
+    from bili_digest.quality import obs
+
+    done = []
+    for r in _parse_ranks(getattr(a, "pick", None), len(hits)):
+        h = hits[r - 1]
+        uid = h.get("item_uid") or h.get("uid")
+        ok = obs.log_pick(con, r, uid, query_id=qid,
+                          question=getattr(a, "query", ""),
+                          block_id=h.get("block_id"))
+        done.append(("采纳", r, uid, ok))
+
+    note = getattr(a, "note", None)
+    if note:
+        try:
+            r, text = int(note[0]), str(note[1]).strip()
+        except (TypeError, ValueError):
+            r, text = 0, ""
+        if text and 1 <= r <= len(hits):
+            from bili_digest.distill import annotate as _an
+            uid = hits[r - 1].get("item_uid") or hits[r - 1].get("uid")
+            ok = _an.add_note(con, uid, text)
+            done.append(("批注", r, uid, ok))
+        elif text:
+            print("  ! --note 的编号超出本次命中范围，未记录")
+
+    if getattr(a, "pin", False):
+        q = (getattr(a, "query", "") or "").strip()
+        if q:
+            from bili_digest.distill import annotate as _an
+            from bili_digest.schema.core_schema import now_sec as _now
+            try:
+                _an.ensure_table(con)
+                if con.execute("SELECT COUNT(*) FROM open_question WHERE question=?",
+                               (q,)).fetchone()[0]:
+                    done.append(("问题池", 0, "（已存在，未重复登记）", True))
+                else:
+                    con.execute(
+                        "INSERT INTO open_question(item_uid,question,how,status,created_at)"
+                        " VALUES(NULL,?,?,'open',?)",
+                        (q, "检索时登记（--pin）", _now()))
+                    con.commit()
+                    done.append(("问题池", 0, q, True))
+            except Exception as e:
+                done.append(("问题池", 0, str(e)[:40], False))
+
+    for kind, r, uid, ok in done:
+        tail = str(uid).split(":")[-1]
+        print("  %s %s%s → %s" % ("✓" if ok else "✗", kind,
+                                  ("第 %d 条" % r) if r else "", tail))
+
+
 def cmd_search(a) -> None:
     con = db_of(a)
     from bili_digest.retrieve import temporal as tp
@@ -299,7 +391,7 @@ def cmd_search(a) -> None:
         rows_n = con.execute("SELECT COUNT(*) FROM pick_log").fetchone()[0]
         same = con.execute("SELECT COUNT(*) FROM query_log WHERE question=?",
                            (a.query,)).fetchone()[0]
-        tip = [f"有用就回一句：kb.py pick <编号>"]
+        tip = ["当场采纳：加 --pick 3（可 --pick 1,4,6 一次多条）"]
         if same > 1:
             tip.append(f"这个问题你问过 {same} 次")
         # 「5 条」是有依据的：《Introduction to Information Retrieval》(Manning
@@ -366,13 +458,14 @@ def cmd_search(a) -> None:
                   f"—— 想只看「是哪一期」用 -g item；看整段用 -g seg")
 
     print()
-    _log_search(con, a, hits, "hybrid", "block", _t0,
-                top_uid=(hits[0].get("item_uid") if hits else None))
+    qid = _log_search(con, a, hits, "hybrid", "block", _t0,
+                      top_uid=(hits[0].get("item_uid") if hits else None))
     for i, h in enumerate(hits, 1):
-        print(f"  [{i}] {rc.fmt_hit(h)}")
+        print(f"  [{i}] {rc.fmt_hit(h)}{_hit_ids(h, a)}")
         if getattr(a, "verbose", False) and h.get("coverage"):
             _note = h.get("coverage_note") or ""
             print(f"      覆盖 {h['coverage']}" + (f" · {_note}" if _note else ""))
         if a.show_source and h.get("title"):
             print(f"        ← 《{h['title'][:40]}》 {h.get('url') or ''}")
+    _apply_feedback(con, a, hits, qid)
     con.close()

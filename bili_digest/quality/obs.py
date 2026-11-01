@@ -116,10 +116,14 @@ def log_query(con, question: str, *, mode: str = None, granularity: str = None,
             (now_sec(), question, mode, granularity, n_hits, top_uid,
              round(ms, 1), json.dumps(filt, ensure_ascii=False) if filt else None,
              compact))
+        qid = con.execute("SELECT last_insert_rowid()").fetchone()[0]
         if commit:
             con.commit()
+        # 返回 id：让「同一条命令里顺手 pick / note」挂到【本次】查询上，
+        # 而不是靠 last_query 猜 —— 后者在「搜两次再 pick」时会记到错的那次。
+        return qid
     except Exception:
-        pass
+        return None
 
 
 def ensure_pick_table(con) -> None:
