@@ -211,7 +211,7 @@ def _delete_blocks(con, where: str, args: tuple = ()) -> int:
 def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
           min_chars: int = DEFAULT_MIN, max_chars: int = DEFAULT_MAX,
           drop_lines: bool = True, verbose: bool = True,
-          incremental: bool = False) -> dict:
+          incremental: bool = False, uids: list | None = None) -> dict:
     """重建字幕段
 
     drop_lines=True 时删除原始字幕行块（替代模式）——
@@ -245,7 +245,15 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
     con = connect(DB)
     con.row_factory = sqlite3.Row
 
-    if incremental:
+    if uids:
+        # ★ 只处理指定条目 —— 这是唯一安全的局部重建方式。
+        #
+        # 没有它的时候踩过两次同一个坑：想给 5 条新抓的视频切段，结果走了全量分支，
+        # 把全库段落删光只重建那 5 条（subtitle_seg 从 3352 块掉到 52 块）。
+        # 原守卫只拦「一条字幕都没收集到」，而新抓的视频恰好有字幕 —— 于是放行。
+        # 守卫保证「不会重建出 0 段」，保证不了「不会删掉没被重建的段落」。
+        targets = list(uids)
+    elif incremental:
         # 只挑「有字幕、无段落」的条目
         targets = [r["uid"] for r in con.execute(
             "SELECT uid FROM item i WHERE EXISTS"
@@ -288,7 +296,12 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
                          "恢复办法：重新抓取这些条目的字幕后再跑。"),
                 "aborted": True}
 
-    if not incremental:
+    if uids:
+        # 指定条目模式：只删这些条目的旧段落与原始字幕行，别的条目一概不碰。
+        for uid in all_subs:
+            _delete_blocks(con, "item_uid=? AND kind IN ('subtitle_seg','subtitle')", (uid,))
+        con.commit()
+    elif not incremental:
         # 全量模式才清掉旧段落；增量模式保留已有的（只处理缺的条目）
         _delete_blocks(con, "kind IN ('subtitle_seg','subtitle')")
         con.commit()
@@ -399,6 +412,9 @@ def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="按语义边界切字幕段")
     ap.add_argument("--build", action="store_true")
+    ap.add_argument("--uid", action="append", metavar="UID",
+                    help="只重建这些条目（可重复）。**给局部条目切段时必须用它** —— "
+                         "不带 --uid 的 --build 是全量重建，会先删掉全库 subtitle_seg")
     ap.add_argument("--pause", type=float, default=DEFAULT_PAUSE)
     ap.add_argument("--jump", type=float, default=DEFAULT_JUMP)
     ap.add_argument("--min-chars", type=int, default=DEFAULT_MIN)
@@ -412,7 +428,7 @@ def main() -> int:
         preview(a.preview, a.pause, a.jump)
     elif a.build:
         r = build(a.pause, a.jump, a.min_chars, a.max_chars,
-                  drop_lines=not a.keep_lines)
+                  drop_lines=not a.keep_lines, uids=a.uid)
         if r.get("aborted"):
             # 幂等性保护拦下的情况（见 build 的说明）—— 这不是错误，
             # 而是「跑下去会毁数据」的判断，所以要讲清楚为什么没做。
