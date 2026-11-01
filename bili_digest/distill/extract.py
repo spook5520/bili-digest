@@ -80,6 +80,35 @@ def _quote_of(text) -> str:
 
 
 
+def _remember_cite_hashes(con, uid: str, cites) -> int:
+    """把 cite 指向的块【此刻】的内容哈希记下来 —— 重建后靠它找回引用
+
+    只记「块此刻存在且引文能对上」的那些吗？不是 —— 记全部能解析到块的。
+    理由：哈希记录的是「这个 id 当时指向哪段文本」，它本身是事实，不是判断；
+    引文对不对由读取端核验，两件事不该混。
+    """
+    from bili_digest.schema.core_schema import block_hash as _bh, now_sec
+    ids = []
+    for c in (cites or []):
+        i = c.get("id") if isinstance(c, dict) else c
+        if isinstance(i, int):
+            ids.append(i)
+    if not ids:
+        return 0
+    con.execute("CREATE TABLE IF NOT EXISTS cite_hash ("
+                "block_id INTEGER PRIMARY KEY, item_uid TEXT, hash TEXT, created_at INTEGER)")
+    n = 0
+    ph = ",".join("?" * len(ids))
+    for bid, kind, off, seq, text in con.execute(
+            "SELECT id, kind, offset_sec, seq, text FROM content_block WHERE id IN (%s)" % ph,
+            ids):
+        con.execute("INSERT OR REPLACE INTO cite_hash VALUES(?,?,?,?)",
+                    (bid, uid, _bh(kind, text, off, seq), now_sec()))
+        n += 1
+    con.commit()
+    return n
+
+
 def _cites_from(items, idx2ref) -> list:
     """把 LLM 给的 cites 解析成 [{"id":…, "quote":…}]
 
@@ -1016,6 +1045,19 @@ def extract_item(con, uid: str, force: bool = False,
             "content=excluded.content, evidence=excluded.evidence, "
             "model=excluded.model, created_at=excluded.created_at",
             (uid, kind, json.dumps(content, ensure_ascii=False), ev, model, ts))
+    # 记引用指纹：把每条 cite 指向的块在【提炼时】的内容哈希记下来。
+    #
+    # 为什么需要：块会被 seg_boundary 重建（DELETE + 重插），block id 会变，
+    # 而 cites 只存 id —— 重建后引用就指向不存在的块（实测全库 32.5%）。
+    # 存了哈希，重建后可以按哈希把引用找回来（同文本 ⇒ 同哈希 ⇒ 同块）。
+    #
+    # 为什么是「另存一张表」而不是往 cites JSON 里加字段：
+    #   cites 的两种格式（裸 id / {id,quote}）散布在读取端，改 JSON 要动全部读取口；
+    #   而这张表是纯追加，读不到就退化成旧行为 —— 可撤销，且不碰历史数据。
+    try:
+        _remember_cite_hashes(con, uid, [c for it in insights for c in it.get("cites", [])])
+    except Exception:
+        pass
     # 记素材指纹：下次素材增长时（弹幕评论变多）可做增量提炼
     _save_material_state(con, uid)
     con.commit()

@@ -307,15 +307,19 @@ def _proc_record(con, item_uid: str, blocks: list) -> list:
     except Exception:
         pass
     if cites:
-        ok, real, unk, bad, total = _cite_state(cites, by_id)
-        L.append("> 引用：%d 条 · 可回查 %d · 重新对齐 %d · 仅编号 %d · 失效 %d"
-                 % (total, len(ok), len(real), len(unk), bad))
+        st = _cite_state(cites, by_id, con=con, item_uid=item_uid)
+        L.append("> 引用：%d 条 · 可回查 %d · 重新对齐 %d · 仅编号 %d · 失效 %d · 错位 %d"
+                 % (st["total"], len(st["ok"]), len(st["real"]), len(st["unk"]),
+                    st["missing"], st["mismatch"]))
     else:
         L.append("> 引用：0 条（该条提炼没有给引用）")
 
     todo = []
-    if cites and bad:
-        todo.append("%d 条引用在原库中已找不到（块被重建过，引用未同步）" % bad)
+    if cites and (st["missing"] or st["mismatch"]):
+        if st["missing"]:
+            todo.append("%d 条引用在原库中已找不到（块被重建过，引用未同步）" % st["missing"])
+        if st["mismatch"]:
+            todo.append("%d 条引用的引文与当前块对不上（可能指错了地方）" % st["mismatch"])
     if not models:
         todo.append("没有 LLM 提炼 —— 笔记只有原文与预算声明")
     L.append("> 未解决：%s" % ("；".join(todo) if todo else "无"))
@@ -365,59 +369,81 @@ def _collect_note_context(con: sqlite3.Connection, item_uid: str) -> dict:
     return ctx
 
 
-def _cite_state(cites, by_id) -> tuple:
-    """核验一条断言的引用 → (已验证, 重新对齐, 未验证, 对不上数, 引用总数)
+def _cite_state(cites, by_id, con=None, item_uid=None) -> dict:
+    """核验引用 → 五态计数（不再是四态：bad 拆成「失效」与「错位」）
 
-    四态而不是两态：
-      verified   quote 在该块文本里，且是提炼时的原样
-      realigned  系统重新对齐过（realign 模块修复）—— 引文是块的真子串，
-                 但不是当初写引用的那句话。渲染时标 ↻，
-                 否则「系统猜的引用」会被读成「原文如此」，比不修更糟。
-      unknown    只有 id、没有 quote（旧格式）—— id 可能对，但无法自证
-      bad        quote 不在该块里，或 id 查不到块
+    为什么要拆：这两件事的可信度完全不同 ——
+      missing   id 在库里查不到 —— 引用【丢了】，原文还在别处，能重提炼
+      mismatch  id 在但引文不是该块的子串 —— 引用可能【指错了地方】，
+                读者照着核对会发现原文对不上，这比丢失更糟（丢失至少看得出来）
+    此前两者都记进 bad、渲染只说「失效」，等于把「指错了」藏进「找不到」。
 
-    把 unknown 也标成 ⚠ 会误伤「id 恰好正确」的那批，标记一旦大面积误报就没人看。
+    con/item_uid 可选：给了就能按 cite_hash 自愈 —— 块被重建后 id 变了，
+    但内容哈希没变，于是能找回同一个块（同文本 ⇒ 同哈希 ⇒ 同块）。
+    不给就退化成旧行为（只报缺失），所以旧调用点不传也不会坏。
     """
     from bili_digest.quality import fix_cites as _fc
     from bili_digest.distill import extract as _ex
-    ok, real, unk, bad = [], [], [], 0
-    raw = cites if isinstance(cites, list) else []
-    for c in raw:
+    out = {"ok": [], "real": [], "unk": [], "healed": [],
+           "missing": 0, "mismatch": 0, "total": 0}
+    for c in (cites if isinstance(cites, list) else []):
+        out["total"] += 1
         cid, q = _fc._id_of(c), _fc._quote_of(c)
         b = by_id.get(cid)
+        healed = False
+        if b is None and con is not None:
+            try:
+                row = con.execute("SELECT hash FROM cite_hash WHERE block_id=?",
+                                  (cid,)).fetchone()
+                if row and row[0]:
+                    nid = con.execute(
+                        "SELECT id FROM content_block WHERE item_uid=? AND hash=? LIMIT 1",
+                        (item_uid, row[0])).fetchone()
+                    if nid and nid[0] in by_id:
+                        b, healed = by_id[nid[0]], True
+            except Exception:
+                pass
         if b is None:
-            bad += 1
+            out["missing"] += 1
             continue
-        ts = "%02d:%02d" % (divmod(int(b.get("offset_sec") or 0), 60))
+        ts = "%02d:%02d" % divmod(int(b.get("offset_sec") or 0), 60)
+        # 自愈要独立记账：它与「引文对不对得上」是两件事 ——
+        # 按哈希找回的块如果没有引文（旧格式），仍应计入自愈。
+        if healed:
+            out["healed"].append(ts)
         if not q:
-            unk.append(ts)
+            out["unk"].append(ts)
         elif q in (b["text"] or ""):
             if isinstance(c, dict) and c.get("realign"):
-                real.append(ts)
+                out["real"].append(ts)
             else:
-                ok.append(ts)
+                out["ok"].append(ts)
         else:
-            bad += 1
-    return ok, real, unk, bad, len(_ex.cite_ids(cites))
+            out["mismatch"] += 1
+    return out
 
 
-def _cite_note(total: int, verified: int, realigned: int, unknown: int, bad: int) -> str:
+def _cite_note(st: dict) -> str:
     """段首的一行核验说明 —— 只在有异常时出现"""
-    if not (realigned or unknown or bad):
+    if not (st["real"] or st["unk"] or st["missing"] or st["mismatch"]):
         return ""
     bits = []
-    if bad:
-        bits.append("%d 条对不上原文（标 ⚠）" % bad)
-    if realigned:
+    if st["mismatch"]:
+        bits.append("%d 条错位（id 在、但引文不是该块的原文）" % st["mismatch"])
+    if st["missing"]:
+        bits.append("%d 条失效（该 id 在库里已无对应块）" % st["missing"])
+    if st["real"]:
         bits.append("%d 条由系统重新对齐（标 ↻，引文取自该块原文，但不是当初写的那句）"
-                    % realigned)
-    if unknown:
-        bits.append("%d 条只有 id 没有引文，无法自证（标 ?）" % unknown)
+                     % len(st["real"]))
+    if st["unk"]:
+        bits.append("%d 条只有 id 没有引文，无法自证（标 ?）" % len(st["unk"]))
+    if st["healed"]:
+        bits.append("%d 条按内容哈希找回（块被重建、id 变了）" % len(st["healed"]))
     return ("*引用核对：共 %d 条，%d 条原始可回查；%s。*"
-            % (total, verified, "；".join(bits)))
+            % (st["total"], len(st["ok"]), "；".join(bits)))
 
 
-def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
+def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
     """决定「有哪些段、每段放什么」—— 纯逻辑，可单测
 
     返回 [(标题, 行列表, 级别), ...]；级别 'h2' / 'raw'（不做标题包装）
@@ -485,6 +511,8 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
         by_id = {b["id"]: b for b in blocks}
         lines = []
         n_bad = n_all = n_ok = n_unk = n_real = 0
+        agg = {"total": 0, "ok": [], "real": [], "unk": [], "healed": [],
+               "missing": 0, "mismatch": 0}
         for it in provided["insights"]:
             claim = it.get("claim") if isinstance(it, dict) else str(it)
             if not claim:
@@ -494,21 +522,25 @@ def _plan_sections(ctx: dict, provided: dict) -> list[tuple]:
             # 于是一半的洞察会显示【错误的时间戳】，读者照着去核对会发现原文对不上。
             _cs = (it.get("cites") or []) if isinstance(it, dict) else []
             _q = chr(96)
-            ok, real, unk, bad, _tot = _cite_state(_cs, by_id)
-            n_all += _tot
-            n_ok += len(ok)
-            n_real += len(real)
-            n_unk += len(unk)
-            n_bad += bad
-            tags = list(ok) + ["↻" + t for t in real] + [t + "?" for t in unk]
+            st = _cite_state(_cs, by_id, con=con, item_uid=ctx["item"].get("uid"))
+            agg["total"] += st["total"]
+            agg["ok"] += st["ok"]
+            agg["real"] += st["real"]
+            agg["unk"] += st["unk"]
+            agg["healed"] += st["healed"]
+            agg["missing"] += st["missing"]
+            agg["mismatch"] += st["mismatch"]
+            tags = list(st["ok"]) + ["↻" + t for t in st["real"]] + [t + "?" for t in st["unk"]]
             line = "- " + claim
             if tags:
                 line += "  " + _q + " ".join(tags) + _q
-            if bad:
-                line += "  " + _q + "⚠ %d 条对不上原文" % bad + _q
+            if st["mismatch"]:
+                line += "  " + _q + "⚠ %d 条错位" % st["mismatch"] + _q
+            if st["missing"]:
+                line += "  " + _q + "✗ %d 条失效" % st["missing"] + _q
             lines.append(line)
         if lines:
-            note = _cite_note(n_all, n_ok, n_real, n_unk, n_bad)
+            note = _cite_note(agg)
             if note:
                 lines = [note, ""] + lines
             plan.append(("洞察", lines, "h2"))
@@ -710,7 +742,7 @@ def build_note(con: sqlite3.Connection, item_uid: str,
                 "insights": insights, "topics": topics,
                 "evidence_ids": evidence_ids, "related": related,
                 "review": review}
-    plan = _plan_sections(ctx, provided)
+    plan = _plan_sections(ctx, provided, con=con)
     text = _render_note(ctx, budget, provided, plan, archive_dir,
                           con=con)
     return text, budget
