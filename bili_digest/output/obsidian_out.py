@@ -809,7 +809,27 @@ def write_note(con: sqlite3.Connection, item_uid: str, vault: str | Path,
         raise SystemExit(f"知识库中没有 {item_uid}")
 
     text, budget = build_note(con, item_uid, **kw)
+
+    # ★ 文件名一旦变了，所有指向这篇笔记的 [[双链]] 会静默失效，而 Obsidian 不报错。
+    #   B站作者改标题很常见 → 重抓后 upsert_item 的 ON CONFLICT 会覆盖 title
+    #   → note_filename 产出新名字 → 旧文件留在原地、新文件另起一份，双链全断。
+    #   （同类问题见 douyin-favorites #34；对方断的是一轮 sync，我们断的是所有引用。）
+    #
+    #   最小修法：磁盘上已有同 uid 的旧文件就【沿用旧名】，不迁移、不阻断。
+    #   代价：标题改了但文件名不改，读者看到略旧的标题 —— 远小于断链的代价。
+    #   不做：把文件名改成 item_id，那会一次性作废现有全部 1313 篇的链接。
     path = outdir / note_filename({"title": row["title"], "item_id": row["item_id"]})
+    pid = row["item_id"] or ""
+    if pid and not path.exists():
+        suffix = " (%s).md" % pid
+        try:
+            for old in outdir.glob("*.md"):
+                if old.name.endswith(suffix) and old.name != path.name:
+                    path = old
+                    break
+        except OSError:
+            pass
+
     # 已有文件时先合并用户手写内容，再覆盖
     if path.exists():
         try:
