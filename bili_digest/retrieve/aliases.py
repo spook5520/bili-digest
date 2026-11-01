@@ -113,7 +113,9 @@ def expand(query: str, limit: int = MAX_ALIAS, table=None) -> list:
     q = (query or "").strip()
     if not q or re.search(r"^[A-Za-z0-9 \-]+$", q):
         return []           # 纯拉丁查询不需要别名扩展
-    return list(load(table).get(q, []))[:limit]
+    # 去掉与查询本身相同的别名：否则会多出一条和原句一样的召回路，
+    # 在 RRF 里给同一个结果重复加分（等于偷偷改了权重）
+    return [a for a in load(table).get(q, []) if a and a != q][:limit]
 
 
 def build(con=None, verbose: bool = True) -> dict:

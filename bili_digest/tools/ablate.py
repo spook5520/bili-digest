@@ -43,12 +43,37 @@ VARIANTS = [
 ]
 
 
-def literal_queries(con, n: int = 40) -> list:
+def dead_topic_terms(con, terms: list) -> list:
+    """全库没有一个块包含这个词 —— 这种主题词不可能是「可检索」的查询
+
+    实测背景（术语档三层归因）：40 条查询里 10 条的词在全库出现 0 次，
+    它们是 LLM 给条目打的类目填充（例如给一期计算机网络课打上「B站弹幕文化」）。
+    这类词当查询用，测的不是检索能力，是打分器的想象力。
+    """
+    # ★ 必须去掉空白再比：subtitle_seg 的 text 是【空格分隔的字幕词】，
+    #   所以「半导体制造」在库里写作「半导体 制造」。直接 LIKE 会把它判成死词
+    #   —— 实测：不加 REPLACE 会多滤掉 3 条其实有内容的主题词。
+    dead = []
+    for t in terms:
+        key = "".join((t or "").split())
+        n = con.execute(
+            "SELECT COUNT(*) FROM content_block WHERE REPLACE(text,' ','') LIKE ?",
+            ("%" + key + "%",)).fetchone()[0]
+        if n == 0:
+            dead.append(t)
+    return dead
+
+
+def literal_queries(con, n: int = 40, drop_dead: bool = False) -> list:
     """术语型查询：从库里取真实技术名词，目标是它所属的条目
 
     为什么要另造一组：口语改写档考的是「跨语体语义」，
     而 FTS（字面匹配）在这种查询上天然无效 —— 用它判定「FTS 无用」是错的。
     术语查询才是 FTS 的主场，也是它该被证明有用的地方。
+
+    drop_dead=True 时滤掉「全库 0 命中」的主题词，并把滤掉哪些写到
+    .cache/literal_dropped.json —— 过滤要可撤销：记下来才能恢复，
+    也能回答「这次评估用的是哪一版查询集」。
     """
     import json as _json
     rows = con.execute(
@@ -73,6 +98,22 @@ def literal_queries(con, n: int = 40) -> list:
                 break
         if len(out) >= n:
             break
+    if drop_dead:
+        dead = set(dead_topic_terms(con, [q for _u, q, _s in out]))
+        if dead:
+            kept = [x for x in out if x[1] not in dead]
+            try:
+                from pathlib import Path as _P
+                from bili_digest.paths import DATA_DIR as _D
+                import json as _j
+                p = _P(_D) / ".cache" / "literal_dropped.json"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(_j.dumps({"dropped": sorted(dead),
+                                       "kept": [q for _u, q, _s in kept]},
+                                      ensure_ascii=False, indent=1), encoding="utf-8")
+            except Exception:
+                pass
+            return kept
     return out
 
 

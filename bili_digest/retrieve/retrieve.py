@@ -139,7 +139,7 @@ def _partitioned_hits(con, vi, model, question, top_k, **kw):
 
 def retrieve(con, vi, question: str, granularity: str = "block",
              top_k: int = 8, mode: str = "hybrid", model=None,
-             termify: bool = None, **kw) -> list[dict]:
+             termify: bool = None, alias: bool = None, **kw) -> list[dict]:
     """统一检索入口
 
     con/vi      数据库连接与向量索引
@@ -239,12 +239,26 @@ def retrieve(con, vi, question: str, granularity: str = "block",
     else:
         _TERMIFY = bool(termify)
 
+    # 语料内别名扩展：术语 → 它在文中实际怎么写（检索增强生成 → RAG）。
+    # 与 termify 同族但反方向；走同一条多变体 RRF 融合，不另造机制。
+    # 默认关：它的证据来自挖矿（有噪声），要显式开启并先看效果。
+    if alias is None:
+        _ALIAS = (_os_.environ.get("KB_ALIAS") or "").strip() not in ("", "0", "false")
+    else:
+        _ALIAS = bool(alias)
+
     def recalls_with_fallback(n):
         out = recalls(n)
-        if _TERMIFY:
+        if _TERMIFY or _ALIAS:
             try:
-                from bili_digest.retrieve import termify
-                variants = termify.termify(question, n=3)
+                variants = [question]
+                if _TERMIFY:
+                    from bili_digest.retrieve import termify
+                    variants = list(termify.termify(question, n=3))
+                if _ALIAS:
+                    from bili_digest.retrieve import aliases
+                    variants = variants + [a for a in aliases.expand(question)
+                                           if a not in variants]
                 if len(variants) > 1:
                     per = [recalls(n)]
                     for v in variants[1:]:
