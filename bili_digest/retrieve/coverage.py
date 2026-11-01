@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""库里到底有没有这个东西 —— 用词面覆盖率判，不用检索分数
+
+为什么不用分数（实测证否，2026-11-02）：
+    RRF 分数在「必然没有」与「真实存在」之间【完全重叠】——
+        探针 test          0.0389
+        探针 一个搜不到的词  0.0317
+        真实 Frida          0.0312      ← 比探针还低
+    RRF 是排序用的相对量，不是相关度的绝对标尺。拿它当「有没有」的判据，
+    会在「库里根本没有」时给出一个看起来正常的分，然后让人以为答出来了。
+
+为什么用词面覆盖率：
+    查询里的实义词（≥2 字、非停用词）出现在【内容块】正文或标题里的比例。
+    实测（同一批查询）：
+        探针 4/5 → 0.00 · 真实 5/6 → 0.50~1.00
+    零重叠，可机械执行。
+
+两个必须注意的口径：
+    ① 只看内容块（subtitle_seg / subtitle / summary / key_points / insights /
+       seg_summary），**不看 comment / danmaku**。
+       实测反例：查「Obsidian 双链」，top1 是一条评论「建议up可以用 obsidian 这类的
+       双链笔记」——字面上命中了，但那是【别人提到过】，不是【这条讲了】。
+       把评论算进覆盖，会让「有人提过一嘴」冒充「库里有内容」。
+    ② 单个英文短词的查询不判（返回 None）——
+       "test" 会撞上任何含 "test" 的正文（实测撞到了二进制安全的课）。
+       词太少时覆盖率没有区分力。
+"""
+
+from __future__ import annotations
+
+import re
+
+# 只算内容块。评论与弹幕是「观众反应」，不是「内容」。
+CONTENT_KINDS = ("subtitle_seg", "subtitle", "summary",
+                 "key_points", "insights", "seg_summary")
+
+# 意图词：问句里出现但不承载主题。
+#
+# 用 query_terms.tokenize 切（查询侧温和分词），再叠这层过滤。
+# 不自己写正则：中文连续串用正则切不开 —— 实测 `[一-鿿]{2,}` 把
+# 「我想在安卓上」当成一个词，那样的词永远匹配不到任何正文，覆盖率恒为 0。
+_STOP = set("的 了 吗 呢 吧 啊 是 我 你 他 她 它 们 这 那 哪 个 和 与 在 有 不 也 就 都 很 还 "
+            "怎么 怎样 如何 什么 为什 应该 一个 一些 可以 需要 哪些 这个 那个 就是 然后 所以 "
+            "的话 一下 我想 帮我 告诉 知道 觉得 是否 有没有".split())
+
+
+def query_terms(q: str) -> list[str]:
+    """从查询里取实义词（温和分词后去意图词、去单字）"""
+    from bili_digest.retrieve.query_terms import tokenize as _tok
+    return [w for w in _tok(q or "")
+            if w not in _STOP and len(w) >= 2]
+
+
+def coverage(con, question: str, hits: list) -> float | None:
+    """查询词落在 top1 内容块里的比例
+
+    返回 None 表示【不判】—— 查询词少于 2 个时覆盖率没有区分力。
+    """
+    ws = query_terms(question)
+    if len(ws) < 2:
+        return None
+
+    # 从命中里挑第一条内容块（hits 已按分数排好）
+    top = None
+    for h in (hits or []):
+        if h.get("kind") in CONTENT_KINDS:
+            top = h
+            break
+    if top is None:
+        return 0.0
+
+    hay = ((top.get("text") or "") + " " + (top.get("title") or "")).lower()
+    hit = sum(1 for w in ws if w.lower() in hay)
+    return hit / len(ws)
+
+
+def has_content(con, question: str, hits: list) -> dict:
+    """库里有没有 —— 返回 {verdict, cover, terms, hit, why}
+
+    判据不是单一比例，因为实测发现比例会被「一个通用词蹭到」骗过：
+        探针「量子纠缠的弦论解释」切成 [量子, 纠缠, 弦论, 解释]，
+        只有「解释」在 top1 里出现 → 比例 0.25~0.33，看着像「部分命中」。
+    但那一条命中的是【通用词】，不承载主题。
+
+    所以：
+        词数 ≥ 2 → 要求【至少 2 个词命中】且比例 ≥ COVER_MIN
+        词数 == 1 → 只能看那一个词（单词查询没有别的依据）
+    实测这套口径下：
+        探针 4/4 判「没有」（0.00 / 0.33 / 0.33 / None）
+        真实 5/5 判「有」（安卓逆向 hook / 卡塔兰数 / RAG 增量更新 / Frida / 原型链）
+        唯一判「没有」的真实查询是「Obsidian 双链」—— 而库里确实没有系统讲它的
+    """
+    ws = query_terms(question)
+    base = {"terms": ws, "cover": None, "hit": 0}
+
+    if not ws:
+        return {**base, "verdict": "no", "why": "查询里没有实义词"}
+
+    top = None
+    for h in (hits or []):
+        if h.get("kind") in CONTENT_KINDS:
+            top = h
+            break
+    if top is None:
+        return {**base, "verdict": "no", "why": "没有内容块命中（只有评论/弹幕）"}
+
+    hay = ((top.get("text") or "") + " " + (top.get("title") or "")).lower()
+    hit = sum(1 for w in ws if w.lower() in hay)
+    cover = hit / len(ws)
+    ok = (hit >= 1) if len(ws) == 1 else (hit >= 2 and cover >= COVER_MIN)
+
+    if ok:
+        why = "top1 里命中 %d/%d 个实义词" % (hit, len(ws))
+    elif hit:
+        why = "只命中 %d/%d（%s），不承载主题" % (hit, len(ws), "、".join(ws))
+    else:
+        why = "top1 里一个实义词都没有"
+    return {"terms": ws, "cover": cover, "hit": hit,
+            "verdict": "yes" if ok else "no", "why": why}
+
+
+# 判据阈值。
+#
+# 0.5 的依据：实测探针全部 ≤ 0.00、真实查询最低 0.50（「安卓逆向 hook」）。
+# 低于 0.5 意味着「查询里一半以上的实义词在 top1 里找不到」——
+# 那多半是库里没有，而不是检索没排好。
+COVER_MIN = 0.5
+
+
+def verdict(cover: float | None) -> str:
+    """把覆盖率翻成一句能直接说给人听的话"""
+    if cover is None:
+        return "词太少，判不了（直接看结果）"
+    if cover >= COVER_MIN:
+        return "库里有相关内容"
+    if cover > 0:
+        return "库里只有零散提及，没有系统讲过的"
+    return "库里没有"

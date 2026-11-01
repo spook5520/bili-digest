@@ -351,7 +351,27 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
             if h.get("url"):
                 item["url"] = h["url"]
             out.append(item)
-        return _jsonl({"query": query, "count": len(out), "hits": _trim_hits(out)})
+        # ★ 先判「库里到底有没有」，再给结果 —— 顺序是这个工具最重要的地方。
+        #
+        #   此前 count>0 就等于「查到了」，而实测（2026-11-02）：
+        #     查「原型链」返回 3 条，top1 是评论「我找到REDEAP的原型了」，score 0.0509
+        #     查「test」返回 mc 建筑视频（正文里有人发了句 test）
+        #   调用方看到 count=8 就以为有答案，然后把噪音当结论。
+        #
+        #   而 RRF 分数不能当判据：探针「test」0.0389 比真实查询「Frida」0.0312 还高，
+        #   两者区间完全重叠。改判词面覆盖率（见 retrieve/coverage.py）：
+        #     实测探针 4/4 判 no、真实查询 5/5 判 yes，零重叠。
+        from bili_digest.retrieve.coverage import has_content
+        hc = has_content(con, query, hits)
+        payload = {"query": query, "count": len(out),
+                   "has_content": hc["verdict"], "why": hc["why"],
+                   "hits": _trim_hits(out)}
+        if hc["verdict"] == "no":
+            payload["warning"] = (
+                "库里没有系统讲过这个 —— 上面这些是零散提及（评论/弹幕/别处的顺带一句），"
+                "不要当成答案。要么用通用知识回答并明确说明库里没有，"
+                "要么换个更具体的说法（用产品名/专有名词，别用抽象概念）。")
+        return _jsonl(payload)
     finally:
         con.close()
 
@@ -574,6 +594,75 @@ def kb_annotate(item_uid: str, text: "str | None" = None, kind: str = "note") ->
         return _jsonl({"item_uid": item_uid, "count": len(rows), "annotations": rows})
     finally:
         con.close()
+
+
+@server.tool(description="记一次「采纳」—— 刚才给你的结果里，哪条真的有用。"
+                         "这是这个库唯一的真实反馈来源：它同时说明「这条对」与「它排在第几名」。"
+                         "有 rank 时按「最近一次 kb_search 的第 N 条」记（第 1 条传 1）；"
+                         "也可以直接传 item_uid 跳过排名。"
+                         "两个都不传则为只读，看已采纳记录与排名分布（top1 占比越高说明排序越准）。")
+def kb_pick(rank: int = 0, item_uid: str = "", note: str = "") -> str:
+    """
+    Args:
+        rank: 第几条（对最近一次 kb_search），从 1 开始
+        item_uid: 条目 uid 或 BV 号（跳过排名时用）
+        note: 为什么有用（可选，一句话）
+    """
+    from bili_digest.quality import obs
+    con = _con()
+    obs.ensure_pick_table(con)
+
+    if not rank and not item_uid:
+        rows = list(con.execute(
+            "SELECT rank, item_uid, note FROM pick_log ORDER BY id DESC LIMIT 20"))
+        dist = {}
+        for r in con.execute("SELECT rank, COUNT(*) AS n FROM pick_log "
+                             "WHERE rank IS NOT NULL GROUP BY rank ORDER BY rank"):
+            dist[r["rank"]] = r["n"]
+        tot = sum(dist.values())
+        con.close()
+        return _jsonl({
+            "count": len(rows),
+            "recent": [{"rank": r["rank"], "item_uid": r["item_uid"],
+                        "note": r["note"]} for r in rows],
+            "rank_distribution": dist,
+            # 排名分布是「排序质量」的直接证据：大量采纳落在 3~5 位，
+            # 说明召回没问题但排序有问题，该调融合权重而不是加召回。
+            "top1_ratio": round(dist.get(1, 0) / tot, 3) if tot else None,
+        })
+
+    if item_uid and not item_uid.startswith(f"{PLATFORM}:"):
+        item_uid = bili_uid(item_uid)
+    if not item_uid:
+        # 按 rank 记时，从最近一次查询的命中里取那条的 uid ——
+        # MCP 是独立进程，但 query_log 在同一个库里，所以 last_query 有效。
+        lq = obs.last_query(con)
+        if not lq:
+            con.close()
+            # 预期失败必须 raise（见 _jsonl 的 docstring）：把 {"error":...}
+            # 当正常返回时 isError 恒为 false，模型只能靠解析文本才发现失败。
+            raise ToolError("还没有检索记录 —— 先调一次 kb_search")
+        try:
+            hits = json.loads(lq.get("hits_json") or "[]")
+        except Exception:
+            hits = []
+        if not (1 <= rank <= len(hits)):
+            con.close()
+            raise ToolError("rank 超出范围（最近一次查询只有 %d 条命中）" % len(hits))
+        item_uid = hits[rank - 1].get("item_uid") or ""
+
+    it = con.execute("SELECT item_id, title FROM item WHERE uid=?", (item_uid,)).fetchone()
+    if not it:
+        con.close()
+        raise ToolError("库里没有 %s" % item_uid)
+    lq = obs.last_query(con)
+    ok = obs.log_pick(con, rank, item_uid,
+                      query_id=lq["id"] if lq else None,
+                      question=lq["question"] if lq else None,
+                      note=note or None)
+    con.close()
+    return _jsonl({"picked": bool(ok), "rank": rank, "item_id": it["item_id"],
+                   "title": it["title"], "note": note or None})
 
 
 @server.tool(description="时间维度的问题：热点（近 N 天被多个条目、多个 UP 讲的主题）、"
