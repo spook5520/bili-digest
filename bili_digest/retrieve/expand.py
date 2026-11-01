@@ -118,23 +118,6 @@ def _rank(con, uid: str, block_id: int) -> int:
     return int(r[0] or 1) - 1
 
 
-def context_of_hit(con, hit: dict, n: int = 2) -> dict:
-    """从 retrieve 的一条结果展开 —— 用它的 evidence 块"""
-    ev = hit.get("evidence") or {}
-    bid = ev.get("id")
-    if bid is None:
-        # evidence 里可能只带 text 没带 id，退而在该条目里找同样的文本
-        uid = hit.get("item_uid")
-        txt = str(ev.get("text") or "")[:80]
-        row = con.execute(
-            "SELECT id FROM content_block WHERE item_uid = ? AND substr(text,1,80) = ? "
-            "LIMIT 1", (uid, txt)).fetchone()
-        bid = row[0] if row else None
-    if bid is None:
-        return {"error": "这条结果没带可展开的块"}
-    return around(con, int(bid), n)
-
-
 def render(result: dict) -> list:
     """把 around() 的结果渲染成文本行 —— CLI 与直接跑模块共用这一份
 

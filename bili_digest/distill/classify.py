@@ -251,11 +251,6 @@ def norm_tags(tags) -> list:
     return [str(tags).strip()]
 
 
-def _norm_tags(tags) -> str:
-    """标签 → 用于匹配的小写串"""
-    return " ".join(norm_tags(tags)).lower()
-
-
 def classify(title: str = "", tags=None, sub_chars: int = 0,
              duration: int = 0, n_blocks: int = 0, kind_hint: str = None,
              danmaku_text: str = "", comment_text: str = "",

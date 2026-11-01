@@ -242,8 +242,88 @@ def priorities(st: dict) -> list:
     return acts
 
 
-def render(con) -> list:
-    st = collect(con)
+def _slug(status: str) -> str:
+    return {"OK": "ok", "WARN": "warn", "FAIL": "fail"}.get(status, "unknown")
+
+
+def as_dict(st: dict) -> dict:
+    """机器可读的完整状态 —— `kb status --json` 的输出
+
+    为什么要有它：审计发现 status 是四组展示指标的汇聚点，却没有任何程序
+    消费者，唯一的 --json 还只输出了 priorities。缺的不是数据，是接口。
+
+    每组带三样：
+      source    这组数由谁算出来（回查用；同一事实不允许两处实现）
+      severity  ok / warn / fail —— 退出码由它导出，消费者不必自己判
+      data      原样数据（不裁剪、不改名）
+    """
+    from bili_digest.schema.core_schema import now_sec as _now
+
+    out = {"schema": "kb-status/1", "generated_at": _now(), "groups": {}}
+    g = out["groups"]
+
+    h = st.get("health") or {}
+    if isinstance(h, dict) and "error" not in h:
+        checks = {k: {"status": v[0], "value": v[1], "note": v[2]}
+                  for k, v in h.items() if isinstance(v, tuple) and len(v) >= 3}
+        sev = "fail" if any(c["status"] == "FAIL" for c in checks.values()) else (
+            "warn" if any(c["status"] == "WARN" for c in checks.values()) else "ok")
+        g["health"] = {"source": "quality.health.snapshot", "severity": sev,
+                       "checks": checks}
+    else:
+        g["health"] = {"source": "quality.health.snapshot", "severity": "unknown",
+                       "error": str(h.get("error") if isinstance(h, dict) else h)}
+
+    b = st.get("budget") or {}
+    if isinstance(b, dict) and "error" not in b:
+        use, lim = b.get("usage") or {}, b.get("limits") or {}
+        over = [k for k, v in use.items() if v > lim.get(k, 0)]
+        g["budget"] = {"source": "quality.budget.usage+limits",
+                       "severity": "warn" if over else "ok",
+                       "used": use, "limits": lim, "over": over}
+    else:
+        g["budget"] = {"source": "quality.budget.usage+limits", "severity": "unknown",
+                       "error": str(b.get("error") if isinstance(b, dict) else b)}
+
+    hv = st.get("harvest") or []
+    g["harvest"] = {"source": "quality.harvest.gaps",
+                    "severity": "warn" if (isinstance(hv, list) and hv) else "ok",
+                    "items": hv if isinstance(hv, list) else [],
+                    **({"error": str(hv)} if not isinstance(hv, list) else {})}
+
+    rg = st.get("retrieval") or {}
+    if isinstance(rg, dict) and "error" not in rg:
+        real = (rg.get("zero") or {}).get("real") or []
+        g["retrieval"] = {"source": "quality.retrieval_gaps.report",
+                          "severity": "warn" if real else "ok", "data": rg}
+    else:
+        g["retrieval"] = {"source": "quality.retrieval_gaps.report",
+                          "severity": "unknown", "error": str(rg)}
+
+    gp = st.get("gate") or {}
+    if isinstance(gp, dict) and "error" not in gp:
+        cnt = _gate_counts(gp)
+        g["gate"] = {"source": "quality.gate.plan",
+                     "severity": "warn" if cnt.get("reject") else "ok",
+                     "verdicts": cnt, "rule_version": gp.get("rule_version")}
+    else:
+        g["gate"] = {"source": "quality.gate.plan", "severity": "unknown",
+                     "error": str(gp)}
+
+    cov = st.get("cov") or {}
+    g["cov"] = {"source": "quality.kb_cov.library",
+                "severity": "unknown" if (isinstance(cov, dict) and "error" in cov) else "ok",
+                "data": cov}
+
+    acts = priorities(st)
+    out["priorities"] = acts
+    out["levels"] = sorted({a["level"] for a in acts})
+    return out
+
+
+def render(con, st: dict = None) -> list:
+    """渲染统一视图；st 可传入已收集好的结果，避免重复扫描"""
+    st = st if st is not None else collect(con)
     L = ["", "  ── 库状态（统一视图）──────────────────────────", ""]
 
     # 覆盖：唯一口径（四档），三个入口的百分比都是它的切片

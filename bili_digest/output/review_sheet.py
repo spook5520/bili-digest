@@ -259,11 +259,6 @@ def _leak_reason(term: str, prompt: str, title: str):
     return None
 
 
-def _leaky(term: str, prompt: str, title: str) -> bool:
-    """保留布尔形态给调用方与测试用"""
-    return _leak_reason(term, prompt, title) is not None
-
-
 def _loc(block) -> str:
     """证据块定位串：有 offset_sec 才能回跳原视频"""
     if not block:

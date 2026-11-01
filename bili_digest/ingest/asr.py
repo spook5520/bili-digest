@@ -240,18 +240,6 @@ def transcribe(path: Path, model_size: str = DEFAULT_MODEL,
 
 # ─────────────────── ④ 落库 ───────────────────
 
-def asr_block_ids(con, item_uid: str) -> list[int]:
-    """该条目里【由 ASR 产生】的块 —— 用于重转前清理
-
-    判定靠 extras.producer（json），不是靠 kind：subtitle_seg 也可能是
-    seg_boundary 从真字幕切出来的，那种不能动。
-    """
-    rows = con.execute(
-        "SELECT id FROM content_block WHERE item_uid=? "
-        "AND json_extract(COALESCE(extras,'{}'),'$.producer')='asr'",
-        (item_uid,)).fetchall()
-    return [r[0] for r in rows]
-
 
 def _drop_asr_blocks(con, item_uid: str) -> int:
     """删 ASR 块【并清掉它们的 FTS 行】
@@ -507,6 +495,21 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
         out["error"] = "这条已经有真字幕了，不需要 ASR（--force 可强制覆盖）"
         return out
 
+    # ★ 并发租约（2026-11-01 接上）：concurrent 维度此前是个装饰 ——
+    #   budget.acquire/release 定义了、有测试，但没有任何动作调用它，
+    #   于是「并发自主进程」永远显示 0。而这条约束是有实测依据的：
+    #   两个 index 并发时单条转写从 3.70x 掉到 1.26x。
+    #   转写是最容易被并发拖垮的动作（纯 CPU 长任务），所以从这里开始接。
+    from bili_digest.quality import budget as _bg
+    lease = None
+    try:
+        lease = _bg.acquire(con, actor="asr", step="asr", scope=item_uid)
+    except _bg.BudgetStop as e:
+        out["error"] = (
+            "并发额度已满，本次不转：%s" % str(e).splitlines()[0]
+            + chr(10) + "  看谁在跑：kb budget（明细里有 running 行）")
+        return out
+
     av = available()
     if not av["ffmpeg"]:
         out["error"] = "缺 ffmpeg（PATH 里找不到）"
@@ -559,6 +562,7 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
         f"（{tr['speed']:.1f}x 实时，模型加载 {tr['load_sec']:.1f}s）")
 
     if not tr["segments"]:
+        _bg.release(con, lease, "skip", detail="无语音段")
         mark_empty(con, item_uid, model)
         out["error"] = ("转写没有产出任何语音段（纯音乐/无人声）—— 已记入 "
                         "item.extras.asr_empty_at，队列不再推荐它")
@@ -637,6 +641,9 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
     except Exception:
         pass
     out["ok"] = bool(w["blocks"])
+    _bg.release(con, lease, "ok" if out["ok"] else "skip",
+                detail="blocks=%d" % w["blocks"],
+                rows=w["blocks"], seconds=round(tr["elapsed"], 1))
     return out
 
 

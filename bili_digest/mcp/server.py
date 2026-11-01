@@ -231,12 +231,6 @@ def _jsonl(obj) -> str:
         obj, ensure_ascii=False, indent=1, default=str)
 
 
-def _status() -> dict:
-    return {"warm": bool(_CACHE.get("warm")),
-            "warm_error": _CACHE.get("warm_error"),
-            "index": len(_CACHE["vi"]) if "vi" in _CACHE else 0}
-
-
 # ─────────────────────── 工具 ───────────────────────
 @server.tool(description="检索知识库。默认 hybrid（向量+中文全文+RRF 融合）；"
                          "mode='partitioned' 时按块间独立度分组（段落/短句/字幕行）"

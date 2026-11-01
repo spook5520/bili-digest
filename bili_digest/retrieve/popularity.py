@@ -107,19 +107,6 @@ def top(con, by: str = "play", n: int = 20) -> list:
     return out[:n] if n and n > 0 else out
 
 
-def boosted_score(base: float, stats: dict, weight: float = 0.3) -> float:
-    """把热度揉进检索分数 —— 可选，默认不启用
-
-    用 log 而不是线性：播放量是长尾分布（17 到 750 万），
-    线性会让头部完全支配排序；log 之后「1 万 vs 10 万」的差别才合理。
-    """
-    import math
-    p = stats.get("play")
-    if not p or p <= 0:
-        return base
-    return base * (1.0 + weight * math.log10(1 + p) / 6.0)
-
-
 def summary(con, uids: list) -> dict:
     """一批条目的热度概览 —— 回答「这批里哪个最热」"""
     rows = [dict(uid=u, **stats_of(con, u)) for u in uids]

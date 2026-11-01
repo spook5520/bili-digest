@@ -60,8 +60,22 @@ from bili_digest.cli.commands.gate import cmd_gate
 from bili_digest.cli.commands.gaps import cmd_gaps
 
 
+class _Parser(argparse.ArgumentParser):
+    """参数错误退 1 —— argparse 默认退 2，会和「检查发现 FAIL」撞码
+
+    退出码语义见 cli/exit_codes.py：
+      0 正常 · 1 命令本身没跑成 · 2 检查发现 FAIL · 3 检查发现 WARN
+    2 只有「检查类命令做完了检查、发现有失败」才用；参数打错属于「没跑成」，
+    必须与它分开，否则脚本分不清该重试还是该报警。
+    """
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(1, "%s: error: %s\n" % (self.prog, message))
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         prog="kb", description="B站知识库（通用 schema，可扩展多平台）",
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("--db", default=DEFAULT_DB)
@@ -320,7 +334,7 @@ def main() -> int:
     p.add_argument("--audio", help="用本地音频文件，跳过下载")
     p.add_argument("--hotwords", action="store_true",
                    help="用评论/弹幕里的高频专有名词当前置热词（实测召回 +1~6 个，"
-                        "转写可能慢 20~80%）")
+                        "转写可能慢 20~80%%）")
     p.add_argument("--no-index", action="store_true", help="只写块，不建向量索引")
     p.add_argument("--dry", action="store_true", help="只看时长/估算/依赖，不下载不转写")
     p.set_defaults(fn=cmd_asr)
@@ -389,4 +403,6 @@ def main() -> int:
     sub.add_parser("adapter", help="列出平台适配器").set_defaults(fn=cmd_adapter)
 
     a = ap.parse_args()
-    a.fn(a)
+    # 检查类命令返回语义退出码（0/2/3）；其余命令返回 None → 0。
+    # 返回值必须往上抛，否则 P0 与「一切正常」在脚本眼里是同一个信号。
+    return a.fn(a) or 0

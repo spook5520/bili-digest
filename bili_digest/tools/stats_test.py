@@ -265,23 +265,3 @@ def proportion_ci(k: int, n: int, B: int = 4000, seed: int = 0) -> dict:
     return {"p": round(p, 4), "lo": round(float(lo), 4),
             "hi": round(float(hi), 4), "width": round(float(hi - lo), 4),
             "se": round(se, 4), "n": n, "k": k}
-
-
-def ci_line(k: int, n: int, label: str = "") -> str:
-    """一行式：R@10 70.0% (28/40)  95% CI [55.8%, 84.2%]  宽 28.4pt
-
-    零引用（审计结论）：eval_retrieval 直接调 proportion_ci 自己排版。
-    这是通用的一行式，留给单点脚本用。
-    """
-    d = proportion_ci(k, n)
-    if d["p"] is None:
-        return "  %s n=0" % label
-    return ("  %-24s %5.1f%% (%d/%d)  95%% CI [%.1f%%, %.1f%%]  宽 %.1fpt" % (
-        label, d["p"] * 100, k, n, d["lo"] * 100, d["hi"] * 100, d["width"] * 100))
-
-
-def n_for_width(target_width: float = 0.04, p: float = 0.7) -> int:
-    """要压到给定区间宽度，需要多少样本（正态近似）"""
-    # width = 2 * 1.96 * sqrt(p(1-p)/n)  →  n = (2*1.96)^2 * p(1-p) / width^2
-    n = (2 * 1.96) ** 2 * p * (1 - p) / (target_width ** 2)
-    return int(n) + 1

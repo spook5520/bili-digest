@@ -254,6 +254,24 @@ def run(batch: int, cooldown: int, max_total: int = 0,
     except Exception:
         pass
 
+    # ── 补 plan 没说的一件事：还剩多少额度 ──
+    #
+    # 克制原则：收尾输出越长，人越不看。plan 已经在说「修什么」，
+    # 这里只补它不说的「还能做多少」—— 且只在接近上限时才说。
+    # 阈值 80%：低于此的余量对「下一批还能不能跑」没有决策价值。
+    try:
+        from bili_digest.quality import budget as _bg
+        _u, _l = _bg.usage(con), _bg.limits(con)
+        _tight = [(k, _u.get(k, 0), _l.get(k, 0)) for k in _l
+                  if _l.get(k) and _u.get(k, 0) >= 0.8 * _l[k]]
+        if _tight:
+            _n = dict((k, n) for k, n, _d, _m in _bg.DIMENSIONS)
+            print("  [额度] " + " · ".join("%s %g/%g" % (_n.get(k, k), a, b)
+                                          for k, a, b in _tight)
+                  + "（接近上限；再跑先看 kb budget）")
+    except Exception:
+        pass
+
     # ── 输出决定输入：拿新内容对照「我长期想回答的问题」──
     #
     # 依据库内一期批判「第二大脑」概念的视频的提炼：只把「以后可能有用」的

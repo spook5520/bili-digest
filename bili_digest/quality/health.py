@@ -109,17 +109,13 @@ def snapshot(full: bool = False) -> dict:
     except Exception as e:
         rows["提炼覆盖"] = ("WARN", "-", str(e)[:50])
 
-    # ⑥ 规模与可读性
-    try:
-        items = _q(con, "SELECT COUNT(*) FROM item")
-        blocks = _q(con, "SELECT COUNT(*) FROM content_block")
-        with_sub = _q(con, """SELECT COUNT(DISTINCT item_uid) FROM content_block
-                              WHERE kind IN ('subtitle','subtitle_seg')""")
-        pct = 100.0 * (with_sub or 0) / max(items or 1, 1)
-        rows["规模"] = ("OK", "%d 条目 / %d 块" % (items, blocks),
-                     "有字幕 %.1f%%（%d 条）" % (pct, with_sub or 0))
-    except Exception as e:
-        rows["规模"] = ("WARN", "-", str(e)[:50])
+    # ⑥ 规模与可读性 —— 已删除
+    #
+    # 审计（docs-指标消费审计.md）：这一项零读取点，而它报的三个数
+    # （条目 / 块 / 有字幕条数）在 core_schema.stats() 里各有一个键，
+    # kb stats 还更全（items_with_content / items_empty / by_kind）。
+    # 留着就是同一事实两处实现 —— 正是「单一真相源」禁止的形状。
+    # 要看规模：kb stats。
 
     # ⑦ 抓取失败记录
     #
@@ -204,7 +200,7 @@ def _full_checks() -> dict:
 def render(rows: dict) -> list:
     lines = ["", "  ── 库健康 ─────────────────────────────", ""]
     order = ["索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖",
-             "规模", "抓取失败", "重排缓存", "核心依赖", "B站登录态"]
+             "抓取失败", "索引余量", "重排缓存", "核心依赖", "B站登录态"]
     for k in order:
         if k not in rows:
             continue

@@ -312,7 +312,14 @@ class Chain:
         self._say(f"{bvid} 相关推荐 {len(rel)} 条，新增 {n}")
 
     def by_uploader(self, mid: str, name: str = ""):
-        """UP 投稿列表（可能 -403，需要 wbi 签名）"""
+        """UP 投稿列表（可能 -403，需要 wbi 签名）
+
+        ★ 当前状态（2026-11-01 审计）：**无调用点**。
+          Chain 类本身被 pursue.py 使用，但 pursue 走 keep/related 那几条路径，
+          没用到这个方法。它是完整可用的功能（调 space/wbi/arc/search），
+          只是没接 —— 保留是因为删了要重写，且它记录着「该接口需要 wbi 签名」
+          这条实测结论。要接的话入口在 pursue 的扩库策略里。
+        """
         if not self._spend(f"UP 投稿 {name or mid}"):
             return
         url = (f"https://api.bilibili.com/x/space/wbi/arc/search"

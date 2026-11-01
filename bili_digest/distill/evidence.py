@@ -133,18 +133,6 @@ def gather(con: sqlite3.Connection, uid: str) -> dict:
     return ev
 
 
-def merge_hint(ev: dict, kind_hint: str = None) -> dict:
-    """把上游显式指定的类型并进证据（上游知道得更多时）
-
-    零引用（审计结论）：gather() 自己判型，所以没接。留着是因为
-    「上游知道得更多」的情况确实会出现（例如 import 时已知这是字幕）。
-    """
-    if kind_hint:
-        ev = dict(ev)
-        ev["kind_hint"] = kind_hint
-    return ev
-
-
 def signal_hits(text: str, words: list) -> dict:
     """统计文本里每个信号词的出现次数（供 classify 判分）
 

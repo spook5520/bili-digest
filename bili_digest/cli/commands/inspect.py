@@ -75,9 +75,12 @@ def cmd_health(a) -> None:
     没人做，某个维度坏几周也未必被发现。
     """
     from bili_digest.quality import health as _h
+    from bili_digest.cli import exit_codes as EC
     rows = _h.snapshot(full=getattr(a, "full", False))
     for ln in _h.render(rows):
         print(ln)
+    # 退出码契约：FAIL→2、WARN→3、全 OK→0（语义见 cli/exit_codes.py）
+    return EC.from_rows(rows)
 
 
 def cmd_stats(a) -> None:

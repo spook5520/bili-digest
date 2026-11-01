@@ -182,16 +182,6 @@ def factor_bool(key: str) -> Callable:
     return lambda ctx: 1.0 if ctx.get(key) else 0.0
 
 
-def factor_ratio(num_key: str, den_key: str, cap: float = 1.0) -> Callable:
-    """比值因子：ctx[num]/ctx[den]，封顶 cap"""
-    def f(ctx):
-        d = ctx.get(den_key)
-        if not d:
-            return 0.0
-        return min(float(ctx.get(num_key, 0)) / float(d), cap)
-    return f
-
-
 def factor_log(key: str, scale: float, note: str = "") -> Callable:
     """对数因子：适合「数量」类指标（点赞数、弹幕数）——
     这类指标的量级跨度大，线性映射会让极值主导。

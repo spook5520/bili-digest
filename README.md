@@ -147,7 +147,7 @@ python -m bili_digest search "问题" --audience exclude   # 只要内容本身�
 `--audience` 是观众反应（评论/弹幕）的总开关：默认 block 粒度含、item 粒度排除，
 显式给了就覆盖两边。
 
-**评论不是噪音**（实测 350 条里 68% 有实质内容），但它的条数比字幕段高两个数量级，
+**评论不是噪音**（实测 350 条里 68% 有实质内容，2026-10 抽样），但它的条数比字幕段高两个数量级，
 会霸占 top-10 过半席位。`exclude` 换来的是更高的块级精度，代价是结果多样性略降。
 
 ### 抓取
@@ -178,8 +178,8 @@ python -m bili_digest asr BVxxxxxxxxxx --all     # 整条转（2 小时视频约
 ```
 
 需要 `faster-whisper` + `yt-dlp` + `ffmpeg`（`pip install "bili-digest[asr]"`）。
-实测 16 核 CPU / small / int8 = **2.5x 实时** —— 一条 4 分钟视频约 100 秒转写，
-所以**默认限 30 分钟**，不做批量（全部待转写音频 81.6 小时，CPU 要 32 小时机时）。
+实测 16 核 CPU / small / int8 = **2.6x 实时** —— 一条 4 分钟视频约 100 秒转写，
+所以**默认限 30 分钟**，不做批量（待转写音频 81.6 小时，CPU 约 32 小时机时；2026-11-01 实测，复算：`python -m bili_digest asr --queue`）。
 
 转写产出写进 `subtitle_seg`，与实际字幕切出的段落块同一口径，
 覆盖等级随之从「无字幕」变成「有字幕」，检索立刻能命中。
@@ -306,6 +306,7 @@ kb selfheal                                # 体检发现的问题 → 生成动
 | `kb_highlights` | 弹幕密度曲线，判「在叫好还是争论」 |
 | `kb_popularity` | 按播放/点赞/弹幕排序 |
 | `kb_stats` | 规模与覆盖统计 |
+| `kb_annotate` | 读写「我的思考」批注（省略 text 为只读） |
 
 ## 数据来源
 

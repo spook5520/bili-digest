@@ -192,12 +192,6 @@ def _groups_shared_tag(con) -> dict:
     return groups
 
 
-def _weight_jaccard(topic, a, b):
-    """Jaccard 变体：共同主题数 / 各自主题数的几何均值（对长尾更稳）"""
-    # 由调用方在 build_shared_topic 里提供更精确的实现；这里给个可用默认
-    return 1.0
-
-
 def _item_order(con) -> dict:
     """uid → saved_at（截断优先级用：新近的优先）"""
     return {r["uid"]: (r["saved_at"] or 0)

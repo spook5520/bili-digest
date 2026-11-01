@@ -21,4 +21,8 @@ if not __package__:
 from bili_digest.cli.main import main  # noqa: E402
 
 if __name__ == "__main__":
-    main()
+    # 必须把返回值抛出去 —— 否则检查类命令的 0/2/3 全被吞成 0。
+    # 与 cli/main.py 里丢 `a.fn(a)` 的返回值是同一类洞，只是高了一层：
+    # 一处丢，底下全白做。console_scripts（kb）由 setuptools 包 sys.exit，
+    # 只有 `python -m bili_digest` 这条路要自己写。
+    raise SystemExit(main())

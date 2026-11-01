@@ -86,9 +86,14 @@ def cmd_harvest(a) -> None:
     harvest 查「这个知识库的形状对不对」—— 后者只有产出侧看得见。
     """
     from bili_digest.quality import harvest as _hv
+    from bili_digest.cli import exit_codes as EC
     con = db_of(a)
-    for ln in _hv.render(_hv.gaps(con, thin_topic=a.thin)):
+    gaps = _hv.gaps(con, thin_topic=a.thin)
+    for ln in _hv.render(gaps):
         print(ln)
+    # harvest 只有「有建议 / 没有」两态，没有 FAIL；用 3 而不是 1，
+    # 因为 1 已经被「命令没跑成」占用（见 cli/exit_codes.py）
+    return EC.WARN if gaps else EC.OK
 
 def cmd_bases(a) -> None:
     """生成 Obsidian Bases 视图（表格 + 图谱）

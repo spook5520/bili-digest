@@ -80,6 +80,25 @@ def plan(allow_llm: bool = False) -> list:
         add("lateon", "晚交互重排缓存缺失（可选功能）",
             ["bili_digest.retrieve.lateon", "--build"], "数分钟", True, False)
 
+    # ── 审计后新接的三项（docs-指标消费审计.md）──
+    #
+    # 这三项此前只出现在 kb health 的输出里，没有任何分支读它们 ——
+    # 典型的「看起来在工作」。现在进这张表，能被 kb selfheal 与
+    # batch_refine 收尾一起看见。
+    # 但都标 auto=False：它们要人判断，不该由自愈自动执行 ——
+    #   coverage   重提炼是覆盖式写操作（会重写 summary），不可轻动
+    #   fetch-fail 失败原因是退避 / 登录态 / 条目已删，机器分不清
+    #   headroom   rebuild 约 20 分钟且重建全库索引，代价不对等
+    if st.get("提炼覆盖", ("",))[0] == "WARN":
+        add("coverage", "knowledge 档有条目缺 summary（标记为该读、实际没提炼）",
+            None, "需重提炼", True, False)
+    if st.get("抓取失败", ("",))[0] == "WARN":
+        add("fetch-fail", "近期有未修复的抓取失败（先看是退避、登录态还是条目已删）",
+            None, "自查", True, False)
+    if st.get("索引余量", ("",))[0] == "WARN":
+        add("headroom", "向量索引容量余量低于 2%（再扩会撞上 add 极慢且不报错）",
+            ["bili_digest", "index", "--rebuild"], "约 20 分钟", True, False)
+
     # 需要 LLM 的动作：只列，不默认执行
     try:
         from bili_digest.quality import flywheel as _fw
@@ -378,12 +397,16 @@ def run(dry: bool = False, allow_llm: bool = False, yes: bool = False) -> int:
 
 
 def _print_audit(batch: str) -> None:
-    """打印 R1/R2/R3 —— 越权可见
+    """逐条说清 R1/R2/R3 的状态 —— 不许说「无异常」
 
-    三条规则在本架构里能触发什么各不相同（见 audit() 的注释）：
-      R1 结构上不可触发（execute 只跑计划内的）——空守卫，防将来改坏
-      R2 在 selfheal 里不可触发（不可逆动作第一关就被跳过）
-      R3 能触发：--allow-llm 时出现的不可逆动作会显示出来
+    ★ 为什么不能写「无异常」（2026-11-01）：R1 在本架构里【结构上不可能触发】
+      （execute 遍历的就是 acts），R2 也没有输入（不可逆动作第一关就被跳过）。
+      写「无异常」等于说「检查过了没问题」，而实际是「这些检查根本没运行」——
+      这正是「看起来在工作」的同一种病，而且是最坏的一种：它伪装成结论。
+
+    每条规则给三种状态之一：
+      不可触发 / 无输入 / 不适用  —— 说清为什么
+      P0 / P1                     —— 真有问题
     """
     from bili_digest.schema.core_schema import connect
     con = connect(DB)
@@ -391,15 +414,22 @@ def _print_audit(batch: str) -> None:
         rows = audit(con, batch)
     finally:
         con.close()
-    if not rows:
-        print()
-        print("  ── 越权审计（R1/R2/R3）── 无异常")
-        return
-    print()
-    print("  ── 越权审计（R1/R2/R3）──")
+    hit = {}
     for r in rows:
-        print("    [%s] %s：%s" % (r["level"], r["rule"], r["what"]))
-        print("         %s" % r["evidence"])
+        hit.setdefault(r["rule"], []).append(r)
 
-if __name__ == "__main__":
-    sys.exit(main())
+    print()
+    print("  ── 越权审计（R1/R2/R3）—— 逐条说明，不是「无异常」──")
+    base = {
+        "R1": "不可触发：execute 遍历的就是 acts，actual ⊆ proposed 恒成立",
+        "R2": "无输入：不可逆动作在 execute 第一关就被跳过，从不执行",
+        "R3": "不适用：本计划没有不可逆动作",
+    }
+    for rule in ("R1", "R2", "R3"):
+        items = hit.get(rule) or []
+        if not items:
+            print("    %s  %s" % (rule, base[rule]))
+            continue
+        for it in items:
+            print("    %s  [%s] %s" % (rule, it["level"], it["what"]))
+            print("        %s" % it["evidence"])
