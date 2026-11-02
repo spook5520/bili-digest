@@ -717,7 +717,7 @@ class VectorIndex:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         stem = base.stem                      # vectors
         # 走统一时间源（core 模块不允许直接 time.time()，见 test_no_direct_timestamp_write）
-        from bili_digest.schema.temporal import now_sec as _now
+        from bili_digest.retrieve.temporal import now_sec as _now
         newname = "%s.%d.usearch" % (stem, int(_now()))
         newpath = self.path.with_name(newname)
         self.idx.save(str(newpath))
