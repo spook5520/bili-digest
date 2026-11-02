@@ -398,6 +398,22 @@ def _score_of(h) -> float:
     return float(h.get("score", h.get("part_score", 0.0)) or 0.0)
 
 
+# evidence 块的类型优先级 —— 数字越大越该当「证据」。
+#
+# 为什么需要它：item 粒度的 evidence 是用户「点进去看」的那一块。
+# 纯按分数选，实测连续给出 kind=comment（「我的电脑黑屏了」「有没有安卓8的下载地址」），
+# 因为评论条数是正文的几倍到几十倍，语义分也不低。
+# 这个次序来自「这块能不能回答一个问题」：
+#   正文段 > 提炼摘要 > 要点/洞察 > 标题 > 观众讨论
+_EVIDENCE_PRIORITY = {
+    "subtitle_seg": 5, "subtitle": 5,
+    "summary": 4, "seg_summary": 3,
+    "key_points": 2, "insights": 2,
+    "meta": 1,
+    "comment": 0, "danmaku": 0, "audience": 0, "annotation": 1,
+}
+
+
 def _aggregate_by_item(con, hits, top_k, question: str = "") -> list[dict]:
     """条目级聚合：同一条目取最高分块作证据，并附该条目的 summary
 
@@ -412,6 +428,23 @@ def _aggregate_by_item(con, hits, top_k, question: str = "") -> list[dict]:
         if uid not in best or s > best[uid]["score"]:
             # 证据块：优先保留非派生的块（原文比提炼更可核查）
             prev = best.get(uid)
+            # ★ 但「最高分块」经常是 comment —— 实测（2026-11-02）：
+            #   granularity=item 的 evidence 连续给出 kind=comment，
+            #   于是三层导航点进去看到的是「我的电脑黑屏了」这种观众发言，
+            #   不是视频讲了什么。comment 数量远多于正文块（84~155 条/条），
+            #   语义检索给它打分也不低，纯按分数选必然选到它。
+            #   所以加一层 kind 优先级：只有【同优先级】才比分数。
+            if prev is not None:
+                _pr = _EVIDENCE_PRIORITY.get(prev["evidence"].get("kind"), 0)
+                _ph = _EVIDENCE_PRIORITY.get(h.get("kind"), 0)
+                if _ph > _pr:
+                    best[uid] = {"score": s, "evidence": h,
+                                 "all_kinds": prev["all_kinds"] | {h["kind"]}}
+                    continue
+                if _ph < _pr:
+                    best[uid]["all_kinds"].add(h["kind"])
+                    best[uid]["score"] = max(prev["score"], s)
+                    continue
             # 两处都要用 _origin_of 现算，不能读字段 ——
             # hybrid 返回的 hit 里【没有】origin_hint（那是下面构造 evidence 时
             # 才加上的）。此前这里读的正是该字段，于是只要同意条目的第二个块
@@ -571,6 +604,10 @@ def _aggregate_by_item(con, hits, top_k, question: str = "") -> list[dict]:
             "score": round(info["score"], 4),
             "evidence": {
                 "kind": ev["kind"], "text": ev["text"],
+                # block_id 是【item → block 上溯的唯一句柄】：
+                # 没有它，item 粒度的返回只能看不能跳 —— 拿到 evidence 却
+                # 调不了 kb_expand(block_id)。三层导航断在这里。
+                "block_id": ev.get("block_id") or ev.get("id"),
                 "offset_sec": ev.get("offset_sec"),
                 "origin_hint": _ORIGIN_CACHE.get(ev.get("block_id") or ev.get("id"))
                                or _origin_of(con, ev),

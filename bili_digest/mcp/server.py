@@ -513,6 +513,23 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
                 return _jsonl({"query": query, "granularity": granularity,
                                "count": 0,
                                "note": "未找到相关内容 —— 该主题可能尚未抓取/提炼"})
+            # ★ item / topic 粒度【不能】过 _trim_hits —— 那个函数是为 block 写的：
+            #   它只保留 kind/score/text/time，把 item 粒度的 title/author/duration/
+            #   summary 全部削掉，于是返回 kind=None、text=""，看起来像空壳。
+            #   实测：granularity=item 返回 10 条，每条都是 {item_uid, kind: None, text: ""}。
+            #   三层导航断在「item 给不出内容」这一步，就是这一行造成的。
+            if granularity == "item":
+                # ★ 不要再重新组装（2026-11-02 实测）：
+                #   上面那版重组的字段是 {item_uid,title,author,duration_min,score,
+                #   summary,n_blocks,kinds,saved_at,url} —— 看着齐，但把
+                #   _aggregate_by_item 已经算好的 evidence / matched_kinds /
+                #   n_hits / published_at / coverage 全丢了。
+                #   而 evidence 里现在有 block_id，那是【item → block 唯一的句柄】；
+                #   丢掉它，三层导航就断在这一层（能看标题，跳不到那句话）。
+                #   _aggregate_by_item 返回的本来就是 19 字段的完整结构，原样透传即可。
+                return _jsonl({"query": query, "granularity": "item",
+                               "mode": mode, "count": len(hits),
+                               "hits": hits})
             return _jsonl({"query": query, "granularity": granularity,
                            "mode": mode, "count": len(hits),
                            "hits": _trim_hits(hits)})
