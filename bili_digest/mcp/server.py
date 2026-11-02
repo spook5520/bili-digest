@@ -1191,6 +1191,189 @@ def kb_region(rid: int = 1, limit: int = 20) -> str:
                    "items": out})
 
 
+# ── kb_vet：判一条【库外】视频值不值得入库 ──
+#
+# 为什么需要：kb_discover 只给标题/UP/播放量，**没说这套课讲得好不好**。
+# 用户卡在「看到了，不确定值不值，就放下」——62 次搜索 0 采纳就是这个机制。
+#
+# 三个维度，每个都要说得出理由（不是打黑分）：
+#   a 内容够不够扎实   时长 / 分P数 / 点赞率（对比库内分位）
+#   b 值不值得信       UP 是否已在库 / 评论是否在讨论实质
+#   c 入库代价多大     有字幕且能切成段？无字幕要看时长
+#
+# ★ 代价判据是【三段】不是两段：
+#   有字幕且能切段 → 几分钟；有字幕但切不出段 → 边际（要先修字幕）；
+#   无字幕 → 看时长（<30 分钟可 ASR，>1 小时要掂量）
+#   依据：曾实测「92 分钟字幕因为 from 跳回 0 被合并成 1 块」——
+#   **有字幕 ≠ 字幕能用**。
+
+# 点赞率的库内分位（实测 58 条有 view/like 的条目，2026-11-02）：
+LIKE_P10, LIKE_P25, LIKE_P50, LIKE_P90 = 0.0140, 0.0206, 0.0298, 0.0487
+
+
+def _sub_probe(meta, ck, n_pages: int = 3) -> dict:
+    """探前 n 个分P 的字幕：有没有 · 能不能切成段
+
+    只探前几个 P —— 145 集的课全探要几分钟，而「有没有字幕」看前 3 个就够
+    （同一套课的字幕通常整批有或整批没有）。
+    """
+    from bili_digest.ingest import fetcher as bd
+    pages = (meta.get("pages") or [])[:max(1, n_pages)]
+    tot, bad_order, resets, per_page = 0, 0, 0, []
+    prev_last = None
+    for p in pages:
+        ls = bd._subtitle_of_cid(meta, ck, p.get("cid"))
+        per_page.append(len(ls))
+        tot += len(ls)
+        bad_order += sum(1 for i in range(1, len(ls)) if ls[i]["from"] < ls[i - 1]["from"])
+        if ls and prev_last is not None and ls[0]["from"] < prev_last:
+            resets += 1
+        if ls:
+            prev_last = ls[-1]["from"]
+    ok = tot > 0 and bad_order == 0
+    return {"probed_pages": len(pages), "lines": tot, "per_page": per_page,
+            "in_page_disorder": bad_order, "page_resets": resets,
+            "ok": ok}
+
+
+@server.tool(description="判一条【库外】视频值不值得入库：内容扎不扎实 / 值不值得信 / 代价多大。"
+                         "返回 verdict(值得|边际|不值得) + why[] + cost + compare（与你已有内容的对比）。"
+                         "用在：kb_discover 看到候选之后，不确定要不要花机时抓它。")
+def kb_vet(bvid: str, probe_pages: int = 3) -> str:
+    """
+    Args:
+        bvid: 待评估的 BV 号
+        probe_pages: 探前几个分P的字幕（默认 3；越大越准但越慢）
+    """
+    from bili_digest.ingest import fetcher as bd
+    from bili_digest.ingest import bili_shelf as bs
+    cred = bd.load_credential()
+    ck = bd.cookie_header(cred)
+    meta = bd.fetch_meta(bvid, ck)
+    if not meta:
+        raise ToolError("取不到 %s 的元数据（不存在或已被删）" % bvid)
+
+    dur = int(meta.get("duration") or 0)
+    pages = meta.get("pages") or []
+    view = int(meta.get("view") or 0)
+    like = int(meta.get("like") or 0)
+    rate = (like / view) if view else 0.0
+
+    # ① 探测字幕（决定代价）
+    sub = _sub_probe(meta, ck, probe_pages)
+    has_sub, can_seg = sub["lines"] > 0, sub["ok"]
+
+    # ② 三个维度各自给分与理由
+    why, score = [], 0
+    if dur >= 3600:
+        why.append("时长 %.1f 小时（长课，内容量足）" % (dur / 3600)); score += 2
+    elif dur >= 1800:
+        why.append("时长 %.0f 分钟（中等）" % (dur / 60)); score += 1
+    else:
+        why.append("时长 %.0f 分钟（偏短）" % (dur / 60))
+
+    if len(pages) >= 10:
+        why.append("%d 个分P（系列课，成体系）" % len(pages)); score += 2
+    elif len(pages) >= 3:
+        why.append("%d 个分P" % len(pages)); score += 1
+
+    # ★ 标题特征（知识 vs 娱乐）—— 实测补上的维度（2026-11-02）：
+    #   一条 82 秒、点赞率 12.59% 的「肥鱼不是区！！？YSM免费模型！？」被判「边际」，
+    #   因为它靠高点赞率撑分。但库里 1288 条里 146 条 <60s、482 条 <180s ——
+    #   **「短」不是问题**（用户自己就收短视频），**娱乐才是**。
+    #   所以补的是标题特征，不是时长门槛。
+    GOOD_TITLE = ("教程", "课程", "原理", "精讲", "完整版", "入门", "实战", "详解",
+                  "解析", "指南", "手册", "算法", "系统", "从零", "全解", "说透",
+                  "纪录片", "演讲", "公开课", "第一课", "系列")
+    BAD_TITLE = ("整活", "日常", "vlog", "Vlog", "MV", "电音", "合集", "直播回放",
+                 "整蛊", "搞笑", "鬼畜", "混剪", "跑酷", "大赛", "名场面", "夺舍",
+                 "整点", "不是区", "卧槽", "！！？")
+    ttl = meta.get("title") or ""
+    pos = sum(1 for w in GOOD_TITLE if w in ttl)
+    neg = sum(1 for w in BAD_TITLE if w in ttl)
+    if pos:
+        why.append("标题含 %d 个知识类词（%s）"
+                   % (pos, "、".join(w for w in GOOD_TITLE if w in ttl)[:20]))
+        score += min(pos, 2)
+    if neg:
+        why.append("标题含 %d 个娱乐类词（%s）"
+                   % (neg, "、".join(w for w in BAD_TITLE if w in ttl)[:20]))
+        score -= 2 * min(neg, 2)
+
+    if view and rate >= LIKE_P90:
+        why.append("点赞率 %.2f%%（高于库内 P90=%.2f%%）" % (100 * rate, 100 * LIKE_P90)); score += 2
+    elif view and rate >= LIKE_P50:
+        why.append("点赞率 %.2f%%（高于库内中位 %.2f%%）" % (100 * rate, 100 * LIKE_P50)); score += 1
+    elif view and rate < LIKE_P10:
+        why.append("点赞率 %.2f%%（低于库内 P10=%.2f%%）" % (100 * rate, 100 * LIKE_P10)); score -= 1
+
+    if not has_sub:
+        why.append("★ 前 %d 个分P 都没有字幕 —— 入库要走 ASR" % sub["probed_pages"])
+    elif not can_seg:
+        why.append("★ 有字幕但前 %d 个分P 里有 %d 处时间戳乱序，切段会失败"
+                   % (sub["probed_pages"], sub["in_page_disorder"]))
+    else:
+        why.append("前 %d 个分P 共 %d 行字幕，时间戳单调，能正常切段"
+                   % (sub["probed_pages"], sub["lines"]))
+        score += 1
+
+    # ③ 代价
+    if has_sub and can_seg:
+        cost = {"has_subtitle": True, "asr_hours": 0,
+                "fetch_min": max(1, round(len(pages) * 0.4, 1)),
+                "llm_cny": round(len(pages) * 0.0084, 2)}
+    elif not has_sub:
+        cost = {"has_subtitle": False,
+                "asr_hours": round(dur / 3600 / 19.84, 1),
+                "llm_cny": round(max(1, len(pages)) * 0.0084, 2)}
+    else:
+        cost = {"has_subtitle": True, "segmentable": False, "asr_hours": 0,
+                "note": "有字幕但切不出段，要先修字幕（多P from 重置那类）"}
+
+    # ④ 与库内对比 + 版本识别
+    con = _con()
+    try:
+        up = str(meta.get("owner_mid") or "")
+        n_up = con.execute("SELECT COUNT(*) FROM item WHERE author_uid=?",
+                           (up,)).fetchone()[0]
+        same = con.execute("SELECT COUNT(*) FROM item WHERE title LIKE ?",
+                           ("%" + (meta.get("title") or "")[:8] + "%",)).fetchone()[0]
+        in_lib = con.execute("SELECT uid FROM item WHERE item_id=?", (bvid,)).fetchone()
+    finally:
+        con.close()
+
+    compare = []
+    if n_up:
+        compare.append("这个 UP 你库里已有 %d 条" % n_up)
+    if same:
+        compare.append("标题相近的已有 %d 条" % same)
+    if in_lib:
+        compare.append("★ 这条已经在库里（%s）" % in_lib[0])
+    # 同名多版本：搜一圈看有没有分P更多的
+    try:
+        hits = bs.search_video(cred, (meta.get("title") or "")[:12], 1, bs.Throttle()) or []
+        better = [h for h in hits if h.get("bvid") and h.get("bvid") != bvid]
+        if better:
+            compare.append("B站上还有 %d 个标题相近的版本（可能分P更全）" % len(better))
+    except Exception:
+        pass
+
+    if score >= 4:
+        verdict = "值得"
+    elif score >= 1:
+        verdict = "边际"
+    else:
+        verdict = "不值得"
+
+    return _jsonl({"bvid": bvid, "title": meta.get("title"),
+                   "duration_min": round(dur / 60), "pages": len(pages),
+                   "view": view, "like": like, "like_rate_pct": round(100 * rate, 2),
+                   "verdict": verdict, "score": score, "why": why,
+                   "cost": cost,
+                   "compare": "；".join(compare) or "库里没有相关内容",
+                   "note": "verdict 是三维加权（时长/分P/点赞率/字幕），why 里每条都带实测依据"})
+
+
 def main() -> int:
     # 后台预热：DSH 首次调用工具时若现加载模型会等十几秒
     _warmup()
@@ -1199,3 +1382,197 @@ def main() -> int:
 
 if __name__ == "__main__":
     main()
+
+# ── 阶段 3：把「该接没接」的 5 个接上（2026-11-02） ─────────────────
+#
+# 判据不是「CLI 有就接」，是「对话里会自然说出这句」：
+#   「我该看什么」（weekly）· 「下一步做哪件」（status）· 「我之前想搞清什么」（question）
+#   「这条为什么是 raw 档」（why）· 「哪些结论该复核」（rot）
+# 五个都是纯读（question 的写入走 CLI 的 --add，这里只暴露读）。
+
+
+@server.tool(description="本周该看什么：从没被查过的收藏、没内容的空壳、"
+                         "以及最适合这周做的三条提议。回答「我该看什么 / 这周做什么」。")
+def kb_weekly() -> str:
+    from bili_digest.distill import weekly as _w
+    con = _con()
+    try:
+        data = _w.build(con)
+        return _jsonl({"cold": data.get("cold"), "shells": data.get("shells"),
+                       "themes": data.get("themes"),
+                       "proposals": _w.proposals(data)})
+    finally:
+        con.close()
+
+
+@server.tool(description="整体状态 + 下一步做哪一件：六组指标（覆盖/认识论/预算/一致性/检索/抓取）"
+                         "带 severity 与优先级，每条附 action 与 recheck 命令。"
+                         "回答「整体怎么样 / 下一步做哪件」。")
+def kb_status() -> str:
+    from bili_digest.quality import status as S
+    con = _con()
+    try:
+        return _jsonl(S.as_dict(S.collect(con)))
+    finally:
+        con.close()
+
+
+@server.tool(description="我登记过的长期问题（open_question 表）：status=open 的排在前面。"
+                         "回答「我之前想搞清什么」。只读 —— 登记新问题走 CLI 的 kb question --add。")
+def kb_question(limit: int = 20) -> str:
+    """
+    Args:
+        limit: 最多返回几条
+    """
+    from bili_digest.distill import annotate as _an
+    con = _con()
+    try:
+        _an.ensure_table(con)
+        rows = con.execute(
+            "SELECT id, item_uid, question, how, status, created_at "
+            "FROM open_question ORDER BY (status='open') DESC, id DESC LIMIT ?",
+            (limit,)).fetchall()
+        out = [dict(r) for r in rows]
+        return _jsonl({"count": len(out),
+                       "open": sum(1 for x in out if x.get("status") == "open"),
+                       "questions": out})
+    finally:
+        con.close()
+
+
+@server.tool(description="解释某条为什么是这个分级：因子分解（权重×取值=贡献）+ 关键维度"
+                         "（density/quality/freshness/source/blocks）+ 屏蔽原因。"
+                         "例：为什么这条是 raw 而不是 knowledge。")
+def kb_why(item_uid: str) -> str:
+    """
+    Args:
+        item_uid: 条目 uid 或 BV 号
+    """
+    from bili_digest.quality import lifecycle as lc
+    from bili_digest.paths import bili_uid
+    con = _con()
+    try:
+        uid = item_uid if ":" in item_uid else bili_uid(item_uid)
+        item = con.execute("SELECT * FROM item WHERE uid=?", (uid,)).fetchone()
+        if not item:
+            raise ToolError(f"知识库中没有条目 {item_uid}")
+        d = {k: item[k] for k in item.keys()}
+        try:
+            s = lc.score_from_prefetch(d, lc._prefetch(con), lc.load_blocklist(con))
+        except Exception:
+            s = lc.score_item(con, uid)
+        if not s:
+            raise ToolError(f"条目 {uid} 没有可解释的分级得分")
+        row = con.execute(
+            "SELECT l.tier, i.title FROM item i LEFT JOIN lifecycle l ON l.item_uid=i.uid "
+            "WHERE i.uid=?", (uid,)).fetchone()
+        factors = [{"factor": n, "weight": w, "value": v, "contribution": c}
+                   for n, w, v, c in sorted(s.get("factors") or [], key=lambda x: -abs(x[3]))]
+        dims = {k: s[k] for k in ("density", "quality", "freshness", "source", "cps", "ttl")
+                if k in s}
+        return _jsonl({"uid": uid, "title": (row["title"] if row else "") or "",
+                       "tier": (row["tier"] if row else None),
+                       "score": s.get("score"), "factors": factors, "dims": dims,
+                       "blocked": bool(s.get("blocked")),
+                       "block_reason": s.get("block_reason")})
+    finally:
+        con.close()
+
+
+@server.tool(description="哪些结论该用新资料复核：某条下的结论之后，同主题又出现了 N 条新资料。"
+                         "回答「哪些结论可能过时了」。")
+def kb_rot(days: int = 180, min_newer: int = 2) -> str:
+    """
+    Args:
+        days: 只看多老的结论（天）
+        min_newer: 之后至少几条同主题新资料才算该复核
+    """
+    from bili_digest.distill import rot as _rot
+    con = _con()
+    try:
+        rows = _rot.stale_conclusions(con, days, min_newer)
+        items = []
+        for r in rows[:20]:
+            dd = dict(r) if hasattr(r, "keys") else r
+            items.append({k: dd.get(k) for k in
+                          ("uid", "title", "conclusion", "newer", "topics")})
+        return _jsonl({"days": days, "min_newer": min_newer,
+                       "count": len(rows), "items": items})
+    finally:
+        con.close()
+
+
+@server.tool(description='把一条 B站视频入库（抓内容 -> 切段 -> 提炼 -> 建索引）。'
+                         '**默认不执行**：confirm=False 时只返回将要做什么、大概多久、花多少钱，'
+                         '先看清代价再决定。confirm=True 才真的起后台任务（立刻返回 job_id，不等跑完）。'
+                         '长视频会跑很久，用 kb_task_status 查进度、kb_ingest_cancel 取消。')
+def kb_ingest(bvid: str, confirm: bool = False, refine: bool = True) -> str:
+    """
+    Args:
+        bvid: 视频号（BVxxxxxxxxxx）
+        confirm: 必须显式传 True 才执行；默认 False 只做代价说明
+        refine: 是否顺带提炼（花钱；False 只入库不提炼）
+    """
+    import json as _json
+    from bili_digest.ingest import ingest_job as ij
+    from bili_digest.schema.core_schema import connect
+    from bili_digest.paths import DB
+    bv = bvid.strip()
+    if bv.startswith('bilibili:'):
+        bv = bv.split(':', 1)[1]
+    con = connect(DB)
+    try:
+        row = con.execute('SELECT duration_sec FROM item WHERE item_id=?',
+                          (bv,)).fetchone()
+        n_blk = con.execute(
+            'SELECT COUNT(*) FROM content_block WHERE item_uid=?',
+            ('bilibili:' + bv,)).fetchone()[0]
+    finally:
+        con.close()
+    dur = int((row[0] if row else 0) or 0)
+    if not confirm:
+        mins = dur // 60
+        return _jsonl({
+            'bvid': bv, '已经在库': bool(row), '现有块数': n_blk,
+            '时长分钟': mins,
+            '将执行': (['fetch', 'seg_boundary', 'derive', 'index'] if refine
+                       else ['fetch', 'seg_boundary', 'index']),
+            '预计': {
+                '抓取': '%d 秒 ~ %d 分钟' % (max(10, mins * 6), max(1, mins // 2)),
+                '切段+索引': '1~3 分钟',
+                '提炼': '约 0.0084 元' if refine else '不提炼，0 元',
+                '长视频另计': '超过 30 分钟且无字幕的，ASR 约 3~6 小时机时',
+            },
+            '怎么做': '确认要跑就再调一次，带 confirm=True',
+        })
+    st = ij.start(bv, refine=refine)
+    st['提示'] = '后台已启动，用 kb_task_status 查进度'
+    return _jsonl(st)
+
+
+@server.tool(description='查入库任务进度（kb_ingest 起的后台任务）。'
+                         '给 job_id 查一条；不给则列出最近几条。返回已完成到哪一步 + 日志末尾，'
+                         '用来区分还在跑与卡死了。')
+def kb_task_status(job_id: str = '', tail: int = 12) -> str:
+    """
+    Args:
+        job_id: kb_ingest 返回的任务号；留空列出最近的
+        tail: 日志末尾回显几行
+    """
+    import json as _json
+    from bili_digest.ingest import ingest_job as ij
+    if job_id:
+        return _jsonl(ij.status(job_id, tail=tail))
+    return _jsonl({'最近任务': ij.list_jobs(8)})
+
+
+@server.tool(description='取消一个正在跑的入库任务。已结束的任务原样返回。')
+def kb_ingest_cancel(job_id: str) -> str:
+    """
+    Args:
+        job_id: 任务号
+    """
+    import json as _json
+    from bili_digest.ingest import ingest_job as ij
+    return _jsonl(ij.cancel(job_id))
+

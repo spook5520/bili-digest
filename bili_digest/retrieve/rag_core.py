@@ -623,9 +623,35 @@ class VectorIndex:
             pass
 
     def save(self) -> None:
-        if self.mode == "hnsw":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.idx.save(str(self.path))
+        """保存索引 —— 先写 .tmp 再原子替换
+
+        为什么必须这样改（2026-11-02 实测）：
+            入库一条视频的最后一步是 index，日志显示「已索引 123/123 (1.1s)」
+            然后抛 RuntimeError: Permission denied —— **进度打满，落盘失败**。
+            原因是 usearch 的 save() 直接写目标文件，而 MCP server 等常驻进程
+            持有该文件的映射；两次入库两次都撞，重跑一次才成功（194067 → 194112）。
+
+        直接覆盖的另一个危险：写一半失败会留下**损坏的索引文件**，
+        而「损坏」比「旧」严重得多（旧索引只是少几条，坏索引可能整库检索不了）。
+
+        Windows 上 os.replace 在目标被占用时同样会失败 —— 但那时 .tmp 是完整的，
+        原文件也没动，调用方拿到明确的异常可以重试。这就是这一改的全部价值：
+        **把「可能损坏」变成「要么成功要么原样不动」。**
+        """
+        if self.mode != "hnsw":
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        try:
+            self.idx.save(str(tmp))
+            _os.replace(str(tmp), str(self.path))
+        finally:
+            # 无论成败都清掉临时文件 —— 失败时它没用了，成功时它已经不存在
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except Exception:
+                pass
 
     def compact(self) -> None:
         """整理索引：回收删除留下的空位，减小体积"""
