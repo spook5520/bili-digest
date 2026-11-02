@@ -58,6 +58,7 @@ from bili_digest.cli.commands.budget import cmd_budget
 from bili_digest.cli.commands.status import cmd_status
 from bili_digest.cli.commands.gate import cmd_gate
 from bili_digest.cli.commands.gaps import cmd_gaps
+from bili_digest.cli.commands.clues import cmd_clues
 
 
 class _Parser(argparse.ArgumentParser):
@@ -358,6 +359,13 @@ def main() -> int:
                        help="检索失败信号：零结果 / 重复查询 / 低分（只读 query_log）")
     p.add_argument("--days", type=int, default=30)
     p.set_defaults(fn=cmd_gaps)
+
+    p = sub.add_parser("clues",
+                       help="「我缺什么」：内容里提到但库里没有的 BV（只读，零请求）")
+    p.add_argument("--tier", type=int, default=0, choices=[0, 1, 2, 3],
+                   help="只显示某一层：1=UP主动引用 · 2=提炼时提到 · 3=观众/其它 · 0=全部")
+    p.add_argument("--limit", type=int, default=40)
+    p.set_defaults(fn=cmd_clues)
 
     p = sub.add_parser("gate",
                        help="认识论晋升门：validated / provisional / reject（默认只读）")
