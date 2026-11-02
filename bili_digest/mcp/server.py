@@ -627,13 +627,16 @@ def _jsonl(obj) -> str:
 
 
 # ─────────────────────── 工具 ───────────────────────
-@server.tool(description="检索知识库。默认 hybrid（向量+中文全文+RRF 融合）；"
-                         "mode='partitioned' 时按块间独立度分组（段落/短句/字幕行）"
-                         "各自归一化后融合，更适合话题型查询且能诚实反映「库里没有」。"
-                         "granularity 决定结果粒度：block=哪句话（默认）/ item=哪个视频"
-                         "（自动聚合并附摘要）/ topic=按主题归组。回答「哪个视频讲了 X」"
-                         "用 granularity='item'，回答「哪句话说了 X」用 block。"
-                         "支持时间过滤：since/until 可用 7d / 30d / last_week / 2026-01-01 等形式。")
+@server.tool(description="检索知识库里的【具体片段】，返回几块带出处的原文或摘要。"
+                         "默认 hybrid（向量+中文全文+RRF 融合）；mode='partitioned' 时按块间"
+                         "独立度分组（段落/短句/字幕行）各自归一化后融合，更适合话题型查询"
+                         "且能诚实反映「库里没有」。granularity：block=哪句话（默认）/"
+                         "item=哪个视频（自动聚合并附摘要）/ topic=按主题归组。"
+                         "支持时间过滤：since/until 可用 7d / 30d / last_week / 2026-01-01 等形式。"
+                         "【它不做什么】问「我收藏里关于 X 都讲了什么」「有没有矛盾」「整体如何」"
+                         "这类横向问题，用 kb_synthesize 而不是这里 —— 本工具只会给几条零散块，"
+                         "拼不出整体图景。问「这条视频完整讲了什么」用 kb_item。"
+                         "问「库里缺什么」用 kb_gap 或 kb_clues。")
 def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
               kinds: "str | None" = None, since: "str | None" = None,
               until: "str | None" = None, time_field: str = "saved_at",

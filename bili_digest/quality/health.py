@@ -317,6 +317,33 @@ def snapshot(full: bool = False) -> dict:
     except Exception:
         rows["重排缓存"] = ("WARN", "-", "")
 
+    # ⑨ 缺口线索（第 13 项）—— 「我缺什么」，只报数不打清单
+    #
+    #   为什么放这里而不是做成独立工具：24 个 MCP 工具已经够多，
+    #   而这一项零额外调用（数据全在 content_block 里，一条 SQL + 正则）。
+    #   每次体检顺带报「第 1 层 X 个候选」，不占用户决策带宽；
+    #   真要看清单时再跑 `kb clues`。
+    #
+    #   第 1 层 = UP 在 meta 里主动引用的 BV（原曲/配套课/前置资料），
+    #   实测 523 个不在库的 BV 里第 1 层 130 个，抽 10 个验证约 30% 是真该收的。
+    try:
+        import re as _re2
+        _BV = _re2.compile(r"BV[0-9A-Za-z]{10}")
+        _have = {r[0] for r in con.execute(
+            "SELECT item_id FROM item WHERE platform='bilibili' AND item_id IS NOT NULL")}
+        _tier1 = set()
+        for _uid, _txt in con.execute(
+                "SELECT item_uid, text FROM content_block WHERE kind='meta' AND text LIKE '%BV%'"):
+            for _bv in _BV.findall(_txt or ""):
+                if _bv not in _have:
+                    _tier1.add(_bv)
+        _n = len(_tier1)
+        rows["缺口线索"] = ("OK" if _n else "OK",
+                            "第 1 层 %d 个候选（UP 主动引用、库里没有）" % _n,
+                            "要看清单：kb clues --tier 1" if _n else "")
+    except Exception as _e2:
+        rows["缺口线索"] = ("WARN", "-", str(_e2)[:40])
+
     con.close()
 
     if full:
@@ -462,8 +489,14 @@ def render(rows: dict) -> list:
     lines = ["", "  ── 库健康 ─────────────────────────────", ""]
     # 金丝雀排第一 —— 它是唯一能抓「请求成功但结果空」的检查，
     # 其余都是比对型（库 vs 向量、基线 vs 实际），而空的时候没有东西可比。
+    # ★ 这个 order 是硬编码白名单 —— 新增检查项【必须】同时加进这里，
+    #   否则检查会算、会写进 job_log，但屏幕上永远不显示。
+    #   实测踩到（2026-11-02）：加了「缺口线索」这一项，health 输出里看不到它，
+    #   因为只改了 snapshot() 没改这里。这与「加了字段没接降权」是同一类：
+    #   **一个东西存在，但没接到出口。**
     order = ["金丝雀", "索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖",
-             "空壳", "抓取失败", "索引余量", "重排缓存", "核心依赖", "B站登录态"]
+             "空壳", "抓取失败", "索引余量", "重排缓存", "核心依赖", "B站登录态",
+             "缺口线索"]
     for k in order:
         if k not in rows:
             continue
