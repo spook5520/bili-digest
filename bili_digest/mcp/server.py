@@ -79,6 +79,73 @@ server = MCPServer(
     ),
 )
 
+# ── 调用留痕 ────────────────────────────────────────────────
+# 为什么要有（2026-11-02 一条搜索结论逼出来的）：
+#
+#   「MCP 的 19 个工具没人用」这个判断，我们一直在说，但它【没有证据基础】——
+#   CLI 每次调用写 job_log（view:fetch 147 / view:health 27 / view:search 10 …），
+#   而 MCP 的工具【一条都不写】。所以我们看到的是「零记录」，不是「零调用」。
+#
+#   这两件事完全不同：零记录可能是没人用，也可能是用了但没记。
+#   不分开，就永远在猜，而「砍工具」这种决定建立在猜测上是很危险的。
+#
+# 做法：把 server.tool 包一层，每次调用记一条 job_log（step='mcp:<工具名>'）。
+#   不改 24 个工具的定义，只替换注册函数 —— 漏改的风险为零。
+_tool_calls = {"n": 0}
+
+
+def _log_mcp_call(name: str, ok: bool, ms: float, err: str = "") -> None:
+    try:
+        from bili_digest.schema.core_schema import connect
+        from bili_digest.paths import DB
+        from bili_digest.quality.obs import ensure_table
+        con = connect(DB)
+        try:
+            ensure_table(con)
+            con.execute(
+                "INSERT INTO job_log(ts,scope,step,status,detail) VALUES(?,?,?,?,?)",
+                (__import__("time").time(), "mcp", "mcp:%s" % name,
+                 "ok" if ok else "err",
+                 ("%.1fms" % ms) + ((" " + err[:80]) if err else "")))
+            con.commit()
+        finally:
+            con.close()
+    except Exception:
+        pass          # 观测不得成为工具调用的失败点
+
+
+_orig_tool = server.tool
+
+
+def _logged_tool(*a, **kw):
+    deco = _orig_tool(*a, **kw)
+
+    def wrap(fn):
+        import functools
+        import time as _t
+
+        name = fn.__name__
+
+        @functools.wraps(fn)
+        def inner(*fa, **fk):
+            t0 = _t.time()
+            try:
+                r = fn(*fa, **fk)
+                _log_mcp_call(name, True, (_t.time() - t0) * 1000)
+                return r
+            except Exception as e:
+                _log_mcp_call(name, False, (_t.time() - t0) * 1000,
+                              "%s: %s" % (type(e).__name__, e))
+                raise
+
+        return deco(inner)
+
+    return wrap
+
+
+server.tool = _logged_tool
+
+
 
 def _con() -> sqlite3.Connection:
     con = sqlite3.connect(str(DB))
