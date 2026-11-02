@@ -161,11 +161,24 @@ def filter_items(con, uids: list[str], since=None, until=None,
     ph = ",".join("?" * len(uids))
     sql = f"SELECT uid FROM item WHERE uid IN ({ph})"
     args = list(uids)
+    # ★ 必须显式排除 NULL，不能用 COALESCE(field,0)。
+    #
+    #   实测（2026-11-02）：kb_search("Frida", until="2022-01-01") 返回 5 条，
+    #   而那 5 条的 saved_at 全是 NULL —— 因为 COALESCE(NULL,0)=0，
+    #   0 当然 <= 2022 的时间戳，于是【没记录时间的条目被当成 1970 年的】。
+    #
+    #   而 rag_core:1425 的注释写着「缺值视为不命中（不能用 COALESCE(0)
+    #   否则旧内容会漏）」—— 注释是对的，这个函数是反的。
+    #
+    #   until 尤其危险：它是「上限」，NULL 被当成 0 会被无条件命中；
+    #   since 是「下限」，NULL 变 0 反而被排除（碰巧对）。所以这个 bug
+    #   只在 until 上显形，一直没被发现。
+    sql += f" AND {field} IS NOT NULL"
     if s:
-        sql += f" AND COALESCE({field},0) >= ?"
+        sql += f" AND {field} >= ?"
         args.append(s)
     if u:
-        sql += f" AND COALESCE({field},0) <= ?"
+        sql += f" AND {field} <= ?"
         args.append(u)
     return {r[0] for r in con.execute(sql, args)}
 

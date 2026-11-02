@@ -927,14 +927,65 @@ def suggest_related(con: sqlite3.Connection, item_uid: str,
     #   用 graph.neighbors 而不是自己写 SQL：它已经处理了「空壳邻居」
     #   （一侧没有内容块的条目，实测 28/840 条边会返回这种），自己写会漏。
     from bili_digest.graph import graph as _gp
-    _LABEL = (("same_author", "同一 UP"), ("shared_topic", "共享主题"),
-              ("same_batch", "同批收藏"), ("shared_tag", "同标签"),
-              ("wikilink", "已有双链"))
+    # ★ 去掉 shared_tag 与 same_batch —— 它们是噪音源。
+    #
+    #   实测：从「APP逆向第五课」出发，「同标签」给出的两条是
+    #   「『开源免费』安卓绘画软件」和「GitHub 替代 Motrix 下载软件」——
+    #   完全不相关。因为标签是「效率工具」这类宽类目，几乎什么都沾。
+    #
+    #   而「同批收藏」只说明「同一批抓进来的」，那是抓取时机的巧合，不是关联。
+    #
+    #   保留的三组：语义（最强）> 同一 UP > 共享主题。
+    #   宁可少给两条，也不能让 2/3 的链接是死路 ——
+    #   「相关笔记」占笔记正文 28.5% 篇幅，比「视频说了什么」(21%) 还多。
+    # wikilink 也去掉 —— 它本来就是从标签派生的（见 935 行原注释），
+    # 标签污染会原样传过来：去掉「同标签」后，那两条绘画软件/下载工具
+    # 立刻从「已有双链」这一组冒出来了，证明二者同源。
+    _LABEL = (("same_author", "同一 UP"), ("shared_topic", "共享主题"))
     # 跨组去重：同一条笔记只出现在最强的那个关系里。
     # 否则「同标签」与「已有双链」会列出同一批（wikilink 边本来就是从标签派生的），
     # Obsidian 的 Graph View 里表现为两条线连向同一个节点，看着像重复。
     # _LABEL 的顺序即强弱序：同一 UP > 共享主题 > 同批收藏 > 同标签 > 已有双链。
     _seen = set()
+
+    # ★ 先加「语义相关」—— 它该排第一，因为图谱边不够准。
+    #
+    #   实测（2026-11-02）：从「APP逆向第五课：Frida安装&基础HOOK」出发，
+    #   图谱给出的 4 条出链里有 2 条完全不相关（一个安卓绘画软件、一个下载工具）。
+    #   原因不是代码错，是 `shared_topic` 占了 85% 的边，而主题是粗粒度的 ——
+    #   「知识科普」209 条、「效率工具」200 条，同主题不等于相关。
+    #
+    #   而「相关笔记」这一段占了笔记正文 28.5% 的篇幅，比「这条视频说了什么」(21%) 还多。
+    #   **占篇幅最大的一段，2/3 是死的** —— 那比少给几条链接严重得多。
+    #
+    #   所以先用本篇的标题+要点去检索取 top3，那才是语义最近的。
+    try:
+        from bili_digest.retrieve import rag_core as _rc
+        from bili_digest.paths import VEC as _VEC
+        _q = (row["title"] if "title" in row.keys() else "") or ""
+        if not _q:
+            _r = con.execute("SELECT title FROM item WHERE uid=?", (item_uid,)).fetchone()
+            _q = (_r[0] if _r else "") or ""
+        if _q:
+            _vi = _rc.VectorIndex(str(_VEC), readonly=True)
+            _hits = _rc.hybrid(con, _vi, _q, top_k=8)
+            _picked = []
+            for _h in _hits:
+                _u = _h.get("item_uid") or ""
+                if not _u or _u == item_uid:
+                    continue
+                _pid = _u.split(":")[-1]
+                if _pid in _seen:
+                    continue
+                _seen.add(_pid)
+                _picked.append(link(_h.get("title"), _pid))
+                if len(_picked) >= 3:
+                    break
+            if _picked:
+                out["语义相关"] = _picked
+    except Exception:
+        pass          # 索引不可用时不阻断导出，退回图谱边
+
     for kind, label in _LABEL:
         try:
             nbs = _gp.neighbors(con, item_uid, kinds=[kind], limit=limit)
