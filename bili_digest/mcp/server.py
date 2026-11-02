@@ -374,6 +374,74 @@ def kb_gap(question: str, top_k: int = 10) -> str:
         con.close()
 
 
+@server.tool(description="问一句话，得到一次完整判断 —— 这是唯一该用的检索入口。"
+                         "它做四件事：判够不够（不是给你一堆结果）· 说质量分布 · 给最小可行动作 ·"
+                         "给库外选项并标代价。返回已组装好的结构，可直接转述给人。")
+def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
+    """
+    Args:
+        question: 你的问题（自然语言，可以是「怎么 / 是什么 / 哪个好」）
+        top_k: 看多少条命中来判断
+        with_web: 库里不够时是否顺手搜 B站（默认 false，因为要出网）
+    """
+    from bili_digest.retrieve import rag_core as rc
+    from bili_digest.retrieve.coverage import has_content, intent as _it
+    from bili_digest.retrieve.gap import analyse
+
+    con = _con()
+    try:
+        vi = _get_index()
+        hits = rc.hybrid(con, vi, question, top_k=top_k)
+        hc = has_content(con, question, hits)
+        it = _it(question or "")
+        gp = analyse(con, question, hits, it, hc_no=(hc.get("verdict") == "no"))
+        asm = _assemble(con, question, hits, top=3)
+
+        kinds = {}
+        for h in (hits or []):
+            k = h.get("kind") or "?"
+            kinds[k] = kinds.get(k, 0) + 1
+        step_n = kinds.get("subtitle_seg", 0) + kinds.get("seg_summary", 0)
+        chat_n = kinds.get("comment", 0) + kinds.get("danmaku", 0)
+
+        out = {"question": question, "intent": it,
+               "verdict": hc.get("verdict"), "why": hc.get("why"),
+               "quality": {"有正文的块": step_n, "只有讨论的块": chat_n,
+                           "命中总块": len(hits or []), "块类型分布": kinds},
+               "items": asm["items"], "more_items": asm["more"],
+               "gaps": gp["gaps"]}
+
+        if gp["gaps"]:
+            names = "、".join(g["type"] for g in gp["gaps"])
+            out["next"] = "库里缺「%s」—— 要补就说一声，我用 kb_discover 定向找" % names
+            out["go_search"] = [g["suggest"].replace("{topic}", question)
+                                for g in gp["gaps"]]
+        elif hc.get("verdict") == "yes":
+            out["next"] = "库里够用，直接看上面 %d 条" % len(asm["items"])
+        else:
+            out["next"] = "库里没有这条 —— 要我从 B站找就说一声"
+
+        if with_web and (hc.get("verdict") == "no" or gp["gaps"]):
+            try:
+                from bili_digest.ingest import bili_shelf as _bs
+                cred = _bs.load_credential()
+                th = _bs.Throttle()
+                found = _bs.search_video(cred, question, 1, th) or []
+                known = {x[0] for x in con.execute(
+                    "SELECT item_id FROM item WHERE platform='bilibili'")}
+                out["web"] = [{"bvid": f.get("bvid"), "title": f.get("title"),
+                               "duration": f.get("duration"), "play": f.get("play"),
+                               "in_library": (f.get("bvid") in known)}
+                              for f in found[:5] if f.get("bvid")]
+                out["web_note"] = "B站候选，已标是否在库；要判值不值得入库用 kb_vet"
+            except Exception as e:
+                out["web"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:40])}
+
+        return _jsonl(out)
+    finally:
+        con.close()
+
+
 def _jsonl(obj) -> str:
     """所有工具【正常】返回值的唯一出口（带数据边界声明）
 
