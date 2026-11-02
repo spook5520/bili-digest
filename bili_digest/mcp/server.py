@@ -402,7 +402,7 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
         #   实测反例：「Frida spawn 和 attach 有什么区别」
         #     topic → 「Frida（4 条）」                      ← 范围
         #     item  → 「从零到一 / APP逆向第五课 + 摘要」      ← 选哪个
-        #     block → [annotation]「spawn 模式 hook 不到 onCreate，改用 frida-gadget」
+        #     block → [annotation] 一条人写批注，全库唯一真正回答这个问题的内容
         #             ← 全库唯一真正回答它的内容，还是仅 4 条人写批注之一
         #   **三档各贡献一段不可替代的信息。选一档就丢两类。**
         #
