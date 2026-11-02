@@ -77,6 +77,15 @@ def cmd_health(a) -> None:
     from bili_digest.quality import health as _h
     from bili_digest.cli import exit_codes as EC
     rows = _h.snapshot(full=getattr(a, "full", False))
+    # 把每项写进 job_log —— 让判据有历史（动态超稳的入口，见 health.record 的说明）
+    try:
+        import sqlite3 as _s
+        from bili_digest.paths import DB as _DB
+        _c = _s.connect(str(_DB))
+        _h.record(_c, rows)
+        _c.close()
+    except Exception:
+        pass
     for ln in _h.render(rows):
         print(ln)
     # 退出码契约：FAIL→2、WARN→3、全 OK→0（语义见 cli/exit_codes.py）

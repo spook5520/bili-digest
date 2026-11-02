@@ -335,14 +335,126 @@ def _full_checks() -> dict:
                         "齐全" if not miss else "缺 " + ", ".join(miss), "")
     except Exception as e:
         out["核心依赖"] = ("WARN", "-", str(e)[:50])
+    # ★ 登录态：用探针代替「查字段」—— 这是一阶判据的教科书反例。
+    #
+    #   原来判的是 `cred.get("sessdata")` 非空。而实战根因是【值缺了 SESSDATA= 前缀】：
+    #   字段在、值也在、检查通过、接口全空（每个分P返回空轨，code=0 不报错）。
+    #   那时改的是 http_get 拼 cookie 的地方，**判据本身没动** ——
+    #   于是「有值但不可用」这一类（前缀缺 / 过期 / 格式变 / 需额外字段）全部漏报。
+    #
+    #   改成打一次 nav 接口，并且**三分而不是二分**：
+    #     0     → 已登录
+    #     -101  → 凭证失效或格式错
+    #     其它  → 凭证非空但无法验证（网络/接口异常，不是凭证的问题）
+    #   第三支是关键：把「网络不通」与「凭证错」分开，
+    #   否则网络一断就报登录态失败 —— 那会训练人忽略这个警告。
     try:
         from bili_digest.ingest import fetcher
         cred = fetcher.load_credential()
-        out["B站登录态"] = ("OK" if cred.get("sessdata") else "WARN",
-                        "有 SESSDATA" if cred.get("sessdata") else "缺",
-                        "只要网络请求能过就够，不一定需要登录")
+        if not cred.get("sessdata"):
+            out["B站登录态"] = ("WARN", "缺 SESSDATA", "未配置登录态")
+        else:
+            code = None
+            try:
+                j = fetcher.http_get("https://api.bilibili.com/x/web-interface/nav",
+                                     cred.get("cookie") or cred["sessdata"])
+                code = (j or {}).get("code")
+            except Exception:
+                code = None
+            if code == 0:
+                out["B站登录态"] = ("OK", "nav code=0", "凭证有效（已实际验证）")
+            elif code == -101:
+                out["B站登录态"] = ("FAIL", "nav code=-101",
+                                    "凭证失效或格式错（有值但不可用）")
+            else:
+                out["B站登录态"] = ("WARN", "nav code=%s" % code,
+                                    "凭证非空但无法验证（网络/接口异常，不判凭证错）")
     except Exception as e:
         out["B站登录态"] = ("WARN", "未配置", str(e)[:40])
+    return out
+
+
+def record(con, rows: dict) -> None:
+    """把这次 health 的每一项写进 job_log —— 让判据有历史
+
+    ★ 为什么这是「动态超稳」的入口，而不是又一项检查：
+
+      现在 health 跑完就丢，于是「关键词基线长期 WARN」这件事没人当信号 ——
+      **因为没人知道它红了多久**。差 466 块是 WARN，差 1 块也是 WARN，
+      连着红两周还是 WARN，人就开始忽略它，判据随之失效。
+
+      落盘之后能算三件事：
+        过去 30 天红 28 次  → 阈值错了（该调阈值，不是改数据）
+        过去 30 天红 0 次   → 可能太松（该加严，或确认它真查得出东西）
+        红绿反复横跳        → 判据不稳定（该改形态）
+
+      这才是二阶反馈：**不调节数据，调节判据本身**。
+      而它的前提只有一个 —— 判据的状态得留下来。
+
+    失败不影响 health 本身（观测不得成为失败点）。
+    """
+    try:
+        from bili_digest.retrieve.temporal import now_sec
+        import json as _j
+        ts = now_sec()
+        for name, (st, val, note) in rows.items():
+            con.execute(
+                "INSERT INTO job_log(scope, step, status, detail, ts, actor) "
+                "VALUES(?,?,?,?,?,?)",
+                ("health", "health:" + name,
+                 "fail" if st == "FAIL" else ("warn" if st == "WARN" else "ok"),
+                 _j.dumps({"v": str(val)[:120], "n": str(note)[:120]},
+                          ensure_ascii=False), ts, "health"))
+        con.commit()
+    except Exception:
+        pass
+
+
+# 判据历史的最小样本数。低于它不给结论 —— 一次观察不构成「从没红过」。
+MIN_RUNS = 5
+
+
+def history(con, days: int = 30) -> list:
+    """每个判据过去 N 天红过几次 —— 判据自我修正的前提
+
+    三种模式对应三种处置：
+      红了很多次   → 阈值错了（调阈值，不是改数据）
+      从没红过     → 可能太松（加严，或确认它真查得出东西）
+      红绿反复横跳 → 判据不稳定（改判据形态）
+    """
+    from bili_digest.retrieve.temporal import now_sec
+    cut = now_sec() - days * 86400
+    rows = list(con.execute(
+        "SELECT step, status, COUNT(*) AS n FROM job_log "
+        "WHERE scope='health' AND ts > ? GROUP BY step, status", (cut,)))
+    agg = {}
+    for r in rows:
+        name = (r["step"] or "").replace("health:", "")
+        agg.setdefault(name, {"ok": 0, "warn": 0, "fail": 0})[r["status"]] = r["n"]
+    out = []
+    for name, c in sorted(agg.items()):
+        total = c["ok"] + c["warn"] + c["fail"]
+        bad = c["warn"] + c["fail"]
+        if total == 0:
+            continue
+        ratio = bad / total
+        # 样本不够时不判 —— 刚加落盘时全是「跑 1 次」，
+        # 那时说「从没红过（可能太松）」是拿一次观察当结论，比不判更糟。
+        if total < MIN_RUNS:
+            out.append({"check": name, "runs": total, "warn": c["warn"],
+                        "fail": c["fail"], "bad_ratio": round(ratio, 2),
+                        "hint": "样本不足（%d 次，至少 %d 次才判）" % (total, MIN_RUNS)})
+            continue
+        if ratio >= 0.8:
+            hint = "阈值可能错了（几乎一直红）"
+        elif bad == 0:
+            hint = "从没红过（可能太松）"
+        elif 0.2 <= ratio <= 0.8:
+            hint = "红绿反复（判据可能不稳）"
+        else:
+            hint = ""
+        out.append({"check": name, "runs": total, "warn": c["warn"],
+                    "fail": c["fail"], "bad_ratio": round(ratio, 2), "hint": hint})
     return out
 
 
