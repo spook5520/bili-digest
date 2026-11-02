@@ -1427,14 +1427,26 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
         except Exception:
             _small_ids = []
 
+    # ★ 小类目命中【走 RRF】，不插队。
+    #
+    #   第一版写成「按余弦分插到最前段」—— 那是错的，而且错得有据可查：
+    #   本文件 1163 行自己写着「RRF score = Σ 1/(RRF_K+rank)；两路分数量纲不同，
+    #   只融合排名」。插队等于白白放弃已有的归一机制，还引入一个新量纲（0.62 的余弦
+    #   和一堆 0.03 的 RRF 分摆一起，谁前谁后靠代码插队而不是靠分数）。
+    #
+    #   转成排名贡献后：小类目 top-1 得 1/61 = 0.0164，与向量 top-1 完全同级。
+    #   这是【正确行为】—— 真命中正文段就该同权竞争；反而是插队更激进。
+    #
+    #   顺带三件事自动解决：
+    #     ① 未来多个小类目（danmaku / annotation）直查可直接叠加，不改逻辑
+    #     ② 量纲问题消失（全是 RRF 分）
+    #     ③ 可撤销 —— 权重 w_seg 设 0 即关闭，与其他路一致
+    _w_seg = float(_os.environ.get("KB_SMALL_KIND_W", "1.0"))
+    if _small_ids and _w_seg > 0:
+        for _rank, (_bid, _csim) in enumerate(_small_ids):
+            scores[_bid] = scores.get(_bid, 0.0) + _w_seg / (RRF_K + _rank + 1)
+
     ranked = sorted(scores.items(), key=lambda x: -x[1])[:candidate_k * 2]
-    if _small_ids:
-        _exist = {b for b, _ in ranked}
-        # 小类目命中按自身分数插到最前段 —— 它们的余弦与 RRF 分不同量纲，
-        # 所以不参与排序比较，只保证「进得了池」。
-        _ins = [(b, s) for b, s in _small_ids if b not in _exist]
-        if _ins:
-            ranked = _ins + ranked
     has_time_filter = bool(_tp.time_range(since, until)[0] or _tp.time_range(since, until)[1])
 
     # TAOCP 视角：原实现是「循环内单条 SQL」——
