@@ -285,11 +285,42 @@ def fetch_ats(cred: dict, th) -> list:
     return out
 
 
-def compose_reply(title: str, d: dict) -> str:
+def related_in_library(con, uid: str, limit: int = 3) -> list:
+    """这条视频和库里其它条目的关系 —— 用 topic_member 纯 SQL，不碰向量
+
+    为什么不走 kb_related（它要加载 usearch 索引）：
+      私信回复是秒级的短消息，加载 275MB 索引要 0.4~1.5 秒，不值得；
+      而「同主题」这个信号 topic_member 里本来就有（3996 条成员关系）。
+
+    返回 [(title, 共同主题, 那块视频有没有正文)]，最多 limit 条。
+    """
+    try:
+        rows = con.execute("""
+            SELECT i2.uid, i2.title, t1.topic,
+                   EXISTS(SELECT 1 FROM content_block cb
+                          WHERE cb.item_uid = i2.uid
+                            AND cb.kind IN ('subtitle', 'subtitle_seg')) AS has_text
+            FROM topic_member t1
+            JOIN topic_member t2 ON t2.topic = t1.topic AND t2.item_uid != t1.item_uid
+            JOIN item i2 ON i2.uid = t2.item_uid
+            WHERE t1.item_uid = ?
+            GROUP BY i2.uid
+            ORDER BY has_text DESC, i2.saved_at DESC
+            LIMIT ?""", (uid, limit)).fetchall()
+        return [(r[1], r[2], bool(r[3])) for r in rows]
+    except Exception:
+        return []
+
+
+def compose_reply(title: str, d: dict, related: list = None) -> str:
     """把提炼结果拼成【给人看】的回复
 
     与 kb_mcp 的输出刻意不同：那边是给模型读的 JSON（带数据边界声明），
     这边是给人读的短消息 —— 越干净越好，不带任何给模型看的标记。
+
+    related：同主题的其它条目（来自 related_in_library）。
+      这一段是「别的私信 bot 给不了」的东西 —— 它们只能总结你发的那一条，
+      而这里能说「这条和你收藏里的哪几期是同一个主题、其中哪几期有原话」。
     """
     title = (title or "总结").strip()
     # 标题本身常带【】：再包一层会变成【【…】】。已有就原样用。
@@ -307,6 +338,17 @@ def compose_reply(title: str, d: dict) -> str:
     ins = [i.get("claim") for i in (d.get("insights") or []) if i.get("claim")]
     if ins:
         lines += ["", "洞察：", "· %s" % ins[0]]
+    # ★ 这一段是差异化：库里同主题的还有哪些，其中有没有带原话的
+    #   只列 3 条，且优先列「有正文」的 —— 那才是能真正回答问题的
+    if related:
+        _with_text = [r for r in related if r[2]]
+        lines += ["", "你收藏里同主题的还有："]
+        for t, topic, has_text in related[:3]:
+            mark = "" if has_text else "（无字幕）"
+            lines.append("· %s%s  · %s" % ((t or "")[:26], mark, (topic or "")[:10]))
+        if _with_text:
+            lines.append("  其中 %d 条有原话可引" % len(_with_text))
+
     # 无内容时不留空段（否则会出现「【标题】\n\n— …」这种空档）
     if len(lines) > 1:
         lines.append("")
@@ -350,7 +392,8 @@ def summarize_existing(con, bvid: str) -> tuple:
     if not d.get("summary"):
         return None, "库里这条还没有提炼结果（可以发它的链接让我抓取提炼）"
     row = con.execute("SELECT title FROM item WHERE uid=?", (uid,)).fetchone()
-    return compose_reply(row["title"] if row else bvid, d), ""
+    return compose_reply(row["title"] if row else bvid, d,
+                         related_in_library(con, uid)), ""
 
 
 def summarize(con, bvid: str, th, verbose: bool = True) -> tuple:
@@ -379,7 +422,8 @@ def summarize(con, bvid: str, th, verbose: bool = True) -> tuple:
     if not d.get("summary"):
         return None, "素材不足（可能没有字幕/评论），无法总结"
     row = con.execute("SELECT title FROM item WHERE uid=?", (uid,)).fetchone()
-    return compose_reply(row["title"] if row else bvid, d), ""
+    return compose_reply(row["title"] if row else bvid, d,
+                         related_in_library(con, uid)), ""
 
 
 def ensure_pending_table(con) -> None:
