@@ -405,6 +405,19 @@ def _score_of(h) -> float:
 # 因为评论条数是正文的几倍到几十倍，语义分也不低。
 # 这个次序来自「这块能不能回答一个问题」：
 #   正文段 > 提炼摘要 > 要点/洞察 > 标题 > 观众讨论
+#
+# ★ 这张表和 rag_core.KIND_WEIGHT 是【两张表、两个环节】，不合并、不互相派生。
+#
+#   同一件事（评论该不该降权），两张表答案相反，而且两个意图都对：
+#     KIND_WEIGHT.comment        = 0.85  排序用（连续系数 0.45~1.0）
+#                                问的是「这条评论该不该排进结果」→ 该，它是旁证
+#     _EVIDENCE_PRIORITY.comment = 0     选 evidence 用（序数 0~5）
+#                                问的是「能不能拿它当这期的证据」→ 不能，那是别人说的
+#
+#   为什么不能合并：强行派生 priority = round(kw*5) 会让 comment 变 4、与 summary 同级，
+#   直接破坏上一行那个次序。
+#
+#   **所以改 KIND_WEIGHT 的 0.85 不会影响这里，改这里也不会影响排序。知道对方存在就够了。**
 _EVIDENCE_PRIORITY = {
     "subtitle_seg": 5, "subtitle": 5,
     "summary": 4, "seg_summary": 3,

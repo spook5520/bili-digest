@@ -277,6 +277,36 @@ def build_queries(con, kind: str = "title", limit: int = 40, per_item: int = 1) 
                     piece = (piece + " " + t).strip()
                 if 18 <= len(piece) <= 80:
                     out.append((r["uid"], piece))
+    elif kind == "fragment_derived":
+        # 派生片段档：源是 seg_summary（对原文的概括），不是原文本身。
+        #
+        # ★ 为什么单独一档而不并进 fragment：
+        #   fragment 的硬约束是「查询必须是语料原文」（见
+        #   test_expansion_is_a_literal_slice_of_the_corpus）。seg_summary 是提炼的，
+        #   并进去就破坏那条约束。分档，各守各的边界。
+        #
+        # ★ 为什么需要它（实测 2026-11-02）：
+        #   fragment 档当前只出 1 条 —— 全库只有 4 个真实条目有 subtitle_seg
+        #   （70/37/22/8 段，另有 1 条金丝雀探针），要求「段数≥4 且拼 18~80 字」
+        #   之后只剩 1 条通过；title 档同理只有 5 条。
+        #   **也就是说 fragment/title 两档上的 R@10、CP@10 是在 1~5 条上算的。**
+        #   而 seg_summary 有 196 个条目、实测 194 条能拼出 18~80 字，
+        #   是这个库唯一能把「片段难度」的样本量做到 ~200 的来源。
+        import re as _re
+        for r in con.execute("""SELECT item_uid, text FROM content_block
+                                WHERE kind='seg_summary'"""):
+            parts = [p.strip() for p in _re.split(r"第\d+段：", r["text"] or "")
+                     if p.strip()]
+            if not parts:
+                continue
+            src = parts[1] if len(parts) > 1 else parts[0]
+            acc = ""
+            for t in " ".join(src.split()).split(" "):
+                if len(acc) + len(t) + 1 > 78:
+                    break
+                acc = (acc + " " + t).strip()
+            if 18 <= len(acc) <= 80:
+                out.append((r["item_uid"], acc))
     return out[:limit]
 
 

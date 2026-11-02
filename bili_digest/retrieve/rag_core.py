@@ -285,6 +285,16 @@ SHORT_PENALTY = _CFG["short_penalty"]
 #   全库只有一个地方写数，改值必须走 tools/weights.py（它会留前值与排序指纹）。
 KIND_WEIGHT = dict(_CFG["kind_weight"])
 
+# ★ 这张表有一个「同名不同用」的兄弟：retrieve._EVIDENCE_PRIORITY。
+#
+#   KIND_WEIGHT（这里）        排序用 · 连续系数 0.45~1.0 · comment = 0.85
+#                              问「这条评论该不该排进结果」→ 该，它是旁证
+#   _EVIDENCE_PRIORITY（那边） 选 evidence 用 · 序数 0~5 · comment = 0
+#                              问「能不能拿它当这期的证据」→ 不能，那是别人说的
+#
+#   两张表答案相反，但问的不是同一件事，都成立。
+#   **改这里的 0.85 不会影响 evidence 的选择**，反过来也一样。
+
 # 长查询时对闲聊类块的额外降权（理由见 weights.toml 的 [scoring] 节）
 LONG_QUERY_CHARS = int(_CFG.get("long_query_chars", 15))
 LONG_CHAT_PENALTY = float(_CFG.get("long_chat_penalty", 0.82))
