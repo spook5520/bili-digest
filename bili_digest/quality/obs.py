@@ -75,6 +75,24 @@ def ensure_table(con) -> None:
     con.execute("CREATE INDEX IF NOT EXISTS idx_ql_hits ON query_log(n_hits)")
 
 
+def _verdict_snapshot(con, question: str, hits) -> tuple:
+    """现场算一次「库里够不够」，给 query_log 落库用
+
+    失败返回 (None, None) —— 观测不得成为检索的失败点。
+    """
+    try:
+        from bili_digest.retrieve.coverage import has_content, intent as _it
+        from bili_digest.retrieve.gap import analyse
+        if not hits:
+            return ("no", None)
+        hc = has_content(con, question or "", list(hits))
+        gaps = analyse(con, question or "", list(hits), _it(question or ""))["gaps"]
+        return (hc.get("verdict"),
+                ",".join(g["type"] for g in gaps) if gaps else None)
+    except Exception:
+        return (None, None)
+
+
 def log_query(con, question: str, *, mode: str = None, granularity: str = None,
               n_hits: int = 0, top_uid: str = None, ms: float = 0.0,
               filt: dict = None, hits: list = None, commit: bool = True):
@@ -96,6 +114,16 @@ def log_query(con, question: str, *, mode: str = None, granularity: str = None,
         cols = [r[1] for r in con.execute("PRAGMA table_info(query_log)")]
         if "hits_json" not in cols:
             con.execute("ALTER TABLE query_log ADD COLUMN hits_json TEXT")
+        # ★ 记「够不够」—— 这是「你在找什么 vs 给没给到」的唯一数据源。
+        #
+        #   此前 query_log 只记「问了什么、命中几条」，没记「够不够」。
+        #   于是「62 次搜同一个主题，其中多少次库里根本没有」答不了 ——
+        #   而它恰恰是本项目与同类工具唯一的差异化：
+        #   **别人知道你收藏了什么，只有我们同时知道你在找什么、给没给到。**
+        if "has_content" not in cols:
+            con.execute("ALTER TABLE query_log ADD COLUMN has_content TEXT")
+        if "gap_types" not in cols:
+            con.execute("ALTER TABLE query_log ADD COLUMN gap_types TEXT")
         compact = None
         if hits:
             compact = json.dumps([
@@ -110,12 +138,14 @@ def log_query(con, question: str, *, mode: str = None, granularity: str = None,
                  "text": (h.get("text") or "")[:160]}
                 for i, h in enumerate(hits)
             ], ensure_ascii=False)
+        # 现场算一次「够不够」并落库 —— 调用方不用每次都传，避免漏传。
+        _hc, _gap = _verdict_snapshot(con, question, hits)
         con.execute(
             "INSERT INTO query_log(ts,question,mode,granularity,n_hits,top_uid,ms,filt,"
-            "hits_json) VALUES(?,?,?,?,?,?,?,?,?)",
+            "hits_json,has_content,gap_types) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (now_sec(), question, mode, granularity, n_hits, top_uid,
              round(ms, 1), json.dumps(filt, ensure_ascii=False) if filt else None,
-             compact))
+             compact, _hc, _gap))
         qid = con.execute("SELECT last_insert_rowid()").fetchone()[0]
         if commit:
             con.commit()

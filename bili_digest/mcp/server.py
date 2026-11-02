@@ -532,6 +532,29 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
             if h.get("url"):
                 item["url"] = h["url"]
             out.append(item)
+        # ★ 记 query_log —— MCP 路径此前【完全不记录】，而它是差异化的命根子。
+        #
+        #   为什么这一行最关键：
+        #     CLI 的 search 走 helpers.py → obs.log_query，所以 160 条历史全来自 CLI。
+        #     而 MCP 的 kb_search 一直没有这一句 —— 意味着【走 MCP 搜索一次都不留痕】。
+        #   后果有两层：
+        #     ① kb_pick 的 last_query 拿到的是上一次 CLI 搜的，不是刚搜的
+        #     ② 「你反复找什么」这个数据源在 MCP 路径上是空的
+        #   而本项目与同类工具唯一的差异化就建立在「你搜过什么」上 ——
+        #   别人知道你收藏了什么，只有我们同时知道你在找什么、给没给到。
+        #   不记，就等于把这个差异化让给空白。
+        try:
+            from bili_digest.quality import obs as _obs
+            # hits 必须传原始命中（有 kind/text），不是转换后的 out ——
+            # 否则 _verdict_snapshot 收到 None，一律判 "no"。
+            _obs.log_query(con, query, mode=mode, granularity=granularity,
+                           n_hits=len(out),
+                           top_uid=(out[0]["item_uid"] if out else None),
+                           hits=out,
+                           filt={"since": since, "until": until, "uid": item_uid,
+                                 "kinds": ks, "recency": recency})
+        except Exception:
+            pass
         # ★ 先判「库里到底有没有」，再给结果 —— 顺序是这个工具最重要的地方。
         #
         #   此前 count>0 就等于「查到了」，而实测（2026-11-02）：
