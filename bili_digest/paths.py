@@ -193,9 +193,18 @@ def find_vault() -> str | None:
     #   而项目有 1271 篇写在仓库内的 _vault。
     #   那个 Documents 目录里 84 篇是 2026-10-14 一次试跑的残留 ——
     #   于是「用户以为的 vault」和「探测到的 vault」不是一个。
+    #   判据不是「有 .obsidian」—— 那个只能由 Obsidian 首次打开时生成，
+    #   内容全是 appearance.json / app.json / workspace.json 这类【配置】。
+    #   程序伪造它有三种坏处：伪配置被当真配置读、升级时迁移格式认错、
+    #   而且它根本不表达「这是笔记库」，只表达「有人用 Obsidian 打开过」。
+    #   正确判据：B站/ 子目录存在且非空 —— 这是项目自己能判的。
     _own = Path(__file__).resolve().parent.parent / "_vault"
-    if (_own / ".obsidian").is_dir() or _own.is_dir():
-        return str(_own)
+    _own_items = _own / "B站"
+    try:
+        if _own_items.is_dir() and any(_own_items.iterdir()):
+            return str(_own)
+    except OSError:
+        pass
 
     home = Path.home()
     # 浅扫：只在这些目录的直接子目录里找 .obsidian
