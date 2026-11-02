@@ -314,8 +314,18 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
             _delete_blocks(con, "item_uid=? AND kind IN ('subtitle_seg','subtitle')", (uid,))
         con.commit()
     elif not incremental:
-        # 全量模式才清掉旧段落；增量模式保留已有的（只处理缺的条目）
-        _delete_blocks(con, "kind IN ('subtitle_seg','subtitle')")
+        # ★ 全量模式【只清有原始字幕的条目】，不能清全库。
+        #
+        #   这个 bug 实测踩到（2026-11-02）：
+        #     296 行的保护只防「一条 subtitle 都没有」，一旦【部分】有 subtitle
+        #     就通过保护，然后这里 `kind IN (...)` 把【全库】的 subtitle_seg 删了，
+        #     而后面只能对「有 subtitle 的那些条目」重建 ——
+        #     于是「本来有 seg、但 subtitle 早已被 drop_lines 删掉」的条目，
+        #     seg 被删且重建不出来。实测把 Frida 那批（70/27/42/60 段）全删光了。
+        #
+        #   正确做法：和 uids 分支一样，只删「本次能重建的那些条目」。
+        for uid in all_subs:
+            _delete_blocks(con, "item_uid=? AND kind IN ('subtitle_seg','subtitle')", (uid,))
         con.commit()
     elif drop_lines:
         # 增量模式：只删这些条目的原始字幕行（替代原则）
