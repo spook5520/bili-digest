@@ -325,6 +325,50 @@ def _fit_score(con, question: str, item_uid: str, title: str, text: str) -> floa
     return sum(1 for w in ws if w.lower() in hay) / len(ws)
 
 
+@server.tool(description="库里够不够回答这个问题 —— 判「缺的是哪一类」，并给出该去 B站搜什么。"
+                         "用在：用户问了某件事，你想知道库里的内容足不足，"
+                         "或者想告诉他「你的收藏缺哪一块」。"
+                         "返回 gaps[{type, why, suggest}]，suggest 是可直接传给 kb_discover 的查询词形态。")
+def kb_gap(question: str, top_k: int = 10) -> str:
+    """
+    Args:
+        question: 用户的问题
+        top_k: 看多少条命中来判断（默认 10）
+    """
+    from bili_digest.retrieve import rag_core as rc
+    from bili_digest.retrieve.coverage import has_content, intent, query_terms
+    from bili_digest.retrieve.gap import analyse
+
+    con = _con()
+    try:
+        vi = _get_index()
+        hits = rc.hybrid(con, vi, question, top_k=top_k)
+        hc = has_content(con, question, hits)
+        it = intent(question)
+        r = analyse(con, question, hits, it)
+
+        payload = {
+            "question": question,
+            "intent": it,
+            "has_content": hc["verdict"],
+            "why": hc["why"],
+            "stats": r["stats"],
+            "gaps": r["gaps"],
+        }
+        if r["gaps"]:
+            topic = " ".join(query_terms(question)[:4]) or question
+            payload["go_search"] = [g["suggest"].replace("{topic}", topic)
+                                    for g in r["gaps"]]
+            payload["note"] = "这些是「库里缺的那一类」，不是「库里没有这个」。要补就用 go_search 里的词调 kb_discover。"
+        elif hc["verdict"] == "no":
+            payload["note"] = "库里没有相关内容 —— 可以直接用原问题调 kb_discover"
+        else:
+            payload["note"] = "库里够用，不需要去库外找"
+        return _jsonl(payload)
+    finally:
+        con.close()
+
+
 def _jsonl(obj) -> str:
     """所有工具【正常】返回值的唯一出口（带数据边界声明）
 
