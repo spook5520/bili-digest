@@ -397,6 +397,45 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
         gp = analyse(con, question, hits, it, hc_no=(hc.get("verdict") == "no"))
         asm = _assemble(con, question, hits, top=3)
 
+        # ★ 三档并存，不选一档。
+        #
+        #   实测反例：「Frida spawn 和 attach 有什么区别」
+        #     topic → 「Frida（4 条）」                      ← 范围
+        #     item  → 「从零到一 / APP逆向第五课 + 摘要」      ← 选哪个
+        #     block → [annotation]「spawn 模式 hook 不到 onCreate，改用 frida-gadget」
+        #             ← 全库唯一真正回答它的内容，还是仅 4 条人写批注之一
+        #   **三档各贡献一段不可替代的信息。选一档就丢两类。**
+        #
+        #   而「动态选一档」比固定单档更差：有概率分到 block，
+        #   而 block 档 10/10 的 top1 都不是正文（库里只有 8 条有正文）。
+        #   → 固定多档 > 固定单档 > 动态单档。动态只该调「每档几条」。
+        faceted = {}
+        try:
+            from bili_digest.retrieve import retrieve as _rv
+            for g in ("topic", "item"):
+                try:
+                    _h = _rv.retrieve(con, vi, question, granularity=g, top_k=3)
+                except Exception:
+                    _h = []
+                if g == "topic":
+                    faceted["topic"] = [
+                        {"topic": x.get("topic"), "n_items": x.get("n_items"),
+                         "degraded": not any(i.get("title") for i in (x.get("items") or [])),
+                         "sample_uids": [i.get("item_uid") for i in (x.get("items") or [])[:3]]}
+                        for x in _h]
+                else:
+                    faceted["item"] = [
+                        {"item_uid": x.get("item_uid") or x.get("uid"),
+                         "title": x.get("title"),
+                         "summary": (x.get("summary") or "")[:120]}
+                        for x in _h]
+        except Exception:
+            pass
+        if hits:
+            _k0 = hits[0].get("kind") or ""
+            faceted["block_note"] = (None if _k0 in ("subtitle_seg", "subtitle")
+                                     else "本条只有摘要，无原话")
+
         kinds = {}
         for h in (hits or []):
             k = h.get("kind") or "?"
@@ -409,7 +448,7 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
                "quality": {"有正文的块": step_n, "只有讨论的块": chat_n,
                            "命中总块": len(hits or []), "块类型分布": kinds},
                "items": asm["items"], "more_items": asm["more"],
-               "gaps": gp["gaps"]}
+               "gaps": gp["gaps"], "faceted": faceted}
 
         if gp["gaps"]:
             names = "、".join(g["type"] for g in gp["gaps"])
