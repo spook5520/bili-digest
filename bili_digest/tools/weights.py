@@ -51,7 +51,15 @@ HISTORY = None          # 延迟绑定：paths 在被 import 时才确定 DATA_D
 TOP_K = 10
 KIND_KEYS = ("subtitle", "subtitle_seg", "summary", "key_points", "insights",
              "audience", "growth", "meta", "annotation", "comment", "danmaku")
-SCALAR_KEYS = ("literal_boost", "short_chars", "short_penalty", "cite_bonus")
+# cite_bonus 已移除 —— 它是个「三重断链」：toml 没写这个键、load() 不把它放进 cfg、
+# 但这里声称支持，于是 set cite_bonus=0.2 能跑、能报「测不动」，而那个数字从没生效。
+#
+#   实测：set cite_bonus=0.2 → 查询 243 条 · 排序变化 0 条 · CP@10 0.8710 → 0.8710。
+#   「测不动」不是「这个参数无效」，是「这个参数没接上」。
+#
+#   为什么不补上而是删掉：cite_channel 实测 +1.0pt < 标准误 1.9pt（ADR 0005 已关），
+#   补进去也测不出效果。而删掉能让「set 一个不存在的键」直接报错 —— 那才是真修。
+SCALAR_KEYS = ("literal_boost", "short_chars", "short_penalty")
 
 # 实测区间（2026-11-01 块级审计）。超出区间不阻止改动，只提示 —— 这里的定位是
 # 「守卫提示」，不是「守卫拦截」：拦截会把一个可撤销的操作变成不可撤销的拒绝。
@@ -99,7 +107,7 @@ def _apply_val(key, val):
         rc.KIND_WEIGHT = kw
         return lambda: setattr(rc, "KIND_WEIGHT", saved)
     attr = {"literal_boost": "LITERAL_BOOST", "short_chars": "SHORT_CHARS",
-            "short_penalty": "SHORT_PENALTY", "cite_bonus": "CITE_BONUS"}.get(key)
+            "short_penalty": "SHORT_PENALTY"}.get(key)
     if not attr:
         raise SystemExit(f"未知键 {key}；可用：{', '.join(KIND_KEYS + SCALAR_KEYS)}")
     saved = getattr(rc, attr)

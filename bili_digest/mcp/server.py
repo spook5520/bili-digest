@@ -401,7 +401,7 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
               kinds: "str | None" = None, since: "str | None" = None,
               until: "str | None" = None, time_field: str = "saved_at",
               recency: float = 0.0, mode: str = "hybrid",
-              granularity: str = "block") -> str:
+              granularity: str = "block", kw_weight: float = 0.0) -> str:
     """
     Args:
         query: 检索问题或关键词
@@ -414,6 +414,8 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
         recency: 0~1 的近期加权强度，0 表示不启用
         mode: hybrid（默认，RRF 融合）/ partitioned（分区检索，分更低更可靠）
         granularity: block（哪句话）/ item（哪个视频，聚合+摘要）/ topic（按主题归组）
+        kw_weight: 关键词二部图的融合权重，0=不启用（默认）。依赖 keyword_block 边，
+                   要 0.3~0.7 才有意义；对「术语型查询」有效，对口语长句收益小
     """
     from bili_digest.retrieve import rag_core as rc
     from bili_digest.retrieve import temporal as tp
@@ -490,7 +492,14 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
             return _jsonl(payload)
 
         vi = _get_index()
-        ks = [k.strip() for k in kinds.split(",")] if kinds else None
+        # 接受 str / list / None 三种 —— schema 标的是 str，但客户端可能按 Python
+        # 直觉传 list，而 .split() 在 list 上会 AttributeError 崩掉（实测过）。
+        if not kinds:
+            ks = None
+        elif isinstance(kinds, str):
+            ks = [k.strip() for k in kinds.split(",") if k.strip()]
+        else:
+            ks = [str(k).strip() for k in kinds if str(k).strip()] or None
         # ★ 没显式指定 kinds 时，按疑问类型自动选 —— 只在「怎么做」类上过滤。
         #
         #   实测：问「安卓逆向 hook 怎么实现」时不过滤，前 4 条里有 3 条是
@@ -499,9 +508,15 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
         #   「是什么」类不加限制：实测过滤前后几乎一样，加了只是减少候选。
         # 不做 kind 硬过滤 —— 改在 rag_core 里按疑问类型软加权（见那里的说明）。
         # 硬过滤会误杀：视频本身是教程时，它的 summary 也是步骤型的。
+        # kw_weight 必须往下传 —— 此前这里是断的：
+        #   关键字二部图建了 137 万条边（keyword 66258 × keyword_block 1370059），
+        #   而 hybrid 的 kw_weight 默认 0.0，MCP 这一层不传、CLI 也不传，
+        #   **唯一传值处是评估脚本 eval_retrieval.py:433**。
+        #   于是代码、参数、数据三样都齐，用户路径上就是不生效 —— 最贵的一次空转。
         hits = rc.hybrid(con, vi, query, top_k=top_k, item_filter=item_uid,
                          kinds=ks, since=since, until=until,
-                         time_field=time_field, recency=recency)
+                         time_field=time_field, recency=recency,
+                         kw_weight=kw_weight)
         out = []
         for h in hits:
             item = {"item_uid": h["item_uid"], "kind": h["kind"],

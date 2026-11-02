@@ -55,11 +55,20 @@ def _parse_extras(raw) -> dict:
                 return int(v)
         return None
 
+    # 不再返回 tags —— 它是死字段。
+    #
+    #   实测：1288 条里只有 39 条（3%）的 extras 写过 tags，
+    #   而这里写成 ex.get("tags") or None → 97% 的返回是 null。
+    #
+    #   关键区别：play/like/reply/danmaku 的 None 表示「没这项数据」（数值语义清楚），
+    #   而 tags 的 None 会被读成「这条没有标签」，实际是「没抓过标签」——
+    #   同一个 null 表达了两种意思，调用方分不出来。
+    #
+    #   补抓要 1288 次 B站请求，不值得；留着 null 只会误导。去掉。
     return {"play": _int("play", "view"),
             "like": _int("like"),
             "reply": _int("reply_count", "reply"),
-            "danmaku": _int("danmaku_count", "danmaku"),
-            "tags": ex.get("tags") or None}
+            "danmaku": _int("danmaku_count", "danmaku")}
 
 
 def stats_of(con, uid: str) -> dict:
