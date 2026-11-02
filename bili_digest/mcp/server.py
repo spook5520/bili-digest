@@ -471,15 +471,57 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
                "items": asm["items"], "more_items": asm["more"],
                "gaps": gp["gaps"], "faceted": faceted}
 
-        if gp["gaps"]:
-            names = "、".join(g["type"] for g in gp["gaps"])
-            out["next"] = "库里缺「%s」—— 要补就说一声，我用 kb_discover 定向找" % names
-            out["go_search"] = [g["suggest"].replace("{topic}", question)
-                                for g in gp["gaps"]]
-        elif hc.get("verdict") == "yes":
-            out["next"] = "库里够用，直接看上面 %d 条" % len(asm["items"])
+        # ★ 一句话：状态机选句式，不是模板填空。
+        #
+        #   此前只念了 verdict（词面覆盖率），于是出现致命误判：
+        #     查「哪个视频讲了卡塔兰数」→ verdict=yes → 答「库里够用」
+        #     而 quality 明确写着 {有正文 0, 只有讨论 7} —— **7 条命中全是评论和摘要**
+        #   两个判据各自算对，但输出层只念了一个。
+        #
+        #   四个状态（v=有正文块数, c=只有讨论块数）：
+        #     A  v>=2 且 gaps 空     够
+        #     B  v>=1 且 gaps 非空   薄
+        #     C  v==0 且 c>0         **只有观众提到过**（最重要，之前被误判成 A）
+        #     D  v==0 且 c==0 且 no   没有
+        _v, _c = step_n, chat_n
+        _gaps = gp["gaps"]
+        # ★ verdict=no 优先判「没有」—— 不管命中多少评论。
+        #   实测踩到：查「zzz不存在的东西」时 verdict=no，但候选池里有一堆
+        #   只是碰巧共现的评论，于是 state 落进 mentioned_only，说成
+        #   「只有观众提到过」—— 而它压根不存在，那是错的。
+        if hc.get("verdict") == "no":
+            out["state"] = "absent"
+            out["say"] = ("没有：%d 条命中里没有一条正文 —— 那是「别人提到过」，不是「有人讲过」。"
+                          % (len(hits or [])))
+            out["go_search"] = ["%s 教程" % question]
+        elif _v >= 2 and not _gaps:
+            out["state"] = "enough"
+            out["say"] = "够：%d 条命中里有 %d 条给了正文，直接看上面 %d 条。" % (
+                len(hits or []), _v, len(asm["items"]))
+        elif _v >= 1:
+            _names = "、".join(g["type"] for g in _gaps)
+            out["state"] = "thin"
+            out["say"] = ("薄：%d 条命中里只有 %d 条正文%s，直接看上面 %d 条。"
+                          % (len(hits or []), _v,
+                             ("，缺「%s」" % _names) if _names else "",
+                             len(asm["items"])))
+            if _gaps:
+                out["go_search"] = [g["suggest"].replace("{topic}", question)
+                                    for g in _gaps]
+        elif _c > 0:
+            # ★ 这是最需要修的一格：词面命中但一条正文都没有
+            out["state"] = "mentioned_only"
+            out["say"] = ("只有观众提到过，没有视频讲：%d 条命中里 0 条正文，%d 条是评论与摘要。"
+                          % (len(hits or []), _c))
+            out["go_search"] = ["%s 原理 讲解" % question]
         else:
-            out["next"] = "库里没有这条 —— 要我从 B站找就说一声"
+            out["state"] = "absent"
+            out["say"] = ("没有：%d 条命中里没有一条正文 —— 那是「别人提到过」，不是「有人讲过」。"
+                          % (len(hits or [])))
+            out["go_search"] = ["%s 教程" % question]
+
+        # 位置：必须第一位（此前 next 在最后，用户先看到 verdict 就走了）
+        out["next"] = out.pop("say")
 
         if with_web and (hc.get("verdict") == "no" or gp["gaps"]):
             try:
