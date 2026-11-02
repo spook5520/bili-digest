@@ -1548,11 +1548,54 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     rows_map = {}
     for r in con.execute(
             f"SELECT cb.id,cb.item_uid,cb.kind,cb.offset_sec,cb.text,cb.author,"
-            f"cb.weight,i.title,i.url,i.item_id,i.platform,i.author_name,"
+            f"cb.weight,cb.extras,i.title,i.url,i.item_id,i.platform,i.author_name,"
             f"i.saved_at,i.published_at "
             f"FROM content_block cb JOIN item i ON i.uid=cb.item_uid "
             f"WHERE cb.id IN ({ph})", ranked_ids):
         rows_map[r["id"]] = r
+
+    # ★ 摘要的「定位」降权：evidence_mix=comment 的 summary 乘 0.5。
+    #
+    #   为什么（实测 2026-11-02）：
+    #     886 条 summary 里 807 条（91%）的条目标目【没有任何正文】，
+    #     它们的摘要只能从标题 + 评论 + 弹幕推出来 —— 那不是「视频讲了什么」，
+    #     是「标题声称什么 + 观众在聊什么」。
+    #   模型本身是诚实的：抽 15 条里 5 条明确写着「字幕几乎缺失，实际可提取内容
+    #   主要来自评论区」。**缺的是机读的定位字段，和检索侧的差别对待。**
+    #
+    #   实证代价：这类 summary 被返回过 101 次（占全部命中 6.9%），涉及 34 个条目。
+    #   最刺眼的是「一句话破解安卓软件」（21 秒、无正文）被当成安卓逆向的答案递出 26 次 ——
+    #   而它自己的 summary 里就写着「视频宣称…但实际并未出现具体破解方法」。
+    #
+    #   降权不是删：B 类那句「字幕缺失」是「这条为什么回答不了我的问题」的唯一线索，
+    #   删了用户只会觉得库坏了。所以在排序里压后，而不是从结果里拿掉。
+    #   ★ 范围不只 summary：实测「一句话破解安卓软件」（21 秒、无正文）压完 summary 后，
+    #     它的 key_points 又顶到第 1 —— 同一个病。凡是从评论推出来的衍生块（summary /
+    #     key_points / insights / audience / seg_summary）都该压，判据统一用
+    #     「该条目有没有正文」（条目级，比块级 extras 更可靠也更省事）。
+    _MIX_PENALTY = float(_os.environ.get("KB_SUMMARY_COMMENT_PENALTY", "0.5"))
+    _DERIVED = ("summary", "key_points", "insights", "audience", "seg_summary")
+    if _MIX_PENALTY < 1.0 and rows_map:
+        _no_text_uids = set()
+        try:
+            _uids = list({rows_map[b]["item_uid"] for b in rows_map})
+            _ph2 = ",".join("?" * len(_uids))
+            for _r in con.execute(
+                    "SELECT uid FROM item WHERE uid IN (%s) AND uid NOT IN (" % _ph2 +
+                    "SELECT item_uid FROM content_block WHERE kind IN ('subtitle','subtitle_seg'))",
+                    _uids):
+                _no_text_uids.add(_r[0])
+        except Exception:
+            _no_text_uids = set()
+        if _no_text_uids:
+            _adj = []
+            for _bid, _sc in ranked:
+                _row = rows_map.get(_bid)
+                if (_row is not None and _row["kind"] in _DERIVED
+                        and _row["item_uid"] in _no_text_uids):
+                    _sc = _sc * _MIX_PENALTY
+                _adj.append((_bid, _sc))
+            ranked = sorted(_adj, key=lambda x: -x[1])
 
     # 时间过滤：对涉及的条目一次性判定（原实现逐条查库）
     keep_uids = None
