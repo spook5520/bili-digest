@@ -1232,6 +1232,9 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     # LITERAL_BOOST / SHORT_PENALTY 那两个常量用 monkeypatch 关（见 tools/ablate.py）。
     vec_ids = []
     top_vec_sim = 0.0
+    # qv 必须在分支外初始化：no_vector=True（消融）时下面不会赋值，
+    # 而小类目直查要用它判断「有没有查询向量」。
+    qv = None
     if not no_vector:
         # ★ 查询侧加 BGE 指令 —— 注意：这与官方建议【不一致】，是本库实测的偏差。
         #
@@ -1365,7 +1368,73 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
         return []
 
     toks = fts_tokens(question)
+
+    # ★ 按 kind 配额选候选（RRF 之后、打分之前）—— 这是「小类目淹没」的最小可行修法。
+    #
+    #   为什么必须在这里做（实测 + 文献双重支撑）：
+    #     全库 comment 142141(73.7%) · danmaku 46065(23.9%) · subtitle_seg 138(0.072%)
+    #     k=128 → comment 72 / danmaku 56 / seg 0；k=2000 → 1204/750/seg 0
+    #     **0.072% 先验下，k=2000 时 seg 的期望只有 1.4 条、P(0 条)=24%** ——
+    #     「扩池 15 倍一条没有」不是异常，是常态。
+    #   跨语言印证：LightRAG PR #4210 在 IVFFlat 上测到同一现象
+    #     （0.09% 少数类，20 行只返回 2.1 行）。
+    #
+    #   为什么不是在打分时加权：seg 在【候选池形成时】就已经不在了，
+    #   之后乘任何权重都是对不存在的东西乘。KIND_WEIGHT 就是这个错。
+    #
+    #   为什么不做白化：白化改的是「分数怎么算」，不改变类别比例；
+    #   且要重算 19 万块向量（bge-small 上是一次完整 reindex 的量级）。
+    #
+    # ★ 小类目直查（不是「配额」，配额在这里行不通）。
+    #
+    #   为什么配额不行（踩过）：
+    #     vec_ids 与 fts_ids 各 candidate_k=128 条，去重后 len(scores) 最多 256，
+    #     而配额条件写的是 len(scores) > candidate_k*2 = 256 —— **永远不成立**。
+    #     更根本的是：seg 不在那 128 条向量候选里，配额分不出来。
+    #     实测 k=128→2000 扩池 15 倍，seg 仍 0 条；0.072% 先验下 k=2000 期望只 1.4 条、
+    #     P(0 条)=24%，所以「扩池无效」是常态不是异常。
+    #     跨语言印证：LightRAG PR #4210 在 IVFFlat 上测到同一现象（0.09% 少数类，
+    #     20 行只返回 2.1 行）。文献里的名字是 semantic noise / low-signal data。
+    #
+    #   正确做法：小类目自己去自己的池子里找。
+    #     subtitle_seg 全库只有百来条 —— 全量算余弦的成本可以忽略（<10ms），
+    #     不需要索引、不需要子索引维护、不需要重建。
+    #     大库时再换成专用子索引（usearch HNSW 不支持按元数据过滤，
+    #     「先检索后过滤」等于无效，所以子索引是唯一的分路手段）。
+    #
+    #   开关：KB_SMALL_KIND=0 关闭。默认 "subtitle_seg,subtitle"。
+    _small = _os.environ.get("KB_SMALL_KIND", "subtitle_seg,subtitle")
+    _small_ids = []
+    if _small and qv is not None:
+        try:
+            _ks = [k.strip() for k in _small.split(",") if k.strip()]
+            _ph = ",".join("?" * len(_ks))
+            _rows = list(con.execute(
+                "SELECT block_id FROM vec_state WHERE block_id IN ("
+                "SELECT id FROM content_block WHERE kind IN (%s))" % _ph, _ks))
+            _sids = [r[0] for r in _rows]
+            if _sids and len(_sids) <= 5000:
+                import numpy as _np
+                # usearch 的 Index.get(keys) 直接返回 (n, dim) 的 ndarray ——
+                # 不需要 reconstruct、不需要额外依赖。实测 3 个 key → (3,512)。
+                _vecs = vindex.idx.get(_sids)
+                _q = _np.asarray(qv, dtype=_np.float32).ravel()
+                _m = _np.asarray(_vecs, dtype=_np.float32)
+                # 向量已 L2 归一化（索引用 Cos 度量），点积即余弦
+                _sims = _m @ _q
+                _order = _np.argsort(-_sims)[:max(3, top_k // 2)]
+                _small_ids = [(int(_sids[i]), float(_sims[i])) for i in _order]
+        except Exception:
+            _small_ids = []
+
     ranked = sorted(scores.items(), key=lambda x: -x[1])[:candidate_k * 2]
+    if _small_ids:
+        _exist = {b for b, _ in ranked}
+        # 小类目命中按自身分数插到最前段 —— 它们的余弦与 RRF 分不同量纲，
+        # 所以不参与排序比较，只保证「进得了池」。
+        _ins = [(b, s) for b, s in _small_ids if b not in _exist]
+        if _ins:
+            ranked = _ins + ranked
     has_time_filter = bool(_tp.time_range(since, until)[0] or _tp.time_range(since, until)[1])
 
     # TAOCP 视角：原实现是「循环内单条 SQL」——
