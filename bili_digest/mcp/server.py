@@ -93,14 +93,35 @@ _CACHE: dict = {}
 
 
 def _get_index():
-    if "vi" not in _CACHE:
-        from bili_digest.retrieve import rag_core as rc
-        # readonly=True 走 mmap。这个进程是【常驻】的：
-        # 用 load 会一直占 565 MB，而 mmap 只占 1 MB
-        # （实测 144253 条 / 335 MB 索引，热态下的常驻内存）。
-        # 代价是每次检索多约 4 ms —— 对常驻服务而言，
-        # 省 564 MB 常驻内存比那 4 ms 重要得多。
-        _CACHE["vi"] = rc.VectorIndex(str(paths.VEC), readonly=True)
+    """取向量索引 —— 【不用 mmap】，并且文件变了就重载。
+
+    为什么放弃 mmap（2026-11-02 实测的严重问题）：
+      `Index.view()`（mmap）会【持有文件句柄】，于是写入端 `os.replace` 永远失败：
+        PermissionError [WinError 5]: vectors.usearch.tmp -> vectors.usearch
+      而 MCP 是常驻进程，宿主会不断重启它 —— 杀干净后几秒又被占，
+      三次重试全部失败，索引缺 4759 条（含刚切好的 149 段正文）。
+
+      代价对比：
+        mmap  1 MB 常驻 · 每次检索多 ~4 ms · **写入端永远锁死**
+        load  565 MB 常驻 · 加载慢 0.4 s · **写入端自由**
+      在「索引写不进去」面前，565 MB 不是问题。
+
+    为什么还要 mtime 检查：
+      `load()` 把数据读进内存，写端 replace 后内存里仍是旧数据。
+      所以每次取索引时比一次 mtime，变了就重载 —— 这是「单写者 + 多读者」的
+      最小实现：写端随便写，读端下次用到时自动跟上。
+    """
+    import os as _os2
+    try:
+        _mt = _os2.stat(paths.VEC).st_mtime_ns
+    except OSError:
+        _mt = None
+    _cur = _CACHE.get("vi_mtime")
+    if "vi" in _CACHE and _mt is not None and _cur == _mt:
+        return _CACHE["vi"]
+    from bili_digest.retrieve import rag_core as rc
+    _CACHE["vi"] = rc.VectorIndex(str(paths.VEC), readonly=False)
+    _CACHE["vi_mtime"] = _mt
     return _CACHE["vi"]
 
 

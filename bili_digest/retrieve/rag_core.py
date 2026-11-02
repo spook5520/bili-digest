@@ -469,6 +469,23 @@ class VectorIndex:
             # 查询侧的 expansion_search 是另一回事，那个可即时改（见下方 256 的说明）。
             self.idx = Index(ndim=dim, metric=MetricKind.Cos, dtype=self.sk,
                              connectivity=32)
+            # ★ 版本化文件名 + CURRENT 指针（2026-11-02 实测后改用）。
+            #
+            #   为什么不能用「覆盖同一个文件」（实测 + 文献双重证据）：
+            #     Windows 上 `CreateFileMapping` 打开的文件，在映射解除前
+            #     【不能删除、不能改名】—— Python 的 mmap 不带 FILE_SHARE_DELETE，
+            #     所以 os.replace 到它必失败：
+            #       PermissionError [WinError 5]: vectors.usearch.tmp -> vectors.usearch
+            #     实测：进程 A `view()` 打开后，进程 B 的 os.replace 立刻被拒。
+            #     「先 rename 目标再 rename 新文件」这个 POSIX 绕法在 Windows 上不成立 ——
+            #     rename 的目标本身就被锁，第一步就失败。
+            #   而 DSH 宿主会不断重启 MCP（用 view/mmap），杀进程抢窗口这条路走不通。
+            #
+            #   解法：写入端写【新文件名】，另写一个 10 字节的 CURRENT 指针。
+            #   mmap 的永远是旧代，写端从不碰「正在被映射的文件」。
+            #   CURRENT 是普通小文件，没人 mmap，os.replace 它畅通无阻。
+            #   读端 2 行、写端 3 行、不用停服务。
+            self._resolve_current()
             if self.path.exists():
                 # readonly=True 用 `view`（mmap），否则 `load`（全读进内存）。
                 #
@@ -632,6 +649,37 @@ class VectorIndex:
         except Exception:
             pass
 
+    def _resolve_current(self) -> None:
+        """按 CURRENT 指针解析出实际要打开的那一代文件
+
+        CURRENT 里存的是文件名（如 `vectors.1730650000.usearch`）。
+        没有 CURRENT 或它指向的文件不存在时，退回 `self.path` 本身（兼容旧库）。
+        """
+        cur = self.path.with_name(self.path.stem + ".CURRENT")
+        self._current_ptr = cur
+        try:
+            name = cur.read_text(encoding="utf-8").strip()
+            cand = self.path.with_name(name)
+            if name and cand.exists():
+                self.path = cand
+        except Exception:
+            pass          # 没有指针 = 旧布局，直接用 self.path
+
+    def _bump_current(self, name: str) -> None:
+        """把 CURRENT 指向新的一代 —— 10 字节普通文件，可原子替换"""
+        cur = getattr(self, "_current_ptr", None)
+        if cur is None:
+            return
+        tmp = cur.with_suffix(cur.suffix + ".tmp")
+        try:
+            tmp.write_text(name, encoding="utf-8")
+            _os.replace(str(tmp), str(cur))
+        except Exception:
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+
     def save(self) -> None:
         """保存索引 —— 先写 .tmp 再原子替换
 
@@ -650,18 +698,42 @@ class VectorIndex:
         """
         if self.mode != "hnsw":
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        try:
-            self.idx.save(str(tmp))
-            _os.replace(str(tmp), str(self.path))
-        finally:
-            # 无论成败都清掉临时文件 —— 失败时它没用了，成功时它已经不存在
+        base = getattr(self, "_current_ptr", None)
+        if base is None:
+            # 没有 CURRENT 机制时（不该发生）退回旧行为
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
             try:
-                if tmp.exists():
-                    tmp.unlink()
-            except Exception:
-                pass
+                self.idx.save(str(tmp))
+                _os.replace(str(tmp), str(self.path))
+            finally:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except Exception:
+                    pass
+            return
+
+        # 版本化：写【新文件名】，绝不覆盖正在被 mmap 的那一代
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        stem = base.stem                      # vectors
+        # 走统一时间源（core 模块不允许直接 time.time()，见 test_no_direct_timestamp_write）
+        from bili_digest.schema.temporal import now_sec as _now
+        newname = "%s.%d.usearch" % (stem, int(_now()))
+        newpath = self.path.with_name(newname)
+        self.idx.save(str(newpath))
+        self._bump_current(newname)           # 10 字节指针，原子替换
+        self.path = newpath
+        self._readonly = False
+        # 只留最近 2 代；被 mmap 的旧代删不掉是正常的（Windows），下次再清
+        try:
+            gens = sorted(self.path.parent.glob("%s.*.usearch" % stem))
+            for old in gens[:-2]:
+                try:
+                    old.unlink()
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def compact(self) -> None:
         """整理索引：回收删除留下的空位，减小体积"""
