@@ -61,8 +61,12 @@ SUGGEST = {
 }
 
 
-def analyse(con, question: str, hits: list, intent: str) -> dict:
+def analyse(con, question: str, hits: list, intent: str,
+            hc_no: bool = False, hc_why: str = "") -> dict:
     """判库里缺什么。返回 {gaps: [...], stats: {...}}
+
+    hc_no / hc_why 由调用方从 coverage.has_content 传入 ——
+    不在这里重算：覆盖率是 coverage.py 的单一真相源，重复实现会分叉。
 
     gaps 里每项：{type, why, suggest}
     """
@@ -110,6 +114,20 @@ def analyse(con, question: str, hits: list, intent: str) -> dict:
             "why": "问的是「哪个好 / 有什么区别」，但库里只命中 %d 个条目，没有可对照的两方"
                    % len(by_uid),
             "suggest": SUGGEST["缺对照"],
+        })
+
+    # ★ 一致性修正（2026-11-02 实测发现）：
+    #   「Windows 精简版」has_content=**no** 但 gaps=**[]** —— 两个判据打架。
+    #   原因：coverage 按「实义词命中率」判（1/2 不承载主题），
+    #   而这里「缺内容」按「chat_only 条目占比」判（8/9，不到 100%）→ 不触发。
+    #   调用方看到 has_content=no 却没有任何建议，比判错更糟。
+    #   规则：coverage 说 no → 至少给「缺内容」。
+    if hc_no and not gaps:
+        gaps.append({
+            "type": "缺内容",
+            "why": "词面覆盖率判定不承载主题（%s），而命中的内容块也以评论/标题为主"
+                   % (hc_why or "实义词命中不足"),
+            "suggest": SUGGEST["缺内容"],
         })
 
     thin = [u for u, n in blocks_of.items() if n < THIN_BLOCKS]

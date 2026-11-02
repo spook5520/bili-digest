@@ -201,6 +201,10 @@ def main() -> int:
     p.add_argument("--n", type=int, default=5, help="出几题（默认 5）")
     p.add_argument("--seed", type=int, default=None, help="随机种子（复现同一批题）")
     p.add_argument("--recent", type=int, default=None, help="只从近 N 天的条目出题")
+    # --due / --rate 之前只注册在 quiz.py 自己的 __main__ 里，CLI 漏了这两个，
+    # 而 875 篇笔记的复习段都写着 kb quiz --due —— 照做会报 unrecognized arguments。
+    p.add_argument("--due", action="store_true", help="只出到期的题（按 FSRS due 升序）")
+    p.add_argument("--rate", action="store_true", help="揭晓后四档评分并写入下次到期")
     p.add_argument("--no-wait", action="store_true", help="不逐题停顿，一次全打出来")
     p.set_defaults(fn=cmd_quiz)
     p = sub.add_parser("rot", help="知识腐烂检查：哪些结论该用新资料复核")

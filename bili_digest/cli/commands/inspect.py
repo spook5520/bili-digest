@@ -194,30 +194,26 @@ def cmd_weekly(a) -> None:
 
 
 def cmd_quiz(a) -> None:
-    """从库里出题（quiz.py）—— 主动回忆，治「看了就忘」"""
+    """从库里出题 —— 委托 quiz.main()，不另写一份输出
+
+    这里原来是一份手抄的输出循环（缺 --due / --rate / 到期提示），
+    与 quiz.main() 并存 —— 属同形重复里最隐蔽的一种：
+    两份都能跑，但 CLI 那份少两个参数，而 875 篇笔记里写着 kb quiz --due，
+    跑到 CLI 就报 unrecognized arguments。修法：删弱的那份，参数原样转发。
+    """
     from bili_digest.distill import quiz as _quiz
-    con = db_of(a)
-    try:
-        qs = _quiz.make_quiz(con, a.n, a.seed, a.recent)
-        if not qs:
-            print("  没有可出题的条目（需要 derived.topics）")
-            return
-        print("  共 %d 题。先自己想，再揭晓。" % len(qs))
-        print()
-        for i, q in enumerate(qs, 1):
-            print("  ── 第 %d 题 ─────────────────────────────" % i)
-            print("  主题词: %s" % " / ".join(q["topics"]))
-            if not a.no_wait:
-                try:
-                    input("  想好了按回车揭晓…")
-                except EOFError:
-                    pass
-            print()
-            print("  摘要: %s" % q["answer_summary"][:300])
-            print("  出处: %s《%s》" % (q["uid"].split(":")[-1], q["title"][:40]))
-            print()
-    finally:
-        con.close()
+    argv = ["--db", str(a.db), "--n", str(a.n)]
+    if a.seed is not None:
+        argv += ["--seed", str(a.seed)]
+    if a.recent is not None:
+        argv += ["--recent", str(a.recent)]
+    if getattr(a, "due", False):
+        argv.append("--due")
+    if getattr(a, "rate", False):
+        argv.append("--rate")
+    if a.no_wait:
+        argv.append("--no-wait")
+    _quiz.main(argv)
 
 
 def cmd_rot(a) -> None:

@@ -345,7 +345,12 @@ def kb_gap(question: str, top_k: int = 10) -> str:
         hits = rc.hybrid(con, vi, question, top_k=top_k)
         hc = has_content(con, question, hits)
         it = intent(question)
-        r = analyse(con, question, hits, it)
+        # 把 coverage 的结论传进去 —— 覆盖率是它的单一真相源，
+        # 在 gap 里重算会分叉（实测「Windows 精简版」两套判据打架：
+        # has_content=no 而 gaps=[]）。
+        r = analyse(con, question, hits, it,
+                    hc_no=(hc["verdict"] == "no"),
+                    hc_why=(hc.get("why") or ""))
 
         payload = {
             "question": question,

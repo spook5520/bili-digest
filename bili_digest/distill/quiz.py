@@ -209,13 +209,19 @@ def due_now(con, limit: int = 20, now=None):
     except Exception:
         return []
 
-def main() -> int:
+def main(argv=None) -> int:
+    """唯一的出题实现。CLI 的 cmd_quiz 也走这里 —— 不再另写一份输出。
+
+    argv=None 时按脚本参数跑（python -m bili_digest.distill.quiz --due）；
+    cmd_quiz 传自己的 argv（含 --db），共用同一套参数与输出。
+    """
     import argparse
     from bili_digest import paths as _p
     _p.enable_utf8_stdout()
     from bili_digest.schema.core_schema import connect
     from bili_digest.paths import DB
     ap = argparse.ArgumentParser(description="从库里出题（主动回忆）")
+    ap.add_argument("--db", default=str(DB), help="库路径（默认 paths.DB）")
     ap.add_argument("--n", type=int, default=5)
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--recent", type=int, default=None,
@@ -227,9 +233,9 @@ def main() -> int:
                     help="只出到期的题（按 FSRS due 升序；没有记录的条目不会出现）")
     ap.add_argument("--no-wait", action="store_true",
                     help="不逐题停顿，一次全打出来")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
-    con = connect(DB)
+    con = connect(a.db)
     con.row_factory = __import__("sqlite3").Row
     try:
         if getattr(a, "due", False):
