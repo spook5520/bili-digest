@@ -1405,10 +1405,48 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
         for rank, bid in enumerate(only):
             scores[bid] = 1.0 / (RRF_K + rank + 1)
     else:
+        # ★ 可选：把 kind 权重移到【融合前】。
+        #
+        #   现状是融合后再乘（见下方 1667 行 `kw = KIND_WEIGHT.get(...)`），
+        #   而那样只影响「已进池的块的顺序」—— 进不进池由 candidate_k*2 的
+        #   RRF 截断决定，融合后乘权重对池外的东西毫无作用。
+        #
+        #   这个位置问题被 8 份不同议题的文档撞到（INDEX / 串联与闭环 / 主题元数据检索 /
+        #   参数判定 / 参数检验 / 召回加权证否 / 噪声块文献 / 四组冗余）——
+        #   **八个议题都撞到同一张表，比「同一句话重复八遍」更能说明它是系统性瓶颈。**
+        #
+        #   ★ 默认开启（1.0）—— A/B 证明两个指标同时升、σ 还降：
+        #       融合前 off (0)   nDCG@10 0.8396 · CP@10 0.7360 (σ 0.2617)
+        #       融合前 0.6       nDCG@10 0.8572 · CP@10 0.7539 (σ 0.2465)
+        #       融合前 1.0       nDCG@10 0.8804 · CP@10 0.7861 (σ 0.2192)
+        #     n=80 fragment_derived。**这不是 Recall Trap** —— 那种是「一个升一个崩」
+        #     （小类目直查那次 CP@10 从 0.9060 掉到 0.2599）。这次两个都升、方差还小，
+        #     是真正的改进。设 KB_KIND_PRE_WEIGHT=0 可回到旧行为。
+        _pre_w = float(_os.environ.get("KB_KIND_PRE_WEIGHT", "1.0"))
+        _kmap = {}
+        if _pre_w > 0:
+            _allb = list(set(list(vec_ids) + list(fts_ids)))
+            if _allb:
+                _phk = ",".join("?" * len(_allb))
+                try:
+                    for _r in con.execute(
+                            "SELECT id, kind FROM content_block WHERE id IN (%s)" % _phk,
+                            _allb):
+                        _kmap[_r[0]] = _r[1]
+                except Exception:
+                    _kmap = {}
+
+        def _kw_of(bid):
+            if not _kmap:
+                return 1.0
+            base = KIND_WEIGHT.get(_kmap.get(bid), 1.0)
+            # 只在 0~1 之间做「向 1.0 插值」，避免叠成 0.85*0.85 把评论压死
+            return 1.0 - _pre_w * (1.0 - base)
+
         for rank, bid in enumerate(vec_ids):
-            scores[bid] = scores.get(bid, 0.0) + w_vec / (RRF_K + rank + 1)
+            scores[bid] = scores.get(bid, 0.0) + w_vec * _kw_of(bid) / (RRF_K + rank + 1)
         for rank, bid in enumerate(fts_ids):
-            scores[bid] = scores.get(bid, 0.0) + w_fts / (RRF_K + rank + 1)
+            scores[bid] = scores.get(bid, 0.0) + w_fts * _kw_of(bid) / (RRF_K + rank + 1)
 
     # 关键词二部图路（可选）—— KET-RAG 的 Keyword-RAG
     # 与 FTS 的区别：FTS 返回「包含查询词的块」，二部图还能顺着
