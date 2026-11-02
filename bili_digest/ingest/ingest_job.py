@@ -150,6 +150,38 @@ def status(job_id: str, tail: int = 12) -> dict:
         except Exception:
             pass
     st["log_tail"] = tail_lines
+
+    # ★ 活死判定：进程被杀后 state 会永远停在 {step: X, status: running}，
+    #   而 status() 只是把它读出来 —— 用户看到「running」以为还在跑，其实早死了。
+    #
+    #   实测（2026-11-02）：kb_ingest 提交后 11.6 分钟仍在 index，
+    #   中途 kill 掉进程，state 就永久停在 running，没有任何超时判定。
+    #
+    #   修法：用「日志文件的最后修改时间」当心跳 —— 比 started_at 准，
+    #   因为 started_at 只说明什么时候开始，不说明还活着没有。
+    if st.get("status") == "running":
+        import time as _t
+        last = None
+        try:
+            if p.exists():
+                last = p.stat().st_mtime
+        except Exception:
+            pass
+        if last is None:
+            last = st.get("started_at") or st.get("ts")
+        if isinstance(last, str):
+            try:
+                last = float(last)
+            except Exception:
+                last = None
+        if last:
+            idle = _t.time() - float(last)
+            st["idle_sec"] = round(idle, 1)
+            # 15 分钟没有任何日志变化 = 大概率已死（正常一步最长是 index，且它有进度输出）
+            if idle > 900:
+                st["status"] = "stalled"
+                st["hint"] = ("已 %d 分钟没有日志变化，进程可能已死。"
+                              "可 kb_task_status 确认后重跑，或 kb_ingest_cancel 清理。" % int(idle / 60))
     return st
 
 

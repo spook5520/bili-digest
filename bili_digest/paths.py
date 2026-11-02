@@ -186,6 +186,17 @@ def find_vault() -> str | None:
     if env:
         return env
 
+    # ★ 先看项目自己的 _vault —— 此前它不在候选里，于是「找 vault」的函数
+    #   找不到项目自己写的那个 vault，退到 Documents\Obsidian Vault。
+    #
+    #   实测（2026-11-02）：find_vault() 返回 C:\Users\spook\Documents\Obsidian Vault，
+    #   而项目有 1271 篇写在 D:\prompts\bili-digest\_vault。
+    #   那个 Documents 目录里 84 篇是 2026-10-14 一次试跑的残留 ——
+    #   于是「用户以为的 vault」和「探测到的 vault」不是一个。
+    _own = Path(__file__).resolve().parent.parent / "_vault"
+    if (_own / ".obsidian").is_dir() or _own.is_dir():
+        return str(_own)
+
     home = Path.home()
     # 浅扫：只在这些目录的直接子目录里找 .obsidian
     for root in (home, home / "Documents", home / "文档", home / "Obsidian"):
