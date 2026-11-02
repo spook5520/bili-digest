@@ -1403,7 +1403,22 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     #     「先检索后过滤」等于无效，所以子索引是唯一的分路手段）。
     #
     #   开关：KB_SMALL_KIND=0 关闭。默认 "subtitle_seg,subtitle"。
-    _small = _os.environ.get("KB_SMALL_KIND", "subtitle_seg,subtitle")
+    # ★ 默认关闭 —— 因为 A/B 证明它没有增益。
+    #
+    #   同一 194 条 fragment_derived 查询：
+    #     小类目直查 ON   nDCG@10 0.9220 · CP@10 0.8635  (σ 0.1609)
+    #     关闭            nDCG@10 0.9363 · CP@10 0.8985  (σ 0.1378)
+    #     差 −0.0143 / −0.0350 —— **小于 σ，在噪声里**
+    #
+    #   而它的第一版（按余弦分插到最前段）是灾难：CP@10 0.9060 → 0.2599。
+    #   那正是 Recall Trap（arXiv 2608.14838）的教科书复现：
+    #   「被优化的指标（seg 召回 0→5）升了，整体有效性崩了」。
+    #   改走 RRF 把灾难救回来了（0.2599 → 0.8635），但也就到「不亏」为止。
+    #
+    #   所以：能力保留、默认关闭、要用得显式开（KB_SMALL_KIND=subtitle_seg,subtitle）。
+    #   真要用它的场合是 kb_gap 判出「缺步骤」时 —— 那时 seg 缺失是已知问题，
+    #   收益可解释；平时不开。
+    _small = _os.environ.get("KB_SMALL_KIND", "")
     _small_ids = []
     if _small and qv is not None:
         try:
