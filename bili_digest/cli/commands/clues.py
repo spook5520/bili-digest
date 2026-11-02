@@ -39,6 +39,20 @@ _TIER = {
     "seg_summary": (2, "提炼时提到"),
 }
 
+# 配套标志词 —— 用来从「同 UP 的另一期」里分出「配套课程/前置资料」。
+#
+# 实测代价（2026-11-02，抽 10 个第 1 层候选逐个 fetch 元数据）：
+#   真该收（配套课程 / 原曲）     3 个  30%
+#   看情况（同 UP 另一期，主题相关）5 个  50%
+#   噪音（GB 素材 / 鬼畜）        2 个  20%
+#   **同 UP 占 7/10 = 70%** —— 所以 clues 报的大多不是「外部缺口」，
+#   而是「你收了这个 UP 的一期，没收他的其他期」。
+#
+# 但那 3 个「该收」的恰好也是同 UP 的（入门课引用的配套课），
+# 所以不能一刀砍掉同 UP，要按标志词再分：
+_PAIRED = ("配套", "资料", "上篇", "下篇", "前置", "课程", "完整版",
+           "全集", "字幕版", "中字", "原曲", "本家", "原作", "出处")
+
 
 def cmd_clues(a) -> None:
     from bili_digest.schema.core_schema import connect
@@ -66,6 +80,14 @@ def cmd_clues(a) -> None:
     missing = {bv: v for bv, v in seen.items() if bv not in have}
 
     # 分层
+    # 拿每个「提到它的条目」的标题，判两件事：是不是配套、是不是同 UP
+    titles = {}
+    for r in con.execute("SELECT uid, title, author_name FROM item"):
+        titles[r[0]] = ((r[1] or ""), (r[2] or ""))
+
+    # 库内已有的 UP（用来判「同 UP」）
+    src_authors = {}
+
     tiers = defaultdict(list)
     for bv, pairs in missing.items():
         best = min((_TIER.get(k, (3, "观众/其它"))[0] for _, k in pairs), default=3)
@@ -96,11 +118,20 @@ def cmd_clues(a) -> None:
                      2: "第 2 层 · 提炼时提到", 3: "第 3 层 · 观众/其它（需人工扫，可能推广/灌水）"}[t]
             print("── %s ──" % label)
         kinds = "/".join(sorted({k for _, k in pairs}))
-        print("  %s  %d 个条目提到 · 来源 %s" % (bv, n_items, kinds))
         src_uid = next(iter({u for u, _ in pairs}))
-        sr = con.execute("SELECT title FROM item WHERE uid=?", (src_uid,)).fetchone()
-        if sr and sr[0]:
-            print("      被提到时所在的条目：%s" % sr[0][:40])
+        src_title, src_author = titles.get(src_uid, ("", ""))
+        # 不做自动「配套/同主题」标注 —— 试过，不成立：
+        #   判据本想用「源条目标题里的标志词」（配套/上篇/前置…），
+        #   但源标题本身往往没有这些字（「《春风来》翻唱」引的是原曲，标题里没「原曲」；
+        #   「行为经济学-北大光华」引的是配套课，标题里没「配套」）。
+        #   实测结果：所有候选都被标成「同主题另一期」，等于没分。
+        #   所以改成「直接把源标题给人看」，由人判关系 —— 这比一个错的自动标签有用。
+        print("  %s  %d 个条目提到 · 来源 %s" % (bv, n_items, kinds))
+        if src_title:
+            print("      被提到时所在的条目：%s" % src_title[:44])
+        # 方向提示：源条目的标题若像「教程/入门/指南」，它引的很可能是配套或前置
+        if src_title and any(w in src_title for w in ("教程", "入门", "指南", "第", "系列")):
+            print("      （源是教程类 —— 它引的多半是配套课或前置资料，优先看）")
         print("      要看它是什么：python -m bili_digest fetch %s" % bv)
 
     print()
