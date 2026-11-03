@@ -196,26 +196,34 @@ _TECH_TAG = re.compile(r"^(any_|kb_)|已清理|已修复|串轨|重建")
 def build_frontmatter(item: dict, budget: dict, tags: list[str],
                       collections: list[str], topics: list = None) -> str:
     """生成 YAML frontmatter（键名固定，便于 Dataview 查询）"""
+    # ★ 从 14 字段裁到 7（2026-11-04）。判据不是「字节占比」，是【它服务哪一期】：
+    #
+    #   筛选期（决定读不读这一篇）—— 保留：
+    #     uid（程序主键，回跳库）· title（BLUF 需要的上下文）· duration（判值不值得看）
+    #     author / published / saved（Dataview 按人/时间筛）· topics · collections
+    #
+    #   删掉的 7 个，各有具体理由：
+    #     platform   与 uid 的 "bilibili:" 前缀完全重复
+    #     item_id    是 uid 的后半段，同一事实写两遍
+    #     source     可由 item_id 拼出，且正文元信息行已有 [原视频](url) 链接
+    #     author_uid 极少数场景才按 UP 的 uid 筛（按名字筛更常用）
+    #     coverage / content_chars / word_budget  都是系统内部状态，不参与筛选
+    #       —— 另一路审计的原话：frontmatter 是「预计算的低熵表示」，
+    #          它的价值在【把搜索空间缩小】，内部状态不缩小任何空间。
+    #
+    #   为什么不能删光：BLUF（结论先行）成立的前提是读者知道「这期大概讲什么」，
+    #   而 title + topics 恰好提供那个上下文。没上下文，结论先行「只是个穿了西装的标语」。
     lines = ["---"]
     lines.append(f"uid: {yaml_escape(item['uid'])}")
-    lines.append(f"platform: {yaml_escape(item.get('platform') or '')}")
-    lines.append(f"item_id: {yaml_escape(item.get('item_id') or '')}")
     lines.append(f"title: {yaml_escape(item.get('title') or '')}")
     if item.get("author_name"):
         lines.append(f"author: {yaml_escape(item['author_name'])}")
-    if item.get("author_uid"):
-        lines.append(f"author_uid: {yaml_escape(item['author_uid'])}")
-    if item.get("url"):
-        lines.append(f"source: {yaml_escape(item['url'])}")
     if item.get("published_at"):
         lines.append(f"published: {_iso(item['published_at'])}")
     if item.get("saved_at"):
         lines.append(f"saved: {_iso(item['saved_at'])}")
     if item.get("duration_sec"):
         lines.append(f"duration: {item['duration_sec']}")
-    lines.append(f"coverage: {budget['visual_dependency']['coverage']}")
-    lines.append(f"content_chars: {budget['total_chars']}")
-    lines.append(f"word_budget: [{budget['word_budget'][0]}, {budget['word_budget'][1]}]")
     if collections:
         lines.append("collections:")
         for c in collections:
@@ -488,13 +496,18 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
     if provided.get("summary"):
         plan.append(("摘要", [provided["summary"]], "h2"))
 
-    # 复习段放在摘要之后，但仍在“要点/洞察/证据”之前 ——
-    # 复习的第一步是「先别看细节」，所以它要早于那些给答案的段落。
-    if provided.get("review", True):
-        from bili_digest.output import review_sheet as _rv
-        rl = _rv.build_review_section(ctx, provided)
-        if rl:
-            plan.append(("复习", rl, "h2"))
+    # ★ 复习段移到【文末】（2026-11-04）。
+    #
+    #   原设计是「先别看答案」，所以放在所有给答案的段落之前。
+    #   但实测：quiz_card 0 行 / quiz_log 0 行 —— 自测题生成过 1271 次，答过 0 次。
+    #   而它占的 28~39 行在阅读顺序的第 2 位，把真正的内容挤到了第 65 行之后。
+    #
+    #   更要紧的是逻辑：「复习」按字面意思发生在【读过之后】。
+    #   放在摘要之前，等于让第一次打开的人先被考 —— 而这时他还不知道这视频讲什么，
+    #   无从答起，只能跳过。**跳过一次之后就不会再回来**，这正是 0 次作答的成因。
+    #
+    #   留在文末的好处：读过内容的人，如果还想测自己，往下划就能看到；
+    #   不想测的人（绝大多数）不会被它挡住。这是个【零成本改顺序】，内容一字不改。
 
     if provided.get("topics"):
         # 有 MOC 的主题写成双链 [[主题]]，没有的保持 hashtag。
@@ -616,6 +629,13 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
         if lines:
             plan.append(("相关笔记", lines, "h2"))
 
+    # 复习段追加在最后（理由见上）
+    if provided.get("review", True):
+        from bili_digest.output import review_sheet as _rv
+        rl = _rv.build_review_section(ctx, provided)
+        if rl:
+            plan.append(("复习", rl, "h2"))
+
     return plan
 
 
@@ -681,9 +701,6 @@ def _render_note(ctx: dict, budget: dict, provided: dict,
     L = [fm, "", f"# {ctx['item'].get('title') or '未命名'}"]
 
     vd = budget["visual_dependency"]
-    if vd["coverage"] == "sparse":
-        L += ["", CALLOUT_SPARSE.format(
-            cps=vd["chars_per_sec"]).rstrip()]
 
     for title, lines, level in plan:
         if level == "h2":
@@ -721,8 +738,13 @@ def _render_note(ctx: dict, budget: dict, provided: dict,
     # 处理记录：真·末尾（在我的思考之后、验收指标之前）。
     # 放这里而不是 plan 里 —— plan 的段都排在「我的思考」之前，
     # 而它是台账，不该插在正文与人的批注之间。
-    if ctx.get("proc_lines"):
-        L += [""] + ctx["proc_lines"]
+    # ★ 「处理记录」不再写进笔记（2026-11-04）。
+    #   判据：把这个字段的值抄到另一台机器上，它还有意义吗？
+    #     「模型：deepseek-chat / 提炼于：2026-10-31 / 规模：评论 303 · 摘要 1」
+    #     —— 换模型、换时间、换库，这三行全是废信息。它是【签发时的系统状态】，
+    #     不是【这条视频的事实】。
+    #   而它需要的用途（排查「这条为什么这么总结」）查 job_log 就有，不必写进给人看的文件。
+    #   它属于「写下那一刻就结束」的一类，跟页脚预算同性质。
 
     # 写后验收指标（对齐 bili-note 的 score 环节）
     # 块锚点用法：一行说明，放在页脚。读者看到行尾 ^b221306 需要知道它能跳。
@@ -731,10 +753,19 @@ def _render_note(ctx: dict, budget: dict, provided: dict,
         L.append("*行尾的 %s^b<id>%s 是块锚点：用 %s[[本笔记名#^b<id>]]%s 可从别处跳回这一行；"
                  "它与检索返回的 block id 是同一个地址。*" % (_q2, _q2, _q2, _q2))
         L.append("")
+    # ★ 覆盖度声明挪到文末（2026-11-04）。它原来是紧跟标题的第一屏内容：
+    #   读者点开笔记的第一眼是「本视频字幕密度偏低…核心信息可能位于画面」——
+    #   也就是说，他还不知道这视频讲什么，就先被告知「这份笔记不可靠」。
+    #   而这是【限定】，不是【内容】：限定应在读者读完内容之后出现，
+    #   用来校准他的信任程度，而不是拦在门口劝退。
+    #   位置对「帮他理解」的贡献是零，对「劝退」的贡献是满分 —— 所以挪到文末。
     L += ["", "---", ""]
-    L.append(f"*笔记预算 {budget['word_budget'][0]}~{budget['word_budget'][1]} 字"
-             f"（时长 {budget['duration_sec']}s，原文 {budget['total_chars']} 字，"
-             f"目标压缩比 {budget['compression_target']}:1）*")
+    if vd["coverage"] == "sparse":
+        L += [CALLOUT_SPARSE.format(cps=vd["chars_per_sec"]).rstrip(), ""]
+    # ★ 「笔记预算」不再写进笔记（2026-11-04）。
+    #   「笔记预算 200~750 字（时长 237s，原文 11133 字，目标压缩比 15:1）」
+    #   —— 读者不关心这篇笔记的预算是多少字；而作者要校准时，job_log 里有原始数字。
+    #   它是本轮审计里唯一一个「写给人看但完全是给作者看」的字段。
     if vd["warnings"]:
         L.append(f"*覆盖度 {vd['coverage']}：{'；'.join(vd['warnings'])}*")
     if archive_dir:
