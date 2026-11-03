@@ -138,7 +138,7 @@ def gather(con, tier: str = "knowledge", topic: str = None,
         # ★ 英文词要按【词边界】匹配，不能直接子串。
         #
         # 实测踩到（2026-11-04）：--topic RAG 把《辐射3》那条也选了进来 ——
-        # 因为它的 summary 里写着「UP主 _BADRAGE_ 搬运并翻译」，
+        # 因为它的 summary 里写着某 UP 主的名字（含 "rag" 三个字母），
         # 而 "rag" 是 "_badrage_" 的子串。
         # 中文没有词边界问题（「Frida」不会出现在「Fridays」里也不影响），
         # 但英文缩写一律会被更长的英文单词吞掉。

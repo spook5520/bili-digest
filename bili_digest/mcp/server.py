@@ -669,7 +669,7 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
         #     ① kb_ask 没有「横向问题」这个分支 —— 24 个工具靠描述区分，而 kb_search
         #        第一句是「检索知识库」，听起来什么都能答。
         #     ② kb_synthesize 本身有个 bug：topic 用子串匹配，
-        #        「RAG」命中了 summary 里的「_BADRAGE_」—— 返回《辐射3》核弹落点。
+        #        「RAG」命中了某 UP 主名字里的 "rag" 三字母 —— 返回了一条完全无关的视频。
         #        代码注释写的是「按词匹配，不是把整个 topic 当子串」，注释说一套代码做另一套。
         #        （已修：纯 ASCII 词用词边界，中文仍用子串。）
         try:

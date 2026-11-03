@@ -136,3 +136,10 @@ _subtitle_body.jsonl
 
 # 索引指针是运行状态，每次重建都变（同「不给生成文件写时间戳」的理由）
 vectors.CURRENT
+
+# 探针产物（本地跑 subtitle 探测时生成，含真实 BV 号）
+_subtitle_probe.jsonl
+_subtitle_body.jsonl
+
+# 临时下载的论文
+_f*.pdf
