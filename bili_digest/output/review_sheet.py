@@ -399,7 +399,7 @@ def _anchors(ctx: dict, provided: dict, limit: int = 4, min_len: int = 10) -> li
             if len(q) < min_len or q in seen:
                 continue
             # ★ 去掉所有换行与连续空白。
-            #   实测（BV1BXZkBFEA8）：一条 quote 里带换行，`> - ` 的前缀只覆盖第一行，
+            #   实测（BVxxxxxxxxxx）：一条 quote 里带换行，`> - ` 的前缀只覆盖第一行，
             #   后面几行变成裸文本漂在 callout 外面 —— 在 Obsidian 里渲染成
             #   「折叠块 + 外面一段没人认领的文字」，看起来像数据坏了。
             import re as _re_q
