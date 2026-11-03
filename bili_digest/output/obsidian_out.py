@@ -243,6 +243,15 @@ def build_frontmatter(item: dict, budget: dict, tags: list[str],
             lines.append(f"  - {yaml_escape(c)}")
     # 主题单列一个字段：正文里的 #标签 虽然 Obsidian 认，但不进 properties，
     # Dataview 查 tags 时看不到它。要能按主题查询，必须写进 frontmatter。
+    # ★ tags 压成一行（2026-11-04）。实测：1282 篇里 frontmatter 中位 20 行、最大 33，
+    #   而 topics（5 项）+ tags（10 项）两个数组就占 15 行 —— 摘要被推到第 25~40 行。
+    #
+    #   而 tags 是【UP 在平台上打的】，平台做过收敛（去重 974 个），
+    #   它的用途是「这条视频在 B站属于什么分类」，不需要人一条条看。
+    #   topics 才是导航入口（MOC 的依据）。
+    #   → tags 降级成一行字符串，省 10 行；topics 保持数组（它要能被 Dataview 查）。
+    if tags:
+        lines.append("tags: " + yaml_escape(" ".join(tags)))
     if topics:
         lines.append("topics:" + "".join(
             "\n  - " + yaml_escape(t) for t in topics))
@@ -273,10 +282,6 @@ def build_frontmatter(item: dict, budget: dict, tags: list[str],
             lines.append(f"gen_refs: {yaml_escape(prov['where'])}")
         if prov.get("evidence_basis"):
             lines.append(f"evidence_basis: {yaml_escape(prov['evidence_basis'])}")
-    if tags:
-        lines.append("tags:")
-        for t in tags:
-            lines.append(f"  - {yaml_escape(t)}")
     lines.append("---")
     return "\n".join(lines)
 
