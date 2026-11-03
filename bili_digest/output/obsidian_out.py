@@ -271,6 +271,8 @@ def build_frontmatter(item: dict, budget: dict, tags: list[str],
             lines.append(f"gen_tx_ratio: {prov['outcome']}")
         if prov.get("where"):
             lines.append(f"gen_refs: {yaml_escape(prov['where'])}")
+        if prov.get("evidence_basis"):
+            lines.append(f"evidence_basis: {yaml_escape(prov['evidence_basis'])}")
     if tags:
         lines.append("tags:")
         for t in tags:
@@ -396,8 +398,32 @@ def _provenance(con: sqlite3.Connection, item_uid: str) -> dict:
                 (item_uid,)):
             kinds[k] = n
         # what：有没有正文（这是「源还完好吗」的唯一判据）
-        has_tx = (kinds.get("subtitle", 0) + kinds.get("subtitle_seg", 0)) > 0
-        out["what"] = "has-transcript" if has_tx else "no-transcript"
+        _tx = kinds.get("subtitle", 0) + kinds.get("subtitle_seg", 0)
+        _cm = kinds.get("comment", 0) + kinds.get("danmaku", 0)
+        out["what"] = "has-transcript" if _tx else "no-transcript"
+        # ★ evidence_basis：这条笔记的「依据」建立在什么之上（2026-11-04）
+        #
+        #   为什么加这个字段：实测 886 条 summary 里 807 条（91%）是从评论推的，
+        #   而这件事【从摘要本身看不出来】—— 它读起来和从正文提炼的一模一样。
+        #
+        #   更麻烦的是它是一条推断链而不只是一层转述（Shumailov et al., Nature 2024
+        #   讲的是「越训越差」，我们这是「越传越偏」）：
+        #     视频原话 -> 观众用 AI 总结了一版（152250 条评论里有 15 条这种）
+        #     -> 我们的模型读评论提炼 -> 用户读到「这视频讲了 X」
+        #   每一层都「忠实地转述了它读到的东西」，所以没有任何一层会报错。
+        #
+        #   而标注比评测便宜：实体覆盖率要 <1ms/条、SummaC 要 50~200ms/条、
+        #   QAFactEval 要 ¥0.008/条 —— 而这个标签零成本，且用户一看就懂。
+        if _tx and _cm:
+            out["evidence_basis"] = "mixed"
+        elif _tx:
+            out["evidence_basis"] = "transcript"
+        elif _cm:
+            out["evidence_basis"] = "comment-only"
+        else:
+            out["evidence_basis"] = "none"
+        out["n_tx"] = _tx
+        out["n_cm"] = _cm
         # outcome：正文块占全部块的比例（粗粒度，但可判「这份笔记覆盖了多少原话」）
         tot = sum(kinds.values()) or 1
         out["outcome"] = round(100.0 * (kinds.get("subtitle_seg", 0)
