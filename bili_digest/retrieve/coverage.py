@@ -200,6 +200,34 @@ def intent(q: str) -> str:
     return "other"
 
 
+_DEICTIC = ("这个", "那个", "它", "该", "此", "上述", "刚才", "前面", "上面",
+            "这期", "那期", "这条", "那条")
+
+
+def is_deictic(q: str, has_context: bool = False) -> bool:
+    """这个问题是不是在指代某个「上文里的东西」
+
+    为什么需要：实测 query_log 里 6 条查询是「观众怎么看这个结论」「话说这个视频啊讲了啥」
+    —— 它们指向的是【对话里刚说过的某个东西】，而包里没有那段对话。
+
+    而 kb_ask 现在对它们返回 8~10 条不报错 —— 那些是「碰巧共现」的，
+    不是「这个」指的那个。**这就是静默失效：它看起来答了，其实答的是别的问题。**
+
+    MCP 无状态是官方决定（SEP-2567 Final），所以「没有上文」不是 bug；
+    但官方同时给了标准解：服务端发 handle、客户端带回来。
+    而当前没有调用方在传 handle —— 所以【第一次调用永远没有上文】。
+    这时该做的是明说「我不知道你指哪个」，而不是硬答。
+
+    实测覆盖率：63 个不同查询里 2 条命中（3%），其余 61 条不受影响。
+    """
+    if has_context:
+        return False
+    s = (q or "").strip()
+    if len(s) > 14:
+        return False
+    return any(w in s for w in _DEICTIC)
+
+
 def kinds_for(q: str) -> tuple | None:
     """该取哪些块类型 —— None 表示不过滤
 

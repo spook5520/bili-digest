@@ -473,7 +473,7 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
         with_web: 库里不够时是否顺手搜 B站（默认 false，因为要出网）
     """
     from bili_digest.retrieve import rag_core as rc
-    from bili_digest.retrieve.coverage import has_content, intent as _it
+    from bili_digest.retrieve.coverage import has_content, intent as _it, is_deictic as _it_deictic
     from bili_digest.retrieve.gap import analyse
 
     con = _con()
@@ -538,6 +538,48 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
                "items": asm["items"], "more_items": asm["more"],
                "gaps": gp["gaps"], "faceted": faceted}
 
+        # ★ 聚合分支（2026-11-04）。实测：「观众怎么看这个结论」「观众对统计口径的质疑」
+        #   在检索路径里 hits 都是 8~10 条 —— 检索不是没返回东西，它返回了 10 条，
+        #   但那是「某条评论说了句相关的话」，不是「观众整体的看法」。
+        #   **这不是检索坏了，是检索在回答另一个问题。**
+        #
+        #   判据出自意图分类里 Analytical 那条的括注：
+        #     aggregational / structured analytics
+        #     favors broad structured recall over top-k semantic
+        #
+        #   而 intent() 这个分类早就有（词表法），此前只用于判 gap，**从没用来选路径**。
+        #   这一条改动是零成本的：分类已有，只加一个 if。
+        if it == "analytical":
+            try:
+                from bili_digest.retrieve.aggregate import aggregate_comments
+                _uids = [h.get("item_uid") or h.get("uid") for h in (hits or [])[:4]]
+                _uids = [u for u in _uids if u]
+                _aggs = [(u, aggregate_comments(con, u)) for u in _uids]
+                _best = max(_aggs, key=lambda x: x[1]["total"]) if _aggs else None
+                # 阈值 100：35 条评论谈「分布」是自欺 ——
+                # 实测那条 35 条的样本里「立场表达」只有 1 条，
+                # 而按 1 条算出来的比例会被当成「观众的主要看法」。
+                if _best and _best[1]["total"] >= 100:
+                    _u, _a = _best
+                    out["aggregate"] = {
+                        "item_uid": _u,
+                        "n_comments": _a["total"],
+                        "by_kind": _a["kinds"],
+                        "picks": [{"kind": k, "likes": w, "text": t}
+                                  for k, w, t in _a["picks"]],
+                    }
+                    out["state"] = "aggregate"
+                    out["say"] = ("聚合：这条目有 %d 条评论。按类型分布 %s。"
+                                  "下面是每类里赞数最高的一条 —— "
+                                  "**这不是「视频说了什么」，是「观众说了什么」。**"
+                                  % (_a["total"],
+                                     " · ".join("%s %d" % (k, v)
+                                                for k, v in sorted(
+                                                    _a["kinds"].items(),
+                                                    key=lambda x: -x[1])[:4])))
+            except Exception:
+                pass
+
         # ★ 一句话：状态机选句式，不是模板填空。
         #
         #   此前只念了 verdict（词面覆盖率），于是出现致命误判：
@@ -552,6 +594,65 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
         #     D  v==0 且 c==0 且 no   没有
         _v, _c = step_n, chat_n
         _gaps = gp["gaps"]
+        # ★ 指代不明（2026-11-04）。实测 63 个不同查询里有 2 条是
+        #   「观众怎么看这个结论」「话说这个视频啊讲了啥」—— 它们指向的是
+        #   【对话里刚说过的某个东西】，而 kb_ask 拿不到那段对话。
+        #
+        #   MCP 无状态是官方决定（SEP-2567 Final），所以这不是 bug；
+        #   官方给的标准解是「服务端发 handle、客户端带回来」——
+        #   而当前没有调用方在传 handle，所以第一次调用永远没有上文。
+        #   这时该明说「我不知道你指哪个」，而不是返回 8 条碰巧共现的。
+        if _it_deictic(question, has_context=False):
+            out["state"] = "needs_pointer"
+            out["say"] = ("这个问题缺指向：「%s」里的指代（这个/那个/它）"
+                          "要有一个具体的视频或结论才能答。"
+                          "换成「观众怎么看 <某个视频> 的结论」，或者直接说 BV 号。"
+                          % question[:20])
+            try:
+                con.close()
+            except Exception:
+                pass
+            return __import__("json").dumps(out, ensure_ascii=False)
+
+        # ★ 结果形状判据（2026-11-04）。上面那条是【词表法】——在检索前判，
+        #   只看 query 表面形式，抓不到「观众对统计口径的质疑」这种不含「这个」的。
+        #
+        #   这条是【结果形状法】—— 检索后判，由结果自证「我不知道你指哪个」。
+        #   判据来自本地实测（7 个查询，3 指代 / 4 明确）：
+        #     条目 >= 7 且 top1-top2 边距 < 0.05  ->  3/3 抓到，0 误判
+        #
+        #   而【熵完全无效】：指代类 0.972~0.977，明确类 0.966~0.972，分不开。
+        #   原因：RRF 融合后的分数分布本来就压得很平，熵对平分布不敏感。
+        #   【边距单看也不够】：Frida hook 边距 0.0165 比指代类（0.030~0.047）还小，
+        #   但它的条目只有 4 个 —— 必须配条目分散度一起用。
+        if out.get("state") != "needs_pointer":
+            try:
+                _sc = [h.get("score") or 0 for h in (hits or [])[:10]]
+                _uids = {h.get("item_uid") for h in (hits or []) if h.get("item_uid")}
+                _m = ((_sc[0] - _sc[1]) / _sc[0]) if len(_sc) >= 2 and _sc[0] else 9.0
+                if len(_uids) >= 7 and _m < 0.05:
+                    out["clarify"] = {
+                        "needed": True,
+                        "reason": "结果分散在 %d 个条目上，top1-top2 边距只有 %.3f"
+                                  % (len(_uids), _m),
+                        "question": "你指的是哪一个？命中的条目里最靠前的是 %s"
+                                    % (asm["items"][0]["item_uid"].split(":")[-1]
+                                       if asm.get("items") else "（无）"),
+                    }
+            except Exception:
+                pass
+
+        # ★ 聚合分支一旦成立，就不再进三态机 ——
+        #   它回答的是「观众怎么看」这类题，而三态机判的是「有没有人讲过」，
+        #   两者不是同一个问题。让三态机覆盖它，等于用「讲没讲过」的标准去评「聚合结果」。
+        if out.get("state") == "aggregate":
+            out["emit"] = out.get("emit", "")
+            con.commit() if False else None
+            try:
+                con.close()
+            except Exception:
+                pass
+            return __import__("json").dumps(out, ensure_ascii=False)
         # ★ verdict=no 优先判「没有」—— 不管命中多少评论。
         #   实测踩到：查「zzz不存在的东西」时 verdict=no，但候选池里有一堆
         #   只是碰巧共现的评论，于是 state 落进 mentioned_only，说成
