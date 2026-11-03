@@ -162,13 +162,58 @@ def main() -> int:
 
     # 提示词片段的目标文件（各宿主不同，见 KB_CONTEXT_TARGET）
     import os
+    # ★ 路径修正（2026-11-04）：与 build_context_index.py 的默认对齐。
+    #
+    #   踩到的形态：build 写到 paths.HERE（项目根），而 audit 查
+    #   quality/kb-context.md —— 于是它一直报「未生成（kb-context.md）」，
+    #   连「文件在不在」都没真正检查过。而根目录那个文件是 10-14 生成的，
+    #   里面写「条目 355 · 块 77496」（实际 1294 / 298916）。
+    #
+    #   **同一件事两处各写一个路径，和这一夜七次「同事实两处表示」是同一个形状。**
     target = Path(os.environ.get("KB_CONTEXT_TARGET")
-                  or (Path(__file__).parent / "kb-context.md")).expanduser()
+                  or (paths.HERE / "kb-context.md")).expanduser()
     if target.exists():
         t = target.read_text(encoding="utf-8", errors="replace")
         has = "bili-kb-index" in t
-        print(f"  {'✓' if has else '✗'} 提示词片段 {target.name}"
-              f"（{len(t.encode('utf-8'))} 字节，索引段{'在' if has else '不在'}）")
+        # ★ 比对内容里的数字与库的实际值（2026-11-04 加）。
+        #
+        #   踩到的形态：文件在、audit 通过、docstring 说得清楚，
+        #   而内容写着「条目 355 · 块 77496 · 关联边 1280」——
+        #   实际是 1294 / 298916 / 23995（低估 3.6x / 3.9x / 18.8x）。
+        #   **任何读到它的 agent 都会低估规模 4 倍，而没有任何报警。**
+        #
+        #   这比「没接」（query_expand / faithfulness 那种）更糟：
+        #   没接是无害的，接了一半是【有害且不报错】的。
+        #
+        #   为什么这条比「重新生成」重要：重新生成只解决这一次，
+        #   加比对才解决下一次 —— 而这一夜七条误判里至少三条都是
+        #   「数据过时但没有报警」造成的。
+        _stale = []
+        try:
+            import re as _re
+            import sqlite3 as _s
+            _c = _s.connect(str(paths.DB))
+            _real = {
+                "条目": _c.execute("SELECT COUNT(*) FROM item").fetchone()[0],
+                "块": _c.execute("SELECT COUNT(*) FROM content_block").fetchone()[0],
+            }
+            _c.close()
+            for _k, _v in _real.items():
+                _m = _re.search(_k + r"\s*(\d+)", t)
+                if _m:
+                    _got = int(_m.group(1))
+                    if _v and abs(_got - _v) / _v > 0.2:
+                        _stale.append("%s 文件写 %d，实际 %d" % (_k, _got, _v))
+        except Exception:
+            pass
+        if _stale:
+            print(f"  ✗ 提示词片段 {target.name}"
+                  f"（{len(t.encode('utf-8'))} 字节，索引段{'在' if has else '不在'}）")
+            for _x in _stale:
+                print(f"      过时：{_x} —— 需重新 --apply")
+        else:
+            print(f"  {'✓' if has else '✗'} 提示词片段 {target.name}"
+                  f"（{len(t.encode('utf-8'))} 字节，索引段{'在' if has else '不在'}）")
     else:
         print(f"  - 提示词片段 未生成（{target.name}）")
 

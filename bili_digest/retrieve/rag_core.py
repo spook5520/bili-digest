@@ -1354,6 +1354,23 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     #   为什么用人工表而不是库内共现：实测共现把「Frida」扩成了「friday」
     #   （某个视频同时说了两者，而 friday 的 df 小 -> strength 高）。
     #   人工表不会扩错，代价是覆盖面窄（19 个词条）。
+    #
+    #   ★ A/B 结果（fragment 档 n=80）与它的正确读法：
+    #       不扩展  nDCG 0.9430 · CP 0.9044
+    #       扩展    nDCG 0.9412 · CP 0.8947
+    #       差      -0.0018 / -0.0097 · SE 0.0169 · 95% CI [-0.043, +0.023]
+    #
+    #     传统 NHST 只能说「p>0.05，证据不足」—— 那不是「无差异」。
+    #     TOST 等价性检验（Lakens 2017）在 Δ=0.05 下【通过】：
+    #       CI [-0.043, +0.023] 完全落在 ±0.05 内 -> 可证明「实质等价（±5pt）」
+    #     所以正确的结论是三分法：不能说有害（CI 跨 0）、不能说有效（点估计为负）、
+    #     可以说「影响小于 5 个百分点」。**「在噪声里」不是结论，是没做检验。**
+    #
+    #   ★ 而这次 A/B 用错了档位：fragment 档的查询是从内容块截的原文，
+    #     nDCG 已 0.9430 接近饱和 —— 在饱和区测「提升召回」等于在天花板加层。
+    #     QE 的靶场是 topic 档（短、有词汇鸿沟，TREC topic 那种形态），
+    #     而那里共现扩展的读数是 nDCG -0.1347（n=200, p<0.0001）—— 显著有害。
+    #     **要判「同义词表对短查询有没有用」，得先在 topic 档跑一次。**
     if _os.environ.get("KB_QUERY_EXPAND", "").strip() not in ("", "0"):
         try:
             from bili_digest.distill.query_expand import expand_by_synonyms as _ex
