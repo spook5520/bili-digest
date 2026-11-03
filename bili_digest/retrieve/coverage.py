@@ -228,6 +228,38 @@ def is_deictic(q: str, has_context: bool = False) -> bool:
     return any(w in s for w in _DEICTIC)
 
 
+# 「横向问题」—— 问的是「一批内容整体怎么样」，不是「哪一条讲了什么」
+_AGGREGATE_Q = ("都讲了什么", "都说了什么", "有没有矛盾", "有什么不同", "有什么差异",
+                "整体如何", "整体怎么样", "综述", "总结一下", "汇总",
+                "哪几个讲了", "哪些讲了", "都提到")
+
+# 抽 topic 时要剥掉的套话（剥完剩下的就是主题词）
+_BOILER = ("我收藏里", "我收藏的", "我的收藏", "收藏里", "关于",
+           "这几期", "那几期", "这几个", "这几个视频", "这几条",
+           "都讲了什么", "都说了什么",
+           "有没有矛盾", "有什么不同", "有什么差异", "整体如何", "整体怎么样",
+           "总结一下", "汇总", "哪几个讲了", "哪些讲了", "都提到", "讲了些", "什么",
+           "吗", "？", "?", "的", "了", "和", "与")
+
+
+def extract_topic(q: str) -> str:
+    """从「我收藏里关于 X 都讲了什么」里抽出 X
+
+    为什么不需要模型：这类问题的套话是固定的，剥掉就是主题词。
+    实测（另一路跑的）：
+      topic=RAG    -> 匹配 10 条真 RAG 视频
+      topic=Frida  -> 匹配 5 条
+
+    注意：调 kb_synthesize 时 tier 该传空字符串 —— 实测 tier="knowledge" 只覆盖 410 条，
+    而 5 条 Frida 里 4 条是 raw 档，传 knowledge 会漏掉 4 条。
+    """
+    s = (q or "").strip()
+    for w in sorted(_BOILER, key=len, reverse=True):
+        s = s.replace(w, " ")
+    s = " ".join(s.split())
+    return s
+
+
 def kinds_for(q: str) -> tuple | None:
     """该取哪些块类型 —— None 表示不过滤
 

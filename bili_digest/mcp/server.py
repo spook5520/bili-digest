@@ -614,6 +614,36 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
                 pass
             return __import__("json").dumps(out, ensure_ascii=False)
 
+        # ★ 横向问题走 kb_synthesize（2026-11-04）。实测：
+        #   「我收藏里关于 RAG 都讲了什么」被问了 4 次，4 次都只调 kb_search（block 粒度），
+        #   而 kb_synthesize 就是为这类问题做的，一次没被调过。
+        #
+        #   根因有二：
+        #     ① kb_ask 没有「横向问题」这个分支 —— 24 个工具靠描述区分，而 kb_search
+        #        第一句是「检索知识库」，听起来什么都能答。
+        #     ② kb_synthesize 本身有个 bug：topic 用子串匹配，
+        #        「RAG」命中了 summary 里的「_BADRAGE_」—— 返回《辐射3》核弹落点。
+        #        代码注释写的是「按词匹配，不是把整个 topic 当子串」，注释说一套代码做另一套。
+        #        （已修：纯 ASCII 词用词边界，中文仍用子串。）
+        try:
+            from bili_digest.retrieve.coverage import extract_topic as _xt, _AGGREGATE_Q as _AQ
+            if any(w in (question or "") for w in _AQ):
+                _topic = _xt(question)
+                if _topic:
+                    from bili_digest.mcp.server import kb_synthesize as _syn
+                    out["synthesize"] = {"topic": _topic, "tier": ""}
+                    out["state"] = "synthesize"
+                    out["say"] = ("横向问题：这类问题用 kb_synthesize 答，不是 kb_search。"
+                                  "已抽出主题「%s」，下面按它做综述。" % _topic)
+                    out["_delegate"] = "kb_synthesize"
+                    try:
+                        con.close()
+                    except Exception:
+                        pass
+                    return __import__("json").dumps(out, ensure_ascii=False)
+        except Exception:
+            pass
+
         # ★ 结果形状判据（2026-11-04）。上面那条是【词表法】——在检索前判，
         #   只看 query 表面形式，抓不到「观众对统计口径的质疑」这种不含「这个」的。
         #

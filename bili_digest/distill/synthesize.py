@@ -135,6 +135,26 @@ def gather(con, tier: str = "knowledge", topic: str = None,
         except Exception:
             toks = [w for w in topic.split() if len(w) >= 2]
         low_topic = topic.lower()
+        # ★ 英文词要按【词边界】匹配，不能直接子串。
+        #
+        # 实测踩到（2026-11-04）：--topic RAG 把《辐射3》那条也选了进来 ——
+        # 因为它的 summary 里写着「UP主 _BADRAGE_ 搬运并翻译」，
+        # 而 "rag" 是 "_badrage_" 的子串。
+        # 中文没有词边界问题（「Frida」不会出现在「Fridays」里也不影响），
+        # 但英文缩写一律会被更长的英文单词吞掉。
+        #
+        # 而且这个 bug 会让「问 A 答 B」看起来像「库里没有 A」—— 比不返回更糟。
+        import re as _re
+
+        def _has(term: str, blob: str) -> bool:
+            """中文用子串；纯 ASCII 词用词边界。"""
+            t = term.lower()
+            if not t:
+                return False
+            if t.isascii() and t.replace("-", "").replace("_", "").isalnum():
+                return _re.search(r"(?<![a-z0-9])" + _re.escape(t) + r"(?![a-z0-9])", blob) is not None
+            return t in blob
+
         if toks:
             def _hit(e, _toks=toks, _low=low_topic):
                 blob = " ".join([
@@ -142,8 +162,8 @@ def gather(con, tier: str = "knowledge", topic: str = None,
                     " ".join(str(x) for x in (e["topics"] or [])),
                     str(e["summary"] or ""),
                 ]).lower()
-                return (_low in blob
-                        or any(w.lower() in blob for w in _toks))
+                return (_has(_low, blob)
+                        or any(_has(w, blob) for w in _toks))
             out = [e for e in out if _hit(e)]
         else:
             t = low_topic

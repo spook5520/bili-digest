@@ -285,6 +285,31 @@ SHORT_PENALTY = _CFG["short_penalty"]
 #   全库只有一个地方写数，改值必须走 tools/weights.py（它会留前值与排序指纹）。
 KIND_WEIGHT = dict(_CFG["kind_weight"])
 
+# ★ subtitle 与 subtitle_seg 描述同一批内容，实测【重叠率 99%】，且句级把段级挤掉了。
+#
+#   20 个查询 × top-10 = 200 个位置（2026-11-04）：
+#     subtitle 占 87 个（43.5%）· subtitle_seg 只占 14 个（7%）
+#     87 个 subtitle 里，86 个（99%）的文本被某个 seg 完整包含；时间上 100% 落在某 seg 区间内
+#   -> 「那一句」和「包含它的段」同时在池里，句级赢了。
+#
+#   A/B（80 条 fragment 档，只切「是否排除 subtitle 出池」）：
+#     A 两者都进池   nDCG@10 0.9398 · CP@10 0.8422 · σ 0.1654
+#     B 排除 subtitle nDCG@10 0.9444 · CP@10 0.9038 · σ 0.1407   <- 两个指标都更好
+#   n=80、σ≈0.16 时 MDE=0.050，CP@10 的 +0.062 超过它。
+#
+#   排除句级不丢覆盖：有 subtitle 的 351 个条目里 349 个（99%）也有 seg；
+#   seg 反而多覆盖 84 个条目（433 vs 351）。subtitle 保留在库里做【时间定位】，只是不进检索池。
+#
+#   ★ 上一版注释写的是「并存不影响 top-3，所以不需要开关」—— 那句话只看 top-3 的 uid，
+#     没看 CP@10。CP@10 是「返回的东西对不对」的指标，它涨了 6.2pt。**以 CP@10 为准。**
+
+# 开关：KB_EXCLUDE_KINDS（逗号分隔的 kind 黑名单）。默认排除 subtitle。
+# 回滚旧行为：KB_EXCLUDE_KINDS=""
+_DEFAULT_EXCLUDED = "subtitle"
+_EXCLUDED = {k.strip() for k in
+             (_os.environ.get("KB_EXCLUDE_KINDS", _DEFAULT_EXCLUDED) or "").split(",")
+             if k.strip()}
+
 # ★ 这张表有一个「同名不同用」的兄弟：retrieve._EVIDENCE_PRIORITY。
 #
 #   KIND_WEIGHT（这里）        排序用 · 连续系数 0.45~1.0 · comment = 0.85
