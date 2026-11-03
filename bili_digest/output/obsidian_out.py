@@ -723,7 +723,11 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
     #   不是「3.1 分层模型」。要真标题得再过一次 LLM（约 ¥0.02/视频），先不做。
     if con is not None and blocks:
         try:
-            from bili_digest.output.enrich import chapters as _ch
+            # 用语义边界版（chapters_semantic），不是 5 分钟硬切版。
+            # 实测：5 分钟硬切切出的是「时间片」不是「章节」——
+            # 一节 40 分钟的课，真正章节可能是 8 个（5 分钟）也可能 3 个（13 分钟）。
+            # 语义版切计算机网络得 8 章、间隔 9 分钟，几乎就是一节课的大纲。
+            from bili_digest.output.chapter import chapters_semantic as _ch
             _ch_list = _ch(con, item.get("uid") or "")
             if _ch_list:
                 lines = []

@@ -614,6 +614,29 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
                 pass
             return _jsonl(out)
 
+        # ★ 章节（2026-11-04）—— 给 AI 用的中间层。
+        #
+        #   为什么给 AI：另一路查到的硬数字说明【人不会读到它】——
+        #     ACM ToW 2008：用户平均只读 20~28% 的字
+        #     NN/g 眼动：80% 注意力在首屏，只有 20% 在首屏以下
+        #     而本库实测 1271 篇笔记打开 0 次（query_log 却有 154 次真实查询）
+        #   → 这个库只被检索用，没被人读。所以「为读者优化结构」在现在是伪需求。
+        #   但章节对 AI 有独立价值：它比 3589 个 seg 粗、比一个 summary 细，
+        #   正好是「这 45 分钟分几段」的中间层，而 AI 不受首屏限制。
+        if hits:
+            try:
+                from bili_digest.output.chapter import chapters_semantic as _chs
+                _u0 = (hits[0].get("item_uid") or "")
+                _ch_list = _chs(con, _u0) if _u0 else []
+                if _ch_list:
+                    out["chapters"] = {
+                        "item_uid": _u0,
+                        "n": len(_ch_list),
+                        "items": [{"t": c["t"], "text": c["text"]} for c in _ch_list],
+                    }
+            except Exception:
+                pass
+
         # ★ 横向问题走 kb_synthesize（2026-11-04）。实测：
         #   「我收藏里关于 RAG 都讲了什么」被问了 4 次，4 次都只调 kb_search（block 粒度），
         #   而 kb_synthesize 就是为这类问题做的，一次没被调过。
