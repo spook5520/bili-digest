@@ -480,14 +480,21 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
     if ctx.get("supersede_lines"):
         plan.append((None, ctx["supersede_lines"], "raw"))
 
+    # ★ 摘要排在【复习】之前。
+    #   实测（1271 篇体积分布）：摘要只占 4.7%，而复习占 17.7% ——
+    #   复习段是 callout 折叠块，展开前就有 20+ 行，把摘要在阅读顺序里挤到第 40 行之后。
+    #   一个想快速知道「这视频讲什么」的人，要在手机上划两屏才看到摘要。
+    #   改顺序零成本：内容一字不改，只把结论挪到练习之前。
+    if provided.get("summary"):
+        plan.append(("摘要", [provided["summary"]], "h2"))
+
+    # 复习段放在摘要之后，但仍在“要点/洞察/证据”之前 ——
+    # 复习的第一步是「先别看细节」，所以它要早于那些给答案的段落。
     if provided.get("review", True):
         from bili_digest.output import review_sheet as _rv
         rl = _rv.build_review_section(ctx, provided)
         if rl:
             plan.append(("复习", rl, "h2"))
-
-    if provided.get("summary"):
-        plan.append(("摘要", [provided["summary"]], "h2"))
 
     if provided.get("topics"):
         # 有 MOC 的主题写成双链 [[主题]]，没有的保持 hashtag。
@@ -537,7 +544,11 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
             agg["mismatch"] += st["mismatch"]
             tags = list(st["ok"]) + ["↻" + t for t in st["real"]] + [t + "?" for t in st["unk"]]
             line = "- " + claim
-            if tags:
+            # 洞察段不挂行尾时间戳：实测 1271 篇里洞察段 336 真 / 833 个 00:00 / 221 个 00:00?，
+            # 假定位率 76%（洞察是 LLM 判断，derived 块没有时间轴）。
+            # 而复习段 1583 真 / 555 个 00:00，真率 74%（那是从字幕段抄来的原话锚点）。
+            # 所以不是「密度」问题，是「哪一段配得上时间戳」的问题。
+            if False:
                 line += "  " + _q + " ".join(tags) + _q
             if st["mismatch"]:
                 line += "  " + _q + "⚠ %d 条错位" % st["mismatch"] + _q
@@ -600,7 +611,7 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
             if names:
                 # 限 5 个：同标签只是最弱的一种关联，8 个里大半是「都打了同一个
                 # 宽泛标签」的笔记，链接多了反而稀释「相关」的含义。
-                lines.append(f"**{group}**：" + " ".join(f"[[{n}]]" for n in names[:5]))
+                lines.append(f"**{group}**：" + " ".join(f"[[{n}]]" for n in names[:2]))
                 lines.append("")
         if lines:
             plan.append(("相关笔记", lines, "h2"))
