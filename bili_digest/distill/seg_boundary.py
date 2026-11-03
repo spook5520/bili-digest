@@ -480,13 +480,23 @@ def main() -> int:
     ap.add_argument("--preview", metavar="BVID", help="预览切分（不写库）")
     ap.add_argument("--keep-lines", action="store_true",
                     help="保留原始字幕行块（默认删除，见文档说明）")
+    # ★ 加 --incremental（2026-11-04）。理由：
+    #   build() 里本来就有 incremental 分支（「只挑有字幕、无段落的条目」），
+    #   但 CLI 没暴露它 —— 于是只剩 --uid 一条路，而 --uid 要列全条目名。
+    #   实测 350 个 --uid 拼成的命令行超过 Windows 的 8191 字符上限，
+    #   被截断后 targets 为空 → 走到全量分支 → 撞上那条「全库没有 subtitle」的守卫
+    #   → 报「一条 subtitle 都没有」，而实际库里有 80155 块。
+    #   **这不是数据问题，是命令行长度问题。**
+    ap.add_argument("--incremental", action="store_true",
+                    help="只处理「有字幕、无段落」的条目（抓完新字幕后的标准用法）")
     a = ap.parse_args()
 
     if a.preview:
         preview(a.preview, a.pause, a.jump)
     elif a.build:
         r = build(a.pause, a.jump, a.min_chars, a.max_chars,
-                  drop_lines=not a.keep_lines, uids=a.uid)
+                  drop_lines=not a.keep_lines, uids=a.uid,
+                  incremental=a.incremental)
         if r.get("aborted"):
             # 幂等性保护拦下的情况（见 build 的说明）—— 这不是错误，
             # 而是「跑下去会毁数据」的判断，所以要讲清楚为什么没做。
