@@ -285,6 +285,27 @@ def fetch_ats(cred: dict, th) -> list:
     return out
 
 
+def pick_original(con, uid: str):
+    """挑一句原话配时间戳 —— 取 subtitle_seg 里最长的那段
+
+    为什么取最长：短段多是「嗯」「对」这类口播碎片，信息量低；
+    最长的那段通常是 UP 在完整讲一件事。
+
+    返回 (text, offset_sec) 或 None。
+    """
+    try:
+        r = con.execute(
+            "SELECT text, offset_sec FROM content_block "
+            "WHERE item_uid=? AND kind='subtitle_seg' AND offset_sec IS NOT NULL "
+            "AND LENGTH(text) BETWEEN 40 AND 200 "
+            "ORDER BY LENGTH(text) DESC LIMIT 1", (uid,)).fetchone()
+        if r:
+            return (r[0], r[1])
+    except Exception:
+        pass
+    return None
+
+
 def related_in_library(con, uid: str, limit: int = 3) -> list:
     """这条视频和库里其它条目的关系 —— 用 topic_member 纯 SQL，不碰向量
 
@@ -312,7 +333,8 @@ def related_in_library(con, uid: str, limit: int = 3) -> list:
         return []
 
 
-def compose_reply(title: str, d: dict, related: list = None) -> str:
+def compose_reply(title: str, d: dict, related: list = None,
+                  original: tuple = None) -> str:
     """把提炼结果拼成【给人看】的回复
 
     与 kb_mcp 的输出刻意不同：那边是给模型读的 JSON（带数据边界声明），
@@ -325,19 +347,63 @@ def compose_reply(title: str, d: dict, related: list = None) -> str:
     title = (title or "总结").strip()
     # 标题本身常带【】：再包一层会变成【【…】】。已有就原样用。
     lines = [title if title.startswith("【") else "【%s】" % title]
-    if d.get("summary"):
-        lines += ["", str(d["summary"]).strip()]
+
+    # ★ 结论前置（BLUF）—— 这是本轮最重要的一改，依据是 LY×北大那条实验：
+    #   「信息充实度在 300~400 字附近饱和」——300 字之后加的内容不会让人觉得
+    #   「信息更多」，只会觉得「更长」。所以不该压字数，该把「要读什么决定」提到第一行。
+    #
+    #   拿什么当结论：insights[0]。它本来就是提炼里最接近「核心发现」的那条
+    #   （实测样例：「路径中含空格时命令行需加双引号」/「三条 Root 路线的核心差异
+    #   在于授权逻辑放在用户态还是内核态」）—— 比「这是 UP 主 X 对 Y 的介绍」有用得多。
+    #
+    #   注意：BLUF 是写作惯例，没有对照实验证明它提高理解度（另一路搜了，
+    #   只找到军方规范与新闻倒金字塔）。这里用它是因为「第一句是空话」这件事本身
+    #   可判，不依赖 BLUF 的效果证据。
+    _ins0 = next((i.get("claim") for i in (d.get("insights") or [])
+                  if isinstance(i, dict) and i.get("claim")), None)
+    if _ins0:
+        lines += ["", str(_ins0).strip()]
+    # ★ 摘要截到 120 字。实测输出 200+ 字，在手机上要划两屏才看到要点 ——
+    #   而私信这条消息的作用是「决定要不要点开看」，不是「把内容说完」。
+    #   保留第一句（通常是「这是什么」），后面的细节交给要点。
+    # 摘要只在【没有洞察可当结论】时兜底 —— 有洞察时它和上面的结论重复，
+    # 而私信要的是「值不值得看」，不是「这是什么」。
+    _sm = str(d.get("summary") or "").strip()
+    if _sm and not _ins0:
+        if len(_sm) > 100:
+            _cut = max(_sm.rfind("。", 0, 100), _sm.rfind("；", 0, 100))
+            _sm = _sm[: _cut + 1] if _cut >= 40 else _sm[:100] + "…"
+        lines += ["", _sm]
     # key_points 的元素是 {"point": …, "cites": [...]} —— 不是纯字符串。
     # 直接 str() 会把整个 dict 打给用户（实测踩到）。
     def _pt(k):
         return (k.get("point") if isinstance(k, dict) else str(k)) or ""
 
-    kps = [t for t in (_pt(k) for k in (d.get("key_points") or [])) if t][:6]
+    # 要点 4 条 → 3 条。依据：6 行已经占满私信可视区，而前 3 条通常覆盖主干。
+    # （这是「10 块里能撑起要点的通常只有 2~3 块」这个分布推出来的，不是文献说的）
+    kps = [t for t in (_pt(k) for k in (d.get("key_points") or [])) if t][:3]
     if kps:
-        lines += ["", "要点："] + ["· %s" % k for k in kps]
-    ins = [i.get("claim") for i in (d.get("insights") or []) if i.get("claim")]
-    if ins:
-        lines += ["", "洞察：", "· %s" % ins[0]]
+        lines += [""] + ["· %s" % k for k in kps]
+    # ★ 引一句原话 + 时间戳 —— 这是这个库的独有能力，而摘要与要点都给不了它。
+    #   key_points 是纯字符串（实测：没有 cites、没有时间），所以只能从
+    #   subtitle_seg 里取一段带 offset_sec 的。取最长的那段（信息量最大）。
+    # 只有【确实有提炼结果】时才说「这条没字幕」——
+    # 空数据（{}）是「还没提炼」，不是「没字幕」，那时什么都不该说（会留空段）。
+    if original is None and (d.get("summary") or d.get("key_points") or _ins0):
+        lines += ["", "（这条没有字幕，所以引不了原话）"]
+    if original:
+        _txt, _off = original
+        _m, _s = divmod(int(_off), 60)
+        _ts = ("%02d:%02d" % (_m, _s)) if _m < 60 else ("%d:%02d" % (_m // 60, _m % 60))
+        # 截 60 字：subtitle_seg 是空格分隔的字幕词，没有句读，143 字连成一片读不动。
+        # 60 字在手机上约两行，够看出「这句在讲什么」，又不至于塞满屏。
+        _q = _txt.strip().replace(" ", "")
+        lines += ["", "原话（%s）：" % _ts,
+                  "「%s%s」" % (_q[:60], "…" if len(_q) > 60 else "")]
+
+    # 洞察已在顶部当结论用过了 —— 不再重复。
+    # 也不再列「再看：」——私信场景用户只要「值不值得看」，多给一条洞察是噪音。
+    # （实测：原来那段「洞察」在私信里占 3 行，而它提供的信息量与顶部那句结论高度重叠）
     # ★ 这一段是差异化：库里同主题的还有哪些，其中有没有带原话的
     #   只列 3 条，且优先列「有正文」的 —— 那才是能真正回答问题的
     if related:
@@ -393,7 +459,8 @@ def summarize_existing(con, bvid: str) -> tuple:
         return None, "库里这条还没有提炼结果（可以发它的链接让我抓取提炼）"
     row = con.execute("SELECT title FROM item WHERE uid=?", (uid,)).fetchone()
     return compose_reply(row["title"] if row else bvid, d,
-                         related_in_library(con, uid)), ""
+                         related_in_library(con, uid),
+                         pick_original(con, uid)), ""
 
 
 def summarize(con, bvid: str, th, verbose: bool = True) -> tuple:
@@ -423,7 +490,8 @@ def summarize(con, bvid: str, th, verbose: bool = True) -> tuple:
         return None, "素材不足（可能没有字幕/评论），无法总结"
     row = con.execute("SELECT title FROM item WHERE uid=?", (uid,)).fetchone()
     return compose_reply(row["title"] if row else bvid, d,
-                         related_in_library(con, uid)), ""
+                         related_in_library(con, uid),
+                         pick_original(con, uid)), ""
 
 
 def ensure_pending_table(con) -> None:
