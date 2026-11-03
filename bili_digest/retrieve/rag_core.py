@@ -783,6 +783,31 @@ def _keys_path(vindex_path) -> "Path":
     return _P(vindex_path).with_suffix(".keys.json")
 
 
+def resolve_current_path(vindex_path):
+    """按 CURRENT 指针解析出实际那一代索引文件的路径 —— **统一入口**
+
+    为什么需要独立函数：这条逻辑此前在 VectorIndex._resolve_current 里有一份，
+    而 check_index 和 test_both_paths_agree 各自绕过它、直接用 paths.VEC
+    （固定名 vectors.usearch）—— 于是索引重建后：
+      health 报「库 293650 / 向量 211261，缺 82389」，而实际索引是完整的
+      测试报「镜像 211261 条 vs 可索引 293650 条」
+    **同一件事两份实现，一处跟随指针一处不跟。**
+
+    返回原路径（None 或指针不存在时）以兼容旧布局。
+    """
+    from pathlib import Path as _P
+    p = _P(str(vindex_path))
+    try:
+        cur = p.with_name(p.stem + ".CURRENT")
+        name = cur.read_text(encoding="utf-8").strip()
+        cand = p.with_name(name)
+        if name and cand.exists():
+            return cand
+    except Exception:
+        pass
+    return p
+
+
 def load_index_keys(vindex_path) -> "set | None":
     """读 key 镜像（已进索引的 block id 集合）
 

@@ -60,7 +60,20 @@ def _vec_keys(con) -> set:
     try:
         from bili_digest.retrieve import rag_core as _rc
         from bili_digest.paths import VEC as _VEC
-        keys = _rc.load_index_keys(str(_VEC) if not hasattr(_VEC, "path") else _VEC)
+        # ★ 必须跟随 CURRENT 指针（2026-11-04 修）。
+        #
+        #   踩到的形态：索引重建后生成了 vectors.1793731092.usearch（293,549 条），
+        #   而 CURRENT 指向它；但这里传的是 paths.VEC（固定名 vectors.usearch，
+        #   274 MB / 211,261 条）—— 于是 health 报「库 293650 / 向量 211261，缺 82389」，
+        #   而实际索引是完整的。
+        #
+        #   而 key 镜像也跟着错：_keys_path("vectors.usearch") 返回 vectors.keys.json，
+        #   而实际镜像在 vectors.1793731092.keys.json。
+        #
+        #   这是「版本化文件名 + CURRENT 指针」那套机制的一个缺口 ——
+        #   VectorIndex._resolve_current() 会解析指针，但 check_index 只拿路径，
+        #   绕过了那一层。**同一个机制两处实现，一处跟随指针一处不跟。**
+        keys = _rc.load_index_keys(_rc.resolve_current_path(_VEC))
         if keys is not None:
             return set(keys)
     except Exception:

@@ -344,6 +344,41 @@ def snapshot(full: bool = False) -> dict:
     except Exception as _e2:
         rows["缺口线索"] = ("WARN", "-", str(_e2)[:40])
 
+    # ⑯ 表示一致性 —— 「同一事实有两处存处，而读取只认一处」
+    #
+    #   为什么需要它：这一夜查出五次同类分裂，每一次都【不报错】——
+    #     ① 日志     CLI 写 job_log、MCP 不写        -> 误判「MCP 零使用」
+    #     ② 字幕     subtitle 与 subtitle_seg 并存    -> top-10 同句出现两次
+    #     ③ 标签     extras.tags 与 tag 表            -> 82.5% 的「缺失」是假的
+    #     ④ 引用     笔记 ^b<id> 与块重建             -> 81% 失效
+    #     ⑤ 播放量   extras.play 与 extras.view       -> 1175 篇播放量丢失
+    #
+    #   **共同形状：写入按「谁方便写谁」分岔，读取按「注释里以为的」只认一处。**
+    #   每一处单独看都对，所以它只能靠【比例】发现：
+    #   统计每个派生字段的「写出篇数 / 该有篇数」，低于 90% 就是分裂。
+    try:
+        _tot = con.execute("SELECT COUNT(*) FROM item WHERE platform='bilibili'").fetchone()[0]
+        _n_view = con.execute(
+            "SELECT COUNT(*) FROM item WHERE platform='bilibili' "
+            "AND (extras LIKE '%view%' OR extras LIKE '%play%')").fetchone()[0]
+        _n_tag = con.execute("SELECT COUNT(DISTINCT item_uid) FROM tag").fetchone()[0]
+        _n_tx = con.execute(
+            "SELECT COUNT(DISTINCT item_uid) FROM content_block "
+            "WHERE kind IN ('subtitle','subtitle_seg')").fetchone()[0]
+        _r_view = _n_view / _tot if _tot else 0
+        _r_tag = _n_tag / _tot if _tot else 0
+        _r_tx = _n_tx / _tot if _tot else 0
+        _bad = []
+        if _r_view < 0.9: _bad.append("播放量 %d/%d=%.0f%%" % (_n_view, _tot, 100*_r_view))
+        if _r_tag < 0.9: _bad.append("标签 %d/%d=%.0f%%" % (_n_tag, _tot, 100*_r_tag))
+        _msg = "播放量 %.0f%% · 标签 %.0f%% · 正文 %.0f%%" % (100*_r_view, 100*_r_tag, 100*_r_tx)
+        if _bad:
+            rows["表示一致性"] = ("WARN", " · ".join(_bad), _msg)
+        else:
+            rows["表示一致性"] = ("OK", _msg, "")
+    except Exception as _e:
+        rows["表示一致性"] = ("WARN", "-", str(_e)[:40])
+
     con.close()
 
     if full:
@@ -495,8 +530,8 @@ def render(rows: dict) -> list:
     #   因为只改了 snapshot() 没改这里。这与「加了字段没接降权」是同一类：
     #   **一个东西存在，但没接到出口。**
     order = ["金丝雀", "索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖",
-             "空壳", "抓取失败", "索引余量", "重排缓存", "核心依赖", "B站登录态",
-             "缺口线索"]
+             "空壳", "抓取失败", "索引余量", "重排缓存", "表示一致性", "核心依赖",
+             "B站登录态", "缺口线索"]
     for k in order:
         if k not in rows:
             continue
