@@ -112,13 +112,3 @@ SenseVoice 段首丢字  模型固有
 空壳    356 条（其中 487→356，从未尝试的仍是多数）
 多 P    5 条 · 抓取已修好，但 seg/derived 仍是 0（下游未补）
 `````````
-
-## 八、交接注意
-
-`````````
-· `_precheck.py` + `python -m unittest test_core` 是提交前必跑
-· 改渲染后必须重导：`python _reimport_all.py`（54 秒，1271 篇）
-· 改检索权重走 `weights set`（干跑 → --apply → revert），别直接改 toml
-· 数据库备份只留一个：knowledge.db.bak-20261101-145907
-· 复现脚本 38 个在根目录（_*.py），都被 docs 引用，别删
-`````````
