@@ -33,6 +33,7 @@ import sys as _sys
 from bili_digest import paths  # noqa: E402,F401
 
 
+import json
 import re
 import sqlite3
 import sys
@@ -225,6 +226,17 @@ def build_frontmatter(item: dict, budget: dict, tags: list[str],
         lines.append(f"saved: {_iso(item['saved_at'])}")
     if item.get("duration_sec"):
         lines.append(f"duration: {item['duration_sec']}")
+    # ★ 播放量（2026-11-04）。以前没写，所以 .base 里做不出「按播放量排序」的视图
+    #   （实测 0/1271 篇 frontmatter 有 play 字段）。数据一直在库里：
+    #   item.extras 的 `view` 键（B站 API 的字段名就是 view，不是 play），1187/1290 条有。
+    try:
+        _ex = item.get("extras")
+        _d = json.loads(_ex) if isinstance(_ex, str) else (_ex or {})
+        _v = _d.get("view")
+        if _v is not None:
+            lines.append(f"views: {int(_v)}")
+    except Exception:
+        pass
     if collections:
         lines.append("collections:")
         for c in collections:
