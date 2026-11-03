@@ -141,6 +141,16 @@ def cite_ids(cites) -> list:
 
     读取方一律走这里，别各写一份 isinstance 判断 —— 项目里同型的分叉
     已经出现过多次（见 obsidian_out.collect_derived 的注释）。
+
+    ★ 按 id 去重（2026-11-02 实测）：
+      4671 个要点里 1070 个（23%）的 cites 里同一个 id 出现两次，
+      笔记里就成了「证据 318874, 318874」（抽 200 篇：766 个标签里 209 个有重复）。
+      根因不是「引用两个不同段落」，而是【同一块里摘了两段不同的话】：
+        [{id: 153483, quote: 不知道左花括号一定要配右花括号…},
+         {id: 153483, quote: 模型被训练的太礼貌拿到指令总想先客气一句…}]
+      实测 1070 个重复要点里 1069 个（100%）是「同一 id 挂不同 quote」。
+      而 quote 在笔记里【不显示】（证据段只列 id + 原文片段），所以去重不丢笔记信息。
+      去重后「变成 0 个证据」的要点：0 个 —— 不会把有证据的要点清空。
     """
     out = []
     for c in (cites or []):
@@ -149,7 +159,8 @@ def cite_ids(cites) -> list:
                 out.append(c["id"])
         elif isinstance(c, (int, str)):
             out.append(c)
-    return out
+    # dict.fromkeys 保序去重 —— 顺序有意义（第一条通常是主证据）
+    return list(dict.fromkeys(out))
 
 
 def parse_llm_json(raw: str, prompt: str = None, verbose: bool = False):

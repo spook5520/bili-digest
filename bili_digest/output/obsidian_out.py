@@ -406,7 +406,12 @@ def _cite_state(cites, by_id, con=None, item_uid=None) -> dict:
         if b is None:
             out["missing"] += 1
             continue
-        ts = "%02d:%02d" % divmod(int(b.get("offset_sec") or 0), 60)
+        # ★ offset_sec 为 None 时【不显示 00:00】—— 那是「没有时间戳」被静默兜成了 0。
+        #   实测（2026-11-03）：全库 524 个时间戳里 259 个（49%）是 00:00，
+        #   而它们绝大多数来自 derived 块的引用核对记账（那些块本来就没有时间轴）。
+        #   显示成 00:00 会让人以为「这句话在第 0 秒」，是假定位。
+        _off = b.get("offset_sec")
+        ts = ("%02d:%02d" % divmod(int(_off), 60)) if _off is not None else ""
         # 自愈要独立记账：它与「引文对不对得上」是两件事 ——
         # 按哈希找回的块如果没有引文（旧格式），仍应计入自愈。
         if healed:
