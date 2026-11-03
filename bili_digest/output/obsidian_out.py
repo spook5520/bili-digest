@@ -1349,8 +1349,61 @@ def write_moc(con: sqlite3.Connection, vault: str | Path, min_members: int = 3,
         if tags:
             L.append("**高频标签**：" + " · ".join("%s(%d)" % (n, c) for n, c in tags))
         L += ["", "## 相关视频（%d）" % cnt, ""]
+        # ★ 每条加一句话摘要（2026-11-04）。
+        #
+        #   为什么这是 MOC 最该补的东西：实测人打开过的 6 个 MOC 全是【大 MOC】
+        #   （52~142 成员），而那 46 个只有 3~5 成员的 MOC 一个都没被打开过 ——
+        #   **人要的是「宽入口」，不是「精确分类」**。而宽入口的价值在于
+        #   「能在 142 个标题里决定点哪个」，那需要摘要，不需要更细的分类。
+        #
+        #   数据现成：derived 表 886 条 summary，零成本（一条批量 SQL，不做 N+1）。
+        _sum = {}
+        try:
+            _ids = ["bilibili:" + pid for _, pid in members if pid]
+            for i in range(0, len(_ids), 400):
+                _chunk = _ids[i:i + 400]
+                _ph = ",".join("?" * len(_chunk))
+                for r in con.execute(
+                        "SELECT item_uid, content FROM derived WHERE kind='summary' "
+                        "AND item_uid IN (%s)" % _ph, _chunk):
+                    _c = r["content"]
+                    # derived.content 是 JSON 编码的（字符串时带引号）—— 要解开，
+                    # 否则 MOC 里每条摘要都带着一对英文引号。
+                    try:
+                        _c = json.loads(_c) if isinstance(_c, str) else _c
+                    except (ValueError, TypeError):
+                        pass
+                    _sum[r["item_uid"]] = _c if isinstance(_c, str) else str(_c or "")
+        except Exception:
+            pass
         for t, pid in members:
             L.append("- [[%s]]" % note_filename({"title": t, "item_id": pid})[:-3])
+            _s = _sum.get("bilibili:" + (pid or "")) or ""
+            # ★ 跳过元信息开头（2026-11-04）。
+            #
+            #   实测 886 条 summary 普遍以「这是 UP 主「X」的…时长 44 分 28 秒，围绕…」开头 ——
+            #   前半句回答的是「这是什么视频」，不是「这视频讲了什么」。
+            #   而 MOC 需要的是后者：**人在 52 个标题里要决定点哪个，靠的是内容一句。**
+            #
+            #   所以从「围绕/主打/讲解/介绍/演示/盘点/对比/分析」这些动词处起算，
+            #   取它之后的第一句。找不到就退回原文。
+            import re as _re
+            _m = _re.search(r"(围绕|主打|主要|讲解|介绍|演示|盘点|对比|分析|拆解|展示|"
+                            r"讨论|梳理|记录|分享|论证|复盘|测试|测评)", _s)
+            if _m and _m.start() > 6:
+                _s = _s[_m.start():]
+            if _s:
+                # 取第一句（到第一个句号/问号/感叹号），限 60 字 ——
+                # 摘要是 60~200 字，整条贴上去会把 MOC 变成第二份笔记
+                _s = " ".join(str(_s).split())
+                for _p in ("。", "？", "！", ". "):
+                    _i = _s.find(_p)
+                    if 0 < _i < 60:
+                        _s = _s[:_i + 1]
+                        break
+                else:
+                    _s = _s[:60]
+                L.append("  " + _s)
         # 主题之间互链：共享成员 >= 3 的算「相关主题」。
         # 没有这一层，42 个 MOC 就是 42 个互不相连的孤岛，Graph View 里
         # 只能看到「视频 → 主题」的单层星形；有了它，主题之间也成网，
