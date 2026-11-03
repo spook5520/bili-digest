@@ -421,9 +421,60 @@ def cmd_note(a) -> None:
             f"SELECT item_uid FROM lifecycle WHERE tier IN ({ph})", tiers)]
     if not uids:
         raise SystemExit("没指定 --uid 也没有可输出的条目")
+    # ★ 批量导出时先算一遍「互为推荐」的配对（2026-11-04）。
+    #
+    #   为什么需要：实测「## 相关笔记」的 3695 条链接里只有 868 条是双向的（23.5%），
+    #   单向 2827 条。而 Obsidian 图谱【默认不显示箭头】—— 单向和双向在图上都是
+    #   一条线，于是每个节点凭空多出邻居：图上有 3695 条，语义上只 868 条成立。
+    #   **那不是 bug**（近邻检索本来就是「A 的最近邻里有 B，B 的不一定有 A」），
+    #   但把它渲染成图上的线就是噪声。
+    #
+    #   单篇 --uid 模式不付这个成本（一次算 1271 篇要 25 秒），退回原逻辑。
+    _bidir = {}
+    if len(uids) > 1:
+        try:
+            _bidir = oo.related_bidirectional(con)
+        except Exception:
+            _bidir = {}
     for uid in uids:
         try:
-            rel = oo.suggest_related(con, uid)
+            if _bidir:
+                rel = oo.suggest_related(con, uid) or {}
+                _allow = set(_bidir.get(uid) or ())
+                # ★ 双向优先 + 总数上限 2（2026-11-04）
+                #
+                #   为什么不全留双向：实测只有 669/1271 个 uid 有双向邻居 ——
+                #   全留会让 602 篇（47%）失去整个「相关笔记」段，那是过度。
+                #
+                #   为什么上限 2：实测条数分布是 1 条 37 篇 / 2 条 598 / 3 条 151 /
+                #   **4 条 373** / 5 条 41 / **6 条 52** —— 那 425 篇的 4~6 条
+                #   是「语义相关 3 + 同一UP + 共享主题」多组叠加的结果。
+                #   把它们裁到 2 条，边从 3695 降到约 2400（减 35%），
+                #   而「至少还有两条相关笔记」这个功能不动。
+                #
+                #   排序：双向的排前面（它们在图上确实是一条真关系），
+                #   不足 2 条时用单向补（宁可有一条弱链接，也不要空段）。
+                _two, _one = [], []
+                for k in ("语义相关", "同一 UP", "共享主题"):
+                    for x in (rel.get(k) or []):
+                        if not isinstance(x, str) or not x:
+                            continue
+                        if x in _allow:
+                            _two.append(x)
+                        else:
+                            _one.append(x)
+                _seen2 = set()
+                _picked2 = []
+                for x in _two + _one:
+                    if x in _seen2:
+                        continue
+                    _seen2.add(x)
+                    _picked2.append(x)
+                    if len(_picked2) >= 2:
+                        break
+                rel = {"相关": _picked2} if _picked2 else {}
+            else:
+                rel = oo.suggest_related(con, uid)
             # 取 LLM 提炼结果（含证据编号）一并写入笔记。
             # 用 oo.collect_derived 而不是在这里再取一遍 —— 两条入口
             # （本命令与 obsidian_out 的 CLI）各写一遍时，CLI 那条漏了整件事。

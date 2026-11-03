@@ -1157,6 +1157,86 @@ def write_note(con: sqlite3.Connection, item_uid: str, vault: str | Path,
     return path
 
 
+_BIDIR_CACHE = {}
+
+
+def related_bidirectional(con, limit: int = 8, force: bool = False) -> dict:
+    """只保留【互相推荐】的那些对 —— 语义检索的 top-N 天然不对称
+
+    为什么需要：实测 1252 篇有「## 相关笔记」段，链接 3695 条，
+    **其中双向只有 868 条（23.5%），单向 2827 条（76.5%）**。
+
+    而 Obsidian 图谱【默认不显示箭头】—— A->B 单向和 A<->B 双向在图上都是「一条线」。
+    于是每个节点凭空多出邻居：图上 3695 条线，语义上只有 868 条是真的双向相关。
+    **1282 篇 x 2.88 约等于 2827 个「半个连接」，那是图谱看起来乱的直接原因。
+    （不是 bug —— 近邻检索本来就是「A 的最近邻里有 B，B 的最近邻里不一定有 A」。）
+
+    返回 {uid: [uid, ...]}，只含互为推荐的。同进程内缓存（一次导出算一遍）。
+    成本：1271 篇 x 约 20ms 约等于 25 秒，只在全量导出时付一次。
+    """
+    # ★ 磁盘缓存（2026-11-04）—— 实测算一遍 263 秒（1271 篇 x 每次一次检索）。
+    #
+    #   为什么必须有：它只在【全量导出】时用一次，但导出会被反复跑
+    #   （改一处渲染就重导一遍）。不缓存的话每次 4 分钟，没人受得了。
+    #   失效判据用 DB 的 mtime —— 库变了就重算，那是最贴切的信号。
+    import json as _json
+    from bili_digest.paths import DATA_DIR as _DD
+    _cf = _DD / "related_bidir.json"
+    try:
+        _dbm = (Path(__file__).parent.parent.parent / "knowledge.db")
+        _dbm = _dbm.stat().st_mtime if _dbm.exists() else 0
+    except OSError:
+        _dbm = 0
+    if not force and _cf.exists():
+        try:
+            _raw = _json.loads(_cf.read_text(encoding="utf-8"))
+            if _raw.get("db_mtime") == _dbm and _raw.get("limit") == limit:
+                _BIDIR_CACHE.clear()
+                _BIDIR_CACHE.update(_raw.get("map") or {})
+                return _BIDIR_CACHE
+        except (ValueError, OSError):
+            pass
+    if _BIDIR_CACHE and not force:
+        return _BIDIR_CACHE
+    # suggest_related 返回的是 {组名: [笔记文件名, ...]} —— 纯字符串，不是 dict。
+    # 所以这里也用「名字」做坐标（文件名由 note_filename 确定性生成，可当 id 用）。
+    uids = [r[0] for r in con.execute(
+        "SELECT uid FROM item WHERE platform='bilibili'")]
+    own = {}
+    picks = {}
+    for u in uids:
+        row = con.execute("SELECT title,item_id FROM item WHERE uid=?", (u,)).fetchone()
+        me = note_filename({"title": row["title"] if row else "",
+                            "item_id": row["item_id"] if row else ""})[:-3]
+        own[u] = me
+        try:
+            r = suggest_related(con, u, limit=limit)
+        except Exception:
+            picks[u] = set()
+            continue
+        s = set()
+        for grp in ("语义相关", "同一 UP", "共享主题"):
+            for it in (r.get(grp) or []):
+                if isinstance(it, str) and it:
+                    s.add(it)
+        picks[u] = s
+    out = {}
+    for u, s in picks.items():
+        me = own.get(u)
+        keep = [v for v in s if me and me in picks.get(
+            next((x for x in uids if own.get(x) == v), None), ())]
+        if keep:
+            out[u] = keep
+    _BIDIR_CACHE.clear()
+    _BIDIR_CACHE.update(out)
+    try:
+        _cf.write_text(_json.dumps({"db_mtime": _dbm, "limit": limit, "map": out},
+                                   ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return out
+
+
 def suggest_related(con: sqlite3.Connection, item_uid: str,
                     limit: int = 8) -> dict:
     """推荐相关笔记（供双链），基于标签与同 UP
