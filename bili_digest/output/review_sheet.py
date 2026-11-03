@@ -398,6 +398,20 @@ def _anchors(ctx: dict, provided: dict, limit: int = 4, min_len: int = 10) -> li
                     b = nb
             if len(q) < min_len or q in seen:
                 continue
+            # ★ 去掉所有换行与连续空白。
+            #   实测（BV1BXZkBFEA8）：一条 quote 里带换行，`> - ` 的前缀只覆盖第一行，
+            #   后面几行变成裸文本漂在 callout 外面 —— 在 Obsidian 里渲染成
+            #   「折叠块 + 外面一段没人认领的文字」，看起来像数据坏了。
+            import re as _re_q
+            q = _re_q.sub(r"\s+", " ", q).strip()
+            # ★ 过滤「同一小段重复刷屏」的文本。
+            #   实测：弹幕块里「爆了」×86 字、「可爱」×88 字 ×4 条，全都进了锚点，
+            #   零信息却占掉 callout 的四行。判据是「高频重复单元」：
+            #   取前 8 个字，看它们在全文里重复出现的密度；密度过高就是刷屏。
+            if len(q) >= 16 and q[:8] and q.count(q[:8]) >= 3:
+                continue
+            if len(set(q)) <= max(3, len(q) // 12):
+                continue
             seen.add(q)
             loc = _loc(b)
             cand.append((0 if loc else 1, loc, q[:120]))
