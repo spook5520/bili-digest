@@ -612,7 +612,7 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
                 con.close()
             except Exception:
                 pass
-            return __import__("json").dumps(out, ensure_ascii=False)
+            return _jsonl(out)
 
         # ★ 横向问题走 kb_synthesize（2026-11-04）。实测：
         #   「我收藏里关于 RAG 都讲了什么」被问了 4 次，4 次都只调 kb_search（block 粒度），
@@ -640,7 +640,7 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
                         con.close()
                     except Exception:
                         pass
-                    return __import__("json").dumps(out, ensure_ascii=False)
+                    return _jsonl(out)
         except Exception:
             pass
 
@@ -682,7 +682,7 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
                 con.close()
             except Exception:
                 pass
-            return __import__("json").dumps(out, ensure_ascii=False)
+            return _jsonl(out)
         # ★ verdict=no 优先判「没有」—— 不管命中多少评论。
         #   实测踩到：查「zzz不存在的东西」时 verdict=no，但候选池里有一堆
         #   只是碰巧共现的评论，于是 state 落进 mentioned_only，说成

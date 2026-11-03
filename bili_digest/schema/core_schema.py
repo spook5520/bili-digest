@@ -530,6 +530,21 @@ def block_hash(kind: str, text: str, offset_sec=None, seq=None) -> str:
     必须保持逐字节相同，否则全部已有 hash 失配、内容重复入库
     （subtitle 的 hash 里就有 "|None|"）。
     """
+    # ★ 整数值要还原成 int（2026-11-04 修）。
+    #
+    #   踩到的形态：某条 subtitle 的 offset_sec 库里是 0.0（REAL 列），
+    #   而写 hash 时传的是整数 0 —— f"{0}" == "0" 但 f"{0.0}" == "0.0"，
+    #   于是每次重算都对不上，test_db_hashes_match_function 一直红。
+    #
+    #   全库实测：用原样公式有 1866 条不符（danmaku 690 / subtitle_seg 128 /
+    #   subtitle 1048），而用「整值还原 int」公式有 297050 条对上 ——
+    #   所以统一到后者：整数写整数，小数保留小数。
+    if offset_sec is not None:
+        try:
+            _f = float(offset_sec)
+            offset_sec = int(_f) if _f == int(_f) else _f
+        except (TypeError, ValueError):
+            pass
     return hashlib.md5(
         f"{kind}|{offset_sec}|{seq}|{text}".encode("utf-8")).hexdigest()
 
