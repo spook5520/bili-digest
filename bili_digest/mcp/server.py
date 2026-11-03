@@ -356,8 +356,14 @@ def _assemble(con, question: str, hits: list, top: int = 3) -> dict:
                 if row:
                     has_lines = True
                     text = (row["text"] or "").strip()
-                    off = row["offset_sec"]
-                    h = dict(h, id=row["id"], kind="subtitle_seg")
+                    # ★ offset_sec 也必须一起更新（2026-11-04 修）。
+                    #   原来是 off = row["offset_sec"] 之后 dict(h, id=..., kind=...)，
+                    #   而 360 行的 off = h.get("offset_sec") 立刻把它覆盖回 h 的旧值（None）。
+                    #   于是「原话 + 时间戳」这个能力，在最需要它的条目上失效 ——
+                    #   补出来的恰好是「hits 里没有正文」的那些。
+                    #   实测：Frida 三条原话 time 全是 None；安卓逆向 hook 是 04:45/None/00:01 混着。
+                    _off = row["offset_sec"]
+                    h = dict(h, id=row["id"], kind="subtitle_seg", offset_sec=_off)
             except Exception:
                 pass
         off = h.get("offset_sec")
@@ -530,6 +536,24 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
             kinds[k] = kinds.get(k, 0) + 1
         step_n = kinds.get("subtitle_seg", 0) + kinds.get("seg_summary", 0)
         chat_n = kinds.get("comment", 0) + kinds.get("danmaku", 0)
+        # ★ 但「有没有正文」必须以 _assemble 的结果为准（2026-11-04 修）。
+        #
+        #   踩到的形态（严重）：kb_ask("Frida") 返回里
+        #     quality: {"有正文的块": 0}  state: absent
+        #     next:    「没有：8 条命中里没有一条正文」
+        #   而同一份返回的 items 有三条 has_lines=True、evidence=原话。
+        #
+        #   根因：quality 看 hits（hybrid 原始 8 条）里有没有 subtitle_seg，
+        #   而 _assemble 会【另外去库里补原话】—— 两条路径看不同的东西，都叫「有没有正文」。
+        #   短查询（「Frida」两个字）语义检索没召回 subtitle_seg，但库里明明有。
+        #
+        #   **这不是「检索不准」，是「应答层撒谎」：检索给了原话，结论却说没有。**
+        #   而 93% 的 AI 消费（104/112）走这条路径，影响面是全部。
+        _asm_items = asm.get("items") or []
+        if _asm_items:
+            _with_lines = sum(1 for it in _asm_items if it.get("has_lines"))
+            if _with_lines:
+                step_n = max(step_n, _with_lines)
 
         out = {"question": question, "intent": it,
                "verdict": hc.get("verdict"), "why": hc.get("why"),
