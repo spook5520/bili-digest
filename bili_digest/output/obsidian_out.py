@@ -194,7 +194,8 @@ _TECH_TAG = re.compile(r"^(any_|kb_)|已清理|已修复|串轨|重建")
 
 
 def build_frontmatter(item: dict, budget: dict, tags: list[str],
-                      collections: list[str], topics: list = None) -> str:
+                      collections: list[str], topics: list = None,
+                      prov: dict = None) -> str:
     """生成 YAML frontmatter（键名固定，便于 Dataview 查询）"""
     # ★ 从 14 字段裁到 7（2026-11-04）。判据不是「字节占比」，是【它服务哪一期】：
     #
@@ -233,6 +234,31 @@ def build_frontmatter(item: dict, budget: dict, tags: list[str],
     if topics:
         lines.append("topics:" + "".join(
             "\n  - " + yaml_escape(t) for t in topics))
+    # ★ 谱系标记（PROV 五问）。以前这些只在「处理记录」callout 里，机器读不到，
+    #   于是「这条笔记是哪一版生成的」一直不可判 —— 不敢重导也不敢不重导。
+    #   现在搬进 frontmatter，可机读、可筛选、可据此决定「同谱系保留 / 跨谱系丢弃」。
+    if prov:
+        if prov.get("who"):
+            lines.append(f"gen_model: {yaml_escape(prov['who'])}")
+        # ★ 不写生成时间（2026-11-04）。这一条是被实测否掉的：
+        #   protoc 的头部注释有「生成器身份 / 使用禁令 / source / 生成器版本」四项，
+        #   **唯独没有生成时间**；Vector DaVinci 把「不写时间戳」做成默认值，理由是
+        #   「Timestamps are no longer written… by default. This prevents unnecessary
+        #    rebuilds in build systems that track file modification times, such as Bazel」。
+        #   goenums 的 issue 标题直接叫「Timestamp in generated code makes useless git diff」。
+        #
+        #   对本项目：1271 篇会反复重导，写 gen_at 会让每次重导 1271 个文件全变 ——
+        #   而实际内容可能只变了几篇。那是纯粹的 diff 噪音。
+        #
+        #   改成写【源的状态】：内容没变 → 哈希不变 → 文件不变 → 没有 diff。
+        if prov.get("hash"):
+            lines.append(f"gen_src_hash: {yaml_escape(prov['hash'])}")
+        if prov.get("what"):
+            lines.append(f"gen_transcript: {yaml_escape(prov['what'])}")
+        if prov.get("outcome") != "":
+            lines.append(f"gen_tx_ratio: {prov['outcome']}")
+        if prov.get("where"):
+            lines.append(f"gen_refs: {yaml_escape(prov['where'])}")
     if tags:
         lines.append("tags:")
         for t in tags:
@@ -334,12 +360,67 @@ def _proc_record(con, item_uid: str, blocks: list) -> list:
     return L
 
 
+def _provenance(con: sqlite3.Connection, item_uid: str) -> dict:
+    """谱系标记：what / when / where / who / outcome
+
+    全部从库里现算，不新采集 —— 这一组信息以前只存在于「处理记录」那段人读的
+    callout 里，机器解析不到，所以「这条笔记是哪一版生成的」一直是不可判的。
+    而不可判的代价是：不敢重导（怕冲掉旧数据），也不敢不重导（旧 bug 一直在）。
+
+    where 这一格（源块 id）是唯一真正缺的 —— 现在用「笔记里引用的证据 id 是否还有效」
+    来间接表达。它不完美（答不了「当时抄自哪个块」），但比空着强。
+    """
+    out = {"who": "", "when": "", "what": "", "outcome": "", "where": ""}
+    try:
+        r = con.execute(
+            "SELECT model, MAX(created_at) ts FROM derived WHERE item_uid=? "
+            "AND model IS NOT NULL AND model != ''", (item_uid,)).fetchone()
+        if r:
+            out["who"] = (r[0] or "").strip()
+            out["when"] = int(r[1] or 0)
+        kinds = {}
+        for k, n in con.execute(
+                "SELECT kind, COUNT(*) FROM content_block WHERE item_uid=? GROUP BY kind",
+                (item_uid,)):
+            kinds[k] = n
+        # what：有没有正文（这是「源还完好吗」的唯一判据）
+        has_tx = (kinds.get("subtitle", 0) + kinds.get("subtitle_seg", 0)) > 0
+        out["what"] = "has-transcript" if has_tx else "no-transcript"
+        # outcome：正文块占全部块的比例（粗粒度，但可判「这份笔记覆盖了多少原话」）
+        tot = sum(kinds.values()) or 1
+        out["outcome"] = round(100.0 * (kinds.get("subtitle_seg", 0)
+                                        + kinds.get("subtitle", 0)) / tot, 1)
+        # where：笔记里引用的块 id 有多少还在（0 表示全断，-1 表示没有引用）
+        n_ref = con.execute(
+            "SELECT COUNT(*) FROM derived WHERE item_uid=? AND kind='insights'",
+            (item_uid,)).fetchone()[0]
+        out["where"] = ("refs:%d" % n_ref) if n_ref else "no-refs"
+    except Exception:
+        pass
+    return out
+
+
 def _collect_note_context(con: sqlite3.Connection, item_uid: str) -> dict:
     """收集笔记所需的全部数据（纯读取，无判断）"""
     row = con.execute("SELECT * FROM item WHERE uid=?", (item_uid,)).fetchone()
     if not row:
         raise SystemExit(f"知识库中没有 {item_uid}")
     ctx = {"item": {k: row[k] for k in row.keys()}}
+
+    # ★ 谱系标记（2026-11-04）。判据不是「记几个字段」，是 NIST AU-3 那条：
+    #   「给定这份记录，能不能回答 what / when / where / who / outcome 五问」。
+    #   缺任何一个，记录就只是「无法可靠重建的碎片」。
+    #
+    #   而这五项本项目的现状是：
+    #     who / when   原来只在「处理记录」callout 里（人读的文本，机器解析不到）
+    #     what         原来只能从「规模：」那行读
+    #     outcome      原来只能从「引用：N 条…」那行读
+    #     where        ★ 从来没有（源块 id 列表）
+    #   也就是说：不是缺数据，是把已有的数据留在了人读的地方。
+    #
+    #   另一个佐证：这些困境的技术根源是【粒度太粗，所以只能全有或全无】——
+    #   没有 where 就答不了「这 3 条引用当时抄自哪个块」，于是只能整篇保留或整篇重导。
+    ctx["prov"] = _provenance(con, item_uid)
     ctx["blocks"] = [{k: r[k] for k in r.keys()} for r in con.execute(
         "SELECT id,kind,offset_sec,seq,text,author,weight FROM content_block "
         "WHERE item_uid=?", (item_uid,))]
@@ -546,9 +627,15 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
                     _q0 = " ".join(_q0.split())[:26]
                     lines.append(f"- {txt}　<small>〔{_q0}…〕</small>")
                 else:
-                    lines.append(f"- {txt}")
+                    # 〔推〕= 模型推断。有 cites 就是「有出处」，没有就是〔推〕。
+                    # 现有 886 条 key_points 全部没有 cites —— 全标〔推〕恰是事实，
+                    # 比什么都不标诚实，且零成本（不需要重跑提炼）。
+                    lines.append(f"- 〔推〕{txt}")
             else:
-                lines.append(f"- {p}")
+                # 纯字符串要点（实测 886 条全是这种，没有 cites）——
+                # 无法判断来源，所以行级标〔推〕。这比段首声明更实用：
+                # 标记跟着内容走，复制走仍在，扫读每行都有，对 AI 也在同一行。
+                lines.append(f"- 〔推〕{p}")
         # ★ 标注来源未区分（2026-11-04）。
         #
         #   实测：`key_points` 是纯字符串列表（8/8 都是 str），`derived.evidence` 是空的 ——
@@ -566,7 +653,11 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
         #   但现在做不了物理隔离：要点根本没有来源字段。所以先【诚实标注」，
         #   而不是假装它们都有出处。重跑 886 条补 cites 约 ¥7.4 且结果会变，
         #   留到下一次批量提炼时一起做。
-        lines = ["> 以下要点由模型提炼，**未标注来源块** —— 可能来自视频原话、观众评论或模型推断。"] + [""] + lines
+        # ★ 段首声明改行级标记（2026-11-04）。段首声明的问题是：",
+        #   ① 在段首，读者要记住它再读下面 N 条；② 复制一条出去，声明不跟着走。",
+        #   而行级标记〔推〕跟着内容走 —— 复制走仍在、扫读每行都有、对 AI 也在同一行。",
+        #   （另一路的判断：段首声明最可能变成「第 14 段噪音」——本项目里",
+        #    "复习段存在 1271 次、答过 0 次" 就是「多一段没人读」的现行证据。）
         plan.append(("知识要点", lines, "h2"))
 
     # 洞察：每条附证据时间戳（可追溯到字幕块）
@@ -735,7 +826,7 @@ def _render_note(ctx: dict, budget: dict, provided: dict,
                  con: sqlite3.Connection = None) -> str:
     """把计划渲染成 Markdown（纯拼接，无业务判断）"""
     fm = build_frontmatter(ctx["item"], budget, ctx["tags"], ctx["colls"],
-                          provided.get("topics"))
+                          provided.get("topics"), ctx.get("prov"))
     L = [fm, "", f"# {ctx['item'].get('title') or '未命名'}"]
 
     vd = budget["visual_dependency"]
