@@ -707,6 +707,33 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
         #    "复习段存在 1271 次、答过 0 次" 就是「多一段没人读」的现行证据。）
         plan.append(("知识要点", lines, "h2"))
 
+    # ★ 章节（2026-11-04）—— 「这 45 分钟里每一段在讲什么」
+    #
+    #   为什么需要：摘要回答「整体讲了什么」（60~200 字），知识要点回答「几个论断」，
+    #   但【没有一段回答「45 分钟里每一段在讲什么」】。想跳到某段只能去 B站开进度条。
+    #
+    #   做法：按 5 分钟窗口切，每组取【最长的 seg】当代表句。
+    #   实测（另一路）：66 分钟的《计算机网络》切成 13 段，顺序与一门课几乎一致
+    #   （07:39 分层 / 19:56 滑动窗口 / 23:03 CSMA/CD / 30:32 IP 首部 / 35:10 CIDR）。
+    #   而「取最长 seg」优于「组内第一段」（那是上一组的尾巴）和「实词最密」（讲细节的句子）。
+    #
+    #   成本：纯计算，零 LLM、零网络。**这是「按需」的一部分 —— 写哪篇算哪篇。**
+    #
+    #   限制：切出来是「代表句」不是「标题」。「每一层只负责一部分功能…」是一句讲述，
+    #   不是「3.1 分层模型」。要真标题得再过一次 LLM（约 ¥0.02/视频），先不做。
+    if con is not None and blocks:
+        try:
+            from bili_digest.output.enrich import chapters as _ch
+            _ch_list = _ch(con, item.get("uid") or "")
+            if _ch_list:
+                lines = []
+                for c in _ch_list:
+                    _m, _s = divmod(c["t"], 60)
+                    lines.append("- `%02d:%02d` %s" % (_m, _s, c["text"]))
+                plan.append(("章节", lines, "h2"))
+        except Exception:
+            pass
+
     # 洞察：每条附证据时间戳（可追溯到字幕块）
     if provided.get("insights"):
         by_id = {b["id"]: b for b in blocks}
