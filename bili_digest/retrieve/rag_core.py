@@ -1344,7 +1344,16 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     except Exception:
         pass          # 词表未建时保持原查询（不影响功能）
 
-    # ★ 同义词扩展（2026-11-04，环境变量开关，默认关）
+    # ★ 查询扩展试过两次，都不接（2026-11-04 删代码，结论留在
+    #   bili_digest/quality/experiments.py 的 EXPERIMENTS["query_expand_cooccur"]
+    #   和 EXPERIMENTS["query_expand_synonyms"]）：
+    #     共现扩展   topic 档 n=200  nDCG -0.1347（p<0.0001）  显著有害
+    #     人工同义词表 fragment 档 -0.0097 / topic 档 -0.0334  两个档位都为负
+    #   **删的是代码，不是结论** —— 那一夜的「不要重造一遍再测一遍」靠的就是登记簿。
+    #
+    # 以下 15 行是被删的开关原文，留作 git log 之外的对照：
+    #   KB_QUERY_EXPAND=1 时，把 q_vec 换成 expand_by_synonyms(q_vec)。
+    #   默认关，所以删掉它不改变任何行为。
     #
     #   为什么用开关而不是参数：eval_retrieval 的 run() 不往 hybrid 传这些，
     #   而 A/B 需要「同一份代码、只切一个开关」。
@@ -1371,14 +1380,7 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     #     QE 的靶场是 topic 档（短、有词汇鸿沟，TREC topic 那种形态），
     #     而那里共现扩展的读数是 nDCG -0.1347（n=200, p<0.0001）—— 显著有害。
     #     **要判「同义词表对短查询有没有用」，得先在 topic 档跑一次。**
-    if _os.environ.get("KB_QUERY_EXPAND", "").strip() not in ("", "0"):
-        try:
-            from bili_digest.distill.query_expand import expand_by_synonyms as _ex
-            _q3 = _ex(q_vec)
-            if _q3 and _q3 != q_vec:
-                q_vec = _q3
-        except Exception:
-            pass
+    # （扩展开关已删 —— 见上方登记簿，两个档位都为负）
 
     # ── 消融开关：把某一路关掉，用来回答「这个组件到底有没有用」──
     #
