@@ -1702,6 +1702,9 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
         if kinds and row["kind"] not in kinds:
             _drop("kind", bid)
             continue
+        if _EXCLUDED and row["kind"] in _EXCLUDED:
+            _drop("excluded_kind", bid)
+            continue
         if item_filter and row["item_uid"] != item_filter:
             _drop("item", bid)
             continue
