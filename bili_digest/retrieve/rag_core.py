@@ -1344,6 +1344,25 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     except Exception:
         pass          # 词表未建时保持原查询（不影响功能）
 
+    # ★ 同义词扩展（2026-11-04，环境变量开关，默认关）
+    #
+    #   为什么用开关而不是参数：eval_retrieval 的 run() 不往 hybrid 传这些，
+    #   而 A/B 需要「同一份代码、只切一个开关」。
+    #   **默认关的理由**：还没跑过 A/B。上一轮共现扩展就是「看着合理就接了」，
+    #   带着 nDCG −0.1347 躺了半年 —— 这次先测再决定。
+    #
+    #   为什么用人工表而不是库内共现：实测共现把「Frida」扩成了「friday」
+    #   （某个视频同时说了两者，而 friday 的 df 小 -> strength 高）。
+    #   人工表不会扩错，代价是覆盖面窄（19 个词条）。
+    if _os.environ.get("KB_QUERY_EXPAND", "").strip() not in ("", "0"):
+        try:
+            from bili_digest.distill.query_expand import expand_by_synonyms as _ex
+            _q3 = _ex(q_vec)
+            if _q3 and _q3 != q_vec:
+                q_vec = _q3
+        except Exception:
+            pass
+
     # ── 消融开关：把某一路关掉，用来回答「这个组件到底有没有用」──
     #
     # 为什么要有它：此前只有「当前配置」的读数，没有「去掉某个组件会怎样」，
