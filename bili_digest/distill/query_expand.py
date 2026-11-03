@@ -209,3 +209,73 @@ def main() -> int:
 
 if __name__ == "__main__":
     main()
+
+
+# ★ 人工同义词表（2026-11-04）
+#
+#   为什么不接上面的共现扩展：实测把「Frida」扩成了「friday」——
+#   某个视频里同时说了 Frida 和 Friday，而 strength = co / sqrt(df_a × df_b)，
+#   friday 的 df 很小 -> 分母小 -> strength 高。稀有词碰巧共现被当成了强相关。
+#   而模块开头「已评估 2026-10」的 nDCG -0.1347（n=200, p<0.0001）是同一病因的量化版。
+#
+#   为什么这个表可行：
+#     ① 库只有 1294 条目、主题集中（top12 topic 覆盖大半），几十个词就够
+#     ② 人写的表不会把工具名扩成星期几
+#     ③ 零延迟、零 token、可解释、可审计
+#     ④ 依据：QE 综述（arXiv 2509.07794）说 QE 是短查询的标准解法，
+#        但 topic drift 是核心风险、且要 cost-aware invocation ——
+#        手写表同时解决这两条（不会 drift，零成本）
+#
+#   表里的词全部来自真实 query_log 的 34 个短查询 + 库的 top12 topic。
+#   不做自动发现同义词 —— 那正是 friday 的来源。
+SYNONYMS = {
+    # 安卓逆向（query_log 里最高频：安卓逆向 hook 13 次 + Frida 系列 15 次）
+    "frida": ["hook", "安卓逆向", "动态调试", "xposed"],
+    "逆向": ["破解", "反编译", "ida", "jadx", "hook", "frida"],
+    "hook": ["frida", "xposed", "注入", "逆向"],
+    "xposed": ["frida", "hook", "模块"],
+    "jadx": ["反编译", "逆向", "apk"],
+    # 检索 / RAG（「检索」11 次 + RAG 相关 9 次）
+    "rag": ["检索增强", "向量检索", "知识库", "embedding", "分块"],
+    "检索": ["向量检索", "rrf", "embedding", "召回", "bge"],
+    "向量": ["embedding", "bge", "检索", "召回"],
+    "知识库": ["rag", "检索", "obsidian"],
+    # 效率工具 / 开源工具（库的 top2 topic）
+    "效率": ["效率工具", "快捷键", "自动化", "工作流"],
+    "开源": ["开源工具", "开源软件", "github", "自建"],
+    "工具": ["效率工具", "开源工具", "软件", "脚本"],
+    # Windows / 操作系统
+    "windows": ["win11", "win10", "系统", "优化"],
+    "系统": ["windows", "linux", "操作系统", "重装"],
+    "linux": ["debian", "ubuntu", "终端", "命令行"],
+    # 游戏模组
+    "模组": ["mod", "minecraft", "我的世界", "整合包"],
+    "minecraft": ["我的世界", "模组", "mod", "整合包"],
+    # 弹幕 / B站
+    "弹幕": ["b站", "弹幕文化", "互动"],
+    "b站": ["弹幕", "短视频", "up主"],
+    # 性能优化
+    "性能": ["优化", "性能优化", "卡顿", "帧率"],
+}
+
+
+def expand_by_synonyms(query: str, max_terms: int = 3) -> str:
+    """按人工同义词表扩展查询 —— 命中就拼上，不命中就原样返回
+
+    为什么用它而不是 expand_query：
+      expand_query 用 keyword_block 共现，实测把「Frida」扩成「friday」。
+      这里只认手写的表 —— 表里没有就绝不扩展，宁可少扩也不扩错。
+
+    拼法：原查询在前、扩展词在后，空格拼接（hybrid 会把整串当一条 query 编码）。
+    """
+    s = (query or "").strip()
+    if not s:
+        return s
+    low = s.lower()
+    added = []
+    for k, vs in SYNONYMS.items():
+        if k in low:
+            for v in vs:
+                if v.lower() not in low and v not in added:
+                    added.append(v)
+    return s + (" " + " ".join(added[:max_terms]) if added else "")
