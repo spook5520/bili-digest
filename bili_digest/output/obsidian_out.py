@@ -724,12 +724,24 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
             agg["mismatch"] += st["mismatch"]
             tags = list(st["ok"]) + ["↻" + t for t in st["real"]] + [t + "?" for t in st["unk"]]
             line = "- " + claim
-            # 洞察段不挂行尾时间戳：实测 1271 篇里洞察段 336 真 / 833 个 00:00 / 221 个 00:00?，
-            # 假定位率 76%（洞察是 LLM 判断，derived 块没有时间轴）。
-            # 而复习段 1583 真 / 555 个 00:00，真率 74%（那是从字幕段抄来的原话锚点）。
-            # 所以不是「密度」问题，是「哪一段配得上时间戳」的问题。
-            if False:
-                line += "  " + _q + " ".join(tags) + _q
+            # ★ 洞察段的时间戳：只留能查到块的那些（2026-11-04 修正）。
+            #
+            #   原先我把它整个关掉了，理由是「洞察段 76% 是 00:00 假定位」。
+            #   那个判断只对了一半 —— 关掉之后连【能查到的】也不写了，等于把真值一起扔了。
+            #
+            #   实测数据（另一路查的）：derived.insights 是 [{"claim":..., "cites":[块id]}],
+            #   时间戳从 cites 的 offset_sec 算出来，源数据还在：
+            #     可解析 3611 条 -> 能查到块 2139 条（59.2%），查不到 1472 条（40.8%）
+            #   -> 恢复渲染：约 1074 个能重建，约 740 个永久丢失（块 id 已失效）
+            #   -> 不恢复：1814 个全部丢失，连那 1074 个能救的也不写
+            #
+            #   所以正确的做法是【分档】而不是【全关】：
+            #     st["ok"]    引用与块都对得上  -> 直接写时间戳
+            #     st["real"]  自愈过的（↻）     -> 写，但标 ↻
+            #     st["unk"]   查不到块的        -> 【不写】—— 那是 00:00 的来源
+            _ts_keep = list(st.get("ok") or []) + ["↻" + t for t in (st.get("real") or [])]
+            if _ts_keep:
+                line += "  " + _q + " ".join(_ts_keep) + _q
             if st["mismatch"]:
                 line += "  " + _q + "⚠ %d 条错位" % st["mismatch"] + _q
             if st["missing"]:
