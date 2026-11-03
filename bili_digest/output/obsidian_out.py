@@ -524,11 +524,49 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
         for p in provided["key_points"]:
             if isinstance(p, dict):
                 txt = p.get("point") or ""
-                # cites 可能是 [{id, quote}]，走 cite_ids 只取编号
-                cs = _ex.cite_ids(p.get("cites"))
-                lines.append(f"- {txt}" + (f"　`证据 {', '.join(map(str, cs))}`" if cs else ""))
+                # ★ 从「显示 id」改成「显示 quote」（2026-11-04）。
+                #
+                #   依据：我们的引用失效不是 link rot（外部资源腐烂），是 id rot
+                #   （内部编号漂移）—— 一次 seg_boundary 重建让 6463 条引用同时失效。
+                #   学术界的年化率模型在这里用不上（他们 70%/10 年，我们 81%/3 天）。
+                #
+                #   而五种修法里唯一「永不失效」的是「只存引文不存 id」：
+                #   `cites = [{id: 318874, quote: "原文那句话"}]` —— quote 已经在库里，
+                #   只是此前被当备用（失效时才拿来回查）。现在把它提到主位。
+                #
+                #   ReadTheDocs 链接最佳实践的原话：「链接文本要能独立成立，
+                #   不依赖链接本身可用」—— id 死了，读者仍能从文本知道它指向什么。
+                #
+                #   显示第一个 quote 的前 26 字：再多要点就变长了，而这里的作用是
+                #   「让读者知道这条判断有出处」，不是「把出处全文抄一遍」。
+                _qs = [str(c.get("quote") or "").strip() for c in (p.get("cites") or [])
+                       if isinstance(c, dict) and c.get("quote")]
+                _q0 = next((q for q in _qs if q), "")
+                if _q0:
+                    _q0 = " ".join(_q0.split())[:26]
+                    lines.append(f"- {txt}　<small>〔{_q0}…〕</small>")
+                else:
+                    lines.append(f"- {txt}")
             else:
                 lines.append(f"- {p}")
+        # ★ 标注来源未区分（2026-11-04）。
+        #
+        #   实测：`key_points` 是纯字符串列表（8/8 都是 str），`derived.evidence` 是空的 ——
+        #   也就是说【提炼时就没记来源块】，无法追溯每条要点出自哪一块。
+        #
+        #   而库里块构成是 comment 73% · danmaku 24% · subtitle_seg 0.37% ——
+        #   在这种比例下，「要点混入观众观点」不是风险，是概率上的高发。
+        #   读者与 AI 看到的 8 条 bullet，没有任何信息能判断哪条是视频原话。
+        #
+        #   学术传统里这个问题的解法不是加前缀，是【物理分开容器】：
+        #   Zettelkasten 把「文献笔记（含摘录与出处）」和「永久笔记（自己重述）」分两个盒子放，
+        #   Cornell 分三栏。理由：「重述才是认知产物，摘录与重述是两种东西」。
+        #   前缀只在行首有效 —— 扫读时第一个被跳过，对 AI 更无效（与正文同层级）。
+        #
+        #   但现在做不了物理隔离：要点根本没有来源字段。所以先【诚实标注」，
+        #   而不是假装它们都有出处。重跑 886 条补 cites 约 ¥7.4 且结果会变，
+        #   留到下一次批量提炼时一起做。
+        lines = ["> 以下要点由模型提炼，**未标注来源块** —— 可能来自视频原话、观众评论或模型推断。"] + [""] + lines
         plan.append(("知识要点", lines, "h2"))
 
     # 洞察：每条附证据时间戳（可追溯到字幕块）
