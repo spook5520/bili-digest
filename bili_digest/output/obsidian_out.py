@@ -232,7 +232,11 @@ def build_frontmatter(item: dict, budget: dict, tags: list[str],
     try:
         _ex = item.get("extras")
         _d = json.loads(_ex) if isinstance(_ex, str) else (_ex or {})
-        _v = _d.get("view")
+        # view 和 play 是同一个概念（播放量）的两个键名 ——
+        # 实测：旧抓取路径写 play（1187 条），新路径写 view（107 条），
+        # 没有一条同时有两个。而这里只读 view，所以那 1187 条的 views 字段一直是空的。
+        # 这是「写了但没接到出口」的第 N 次：数据在库里，前端只认一个键名。
+        _v = _d.get("view") if _d.get("view") is not None else _d.get("play")
         if _v is not None:
             lines.append(f"views: {int(_v)}")
     except Exception:
