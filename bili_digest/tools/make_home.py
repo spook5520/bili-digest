@@ -65,6 +65,45 @@ def main(out: str = "_vault/_首页.md") -> int:
             L.append("> `%02d:%02d` %s" % (m, s, " ".join((pk["text"] or "").split())[:100]))
     L.append("")
 
+    # ★ 「同一件事的多期」（2026-11-04）—— Louvain 唯一做得到、而 MOC 做不到的事。
+    #
+    #   68 个 2~4 成员的社区里，61 个（90%）组内有 same_author / same_batch 边 ——
+    #   那是「讲同一件事的 2~4 期」。而 MOC 按 topic 归、不看内容相似，结构上做不到。
+    #
+    #   实测样本（真好的）：
+    #     8Store V6 更新概览 + 全新的 Windows8.1 应用商店
+    #     Keynote 做平面动画 + 6 个 Mac 使用技巧
+    #     传送门2 搭网站 + 传送门必须弯曲重力 + 山脉生成器
+    #
+    #   ★ 判据必须严：第一版「组内有任一对同 UP 边」就收，5 组里只有 1 组真的好
+    #     （3 条组里可能只有 2 条相关）。改成「组内【每一对】都要有强边」。
+    L += ["## 同一件事的多期（Louvain 找到的）", ""]
+    _strong_sql = ("SELECT 1 FROM edge WHERE kind IN ('same_author','same_batch') "
+                   "AND ((src=? AND dst=?) OR (src=? AND dst=?)) LIMIT 1")
+    _shown = 0
+    for _p in con.execute("SELECT comm_id, COUNT(*) n FROM community "
+                          "GROUP BY comm_id HAVING n BETWEEN 2 AND 3"):
+        mem = [r["item_uid"] for r in con.execute(
+            "SELECT item_uid FROM community WHERE comm_id=?", (_p["comm_id"],))]
+        if len(mem) < 2:
+            continue
+        if not all(con.execute(_strong_sql, (a, b, b, a)).fetchone()
+                   for i, a in enumerate(mem) for b in mem[i + 1:]):
+            continue
+        ts = []
+        for u in mem[:3]:
+            r = con.execute("SELECT title FROM item WHERE uid=?", (u,)).fetchone()
+            if r and r["title"]:
+                ts.append("[[%s]]" % r["title"][:30])
+        if len(ts) >= 2:
+            L.append("- " + " · ".join(ts))
+            _shown += 1
+        if _shown >= 5:
+            break
+    if _shown:
+        L += ["", "*按「内容相似」聚出来的，不是按主题词 —— MOC 按 topic 归，做不到这件事。*"]
+    L.append("")
+
     L += ["## 入口", "",
           "- [[_全部标签]] · 1701 个主题全在这里（MOC 只收成员 >= 3 的 101 个）",
           "- 笔记在 `B站/` 下，MOC 在 `_主题/` 下", ""]

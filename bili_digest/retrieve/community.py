@@ -108,14 +108,35 @@ def load_graph(con, kinds=None) -> dict:
     return adj
 
 
-def _local_move(adj, deg, m2, nodes, min_gain):
+def _local_move(adj, deg, m2, nodes, min_gain, resolution: float = 1.0):
     """阶段一：局部移动。返回 {节点: 社区标签}（标签为 0..k-1）
 
-    增益公式：[w(n→c) - w(n→cur)] - deg_n * (tot(c) - tot(cur)) / 2m
+    增益公式：[w(n→c) - w(n→cur)] - γ · deg_n · (tot(c) - tot(cur)) / 2m
 
     这条公式与标准形式（Blondel 2008）相差一个正系数与一个常量项
     （标准式含 -k_i²/(2m²)，对固定节点是常数），所以 argmax 一致 ——
     实测两种写法在同一状态上给出的选择相同。
+
+    ★ resolution（γ）—— 控制社区大小，此前隐含 γ=1.0：
+        γ < 1  倾向更大的社区（第二项被压低，"合并"更划算）
+        γ > 1  倾向更小的社区
+
+      **但实测结论是：本项目不该用它调大。**
+      γ=1 时出 104 个社区、中位 3 条、68 个只有 2~4 条、最大 120（没有兜底桶）。
+      看起来「太碎」，而碎的原因是【图和节点密】（1002 节点 / 28392 边，平均度 56.7）——
+      两个条目之间有 1 条边且与别处连接少，模块度就给高分，那是合法社区。
+      而 Fortunato & Barthélemy 2007（physics/0607100）说的分辨率极限问题在这里
+      方向是反的：理论上小于 √(2m)≈238 条边的社区会被【合并】，而实测是【碎】。
+
+      真正该做的不是「调大」，是【把 2~4 成员的社区当另一种产出用】：
+      那 68 组（175 条）里有一批是「讲同一件事的 2~4 期」
+      （实测：8Store V6 + Windows8.1 应用商店 = 同一件事的两期；
+        Keynote 动画 + Mac 使用技巧 = 同一 UP 同一类内容）——
+      **而这是 MOC 结构上做不到的**：MOC 按 topic 归、不看内容相似，
+      而 shared_topic 边是「共享主题词」，两条讲同一件事的必然共享大量 same_author/same_batch。
+
+      参数保留是为了能做对照实验，不是为了让默认值变。
+      依据：Reichardt & Bornholdt (2006) 与 Lambiotte et al. (2008)。
     """
     comm = {n: i for i, n in enumerate(nodes)}
     for _sweep in range(20):
@@ -133,7 +154,8 @@ def _local_move(adj, deg, m2, nodes, min_gain):
             for c, w in nb_comm_w.items():
                 if c == cur:
                     continue
-                gain = w - nb_comm_w.get(cur, 0.0) - deg_n * (tot[c] - tot[cur]) / m2
+                gain = (w - nb_comm_w.get(cur, 0.0)
+                        - resolution * deg_n * (tot[c] - tot[cur]) / m2)
                 if gain > best_gain + min_gain:
                     best, best_gain = c, gain
             if best != cur:
@@ -237,7 +259,8 @@ def load_keyword_graph(con, max_df_ratio: float = 0.04, max_group: int = 60) -> 
     return adj
 
 
-def louvain(adj: dict, max_pass: int = 10, min_gain: float = 1e-7) -> dict:
+def louvain(adj: dict, max_pass: int = 10, min_gain: float = 1e-7,
+            resolution: float = 1.0) -> dict:
     """完整 Louvain：两阶段交替，直到不再提升
 
     ★ 这里必须写清它此前缺了什么（实测定位到的）：
@@ -271,7 +294,7 @@ def louvain(adj: dict, max_pass: int = 10, min_gain: float = 1e-7) -> dict:
         cur_nodes = sorted(cur_adj)
         if len(cur_nodes) <= 1:
             break
-        comm = _local_move(cur_adj, cur_deg, m2, cur_nodes, min_gain)
+        comm = _local_move(cur_adj, cur_deg, m2, cur_nodes, min_gain, resolution)
         k = len(set(comm.values()))
         if k == len(cur_nodes):
             break                        # 没有合并 → 收敛
