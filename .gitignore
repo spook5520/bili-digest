@@ -128,3 +128,5 @@ _sig.py
 _sim_tier.py
 batch_state.json.bak-*
 _archive/tmp/
+_subtitle_probe.jsonl
+_subtitle_body.jsonl
