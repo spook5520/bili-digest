@@ -81,7 +81,11 @@ _anonymize.py
 _genericize.py
 _*.py
 # 但包的标准文件不参与那条规则
-!bili_digest/__init__.py
+# ★ 原来只写了 !bili_digest/__init__.py —— 那只覆盖根级一个，
+#   而 bili_digest/cli/commands/__init__.py 照样被 _*.py 吞掉（它以 _ 开头）。
+#   后果：发布产物里缺这个包标记，而它缺失在 Python 3.3+ 才不报错（隐式命名空间包），
+#   所以没人发现 —— 直到有人用严格打包或静态检查。
+!**/__init__.py
 !bili_digest/__main__.py
 !bili_digest/*/__init__.py
 .env
