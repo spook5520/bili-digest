@@ -94,6 +94,30 @@ def cmd_health(a) -> None:
 
 def cmd_stats(a) -> None:
     con = db_of(a)
+    # ★ --evidence：摘要的依据分布（2026-11-04 加）。
+    #
+    #   为什么单列一个开关而不塞进 stats()：它要逐条算（读 derived + 数块），
+    #   而 stats() 是几毫秒的计数。混在一起会让默认路径变慢。
+    #
+    #   它的用途是回答「我这批摘要多少条建立在正文上」——
+    #   而这个问题在不同抓取策略下答案完全不同（只抓评论 vs 补过字幕），
+    #   所以 README 里不给数字，让读者查自己的库。
+    if getattr(a, "evidence", False):
+        from bili_digest.output.obsidian_out import _provenance as _prov
+        cnt = {}
+        for r in con.execute("SELECT uid FROM item WHERE platform='bilibili'"):
+            try:
+                b = _prov(con, r["uid"]).get("evidence_basis") or "none"
+            except Exception:
+                b = "?"
+            cnt[b] = cnt.get(b, 0) + 1
+        tot = sum(cnt.values()) or 1
+        print("  evidence_basis（摘要建立在什么之上）：")
+        for k in ("transcript", "mixed", "comment-only", "none", "?"):
+            if cnt.get(k):
+                print(f"      {k:<14} {cnt[k]:5d}  {100*cnt[k]/tot:5.1f}%")
+        con.close()
+        return
     s = cs.stats(con)
     for k in ("items", "blocks", "collections", "members", "tags"):
         print(f"  {k:<12} {s[k]}")

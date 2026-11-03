@@ -393,6 +393,8 @@ def main() -> int:
     p = sub.add_parser("stats", help="统计")
     p.add_argument("--check", action="store_true",
                    help="跑完整的索引一致性检查（多 4 秒；深度检查用 python -m bili_digest.quality.check_index）")
+    p.add_argument("--evidence", action="store_true",
+                   help="看 evidence_basis 分布（每条摘要建立在什么之上：正文 / 只有评论 / 空壳）")
     p.set_defaults(fn=cmd_stats)
 
     p = sub.add_parser("why", help="解释某条为什么是这个分级（因子分解）")
