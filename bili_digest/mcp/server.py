@@ -94,24 +94,57 @@ server = MCPServer(
 _tool_calls = {"n": 0}
 
 
-def _log_mcp_call(name: str, ok: bool, ms: float, err: str = "") -> None:
+def _log_mcp_call(name: str, ok: bool, ms: float, err: str = "",
+                  text: str = "") -> None:
+    """记一次工具调用。
+
+    ★ text 是「这次被问了什么」（2026-11-04 加）。
+    为什么加：此前 detail 只有耗时（"7445.8ms"）——
+    实测 122 次 kb_ask 调用，**query 一条都没留下**。
+    而这一夜审计评测集时才发现：我们连「用户实际问了什么」都不知道，
+    只好手写 20 条 natural 查询（CP 只有 0.3712）。那些手写的不如真话。
+
+    脱敏：本地单用户库，query 只进本机的 job_log，不出网。
+    截断 200 字 —— 够识别一个问题，又不会把日志撑爆。
+    """
     try:
+        import json as _j
         from bili_digest.schema.core_schema import connect
         from bili_digest.paths import DB
         from bili_digest.quality.obs import ensure_table
         con = connect(DB)
         try:
             ensure_table(con)
+            detail = _j.dumps(
+                {"ms": round(float(ms), 1),
+                 "q": (text or "")[:200],
+                 "err": (err or "")[:80]},
+                ensure_ascii=False, separators=(",", ":"))
             con.execute(
                 "INSERT INTO job_log(ts,scope,step,status,detail) VALUES(?,?,?,?,?)",
                 (__import__("time").time(), "mcp", "mcp:%s" % name,
-                 "ok" if ok else "err",
-                 ("%.1fms" % ms) + ((" " + err[:80]) if err else "")))
+                 "ok" if ok else "err", detail))
             con.commit()
         finally:
             con.close()
     except Exception:
         pass          # 观测不得成为工具调用的失败点
+
+
+def _qtext(fa, fk) -> str:
+    """从一次工具调用的实参里取出「被问的那句话」。
+
+    kb_ask(question=...) / kb_search(query=...) / kb_item(item_uid=...)
+    三种命名都有，按顺序找第一个字符串实参。
+    """
+    for k in ("question", "query", "q", "text"):
+        v = fk.get(k)
+        if isinstance(v, str) and v.strip():
+            return v
+    for v in fa:
+        if isinstance(v, str) and v.strip():
+            return v
+    return ""
 
 
 _orig_tool = server.tool
@@ -131,11 +164,13 @@ def _logged_tool(*a, **kw):
             t0 = _t.time()
             try:
                 r = fn(*fa, **fk)
-                _log_mcp_call(name, True, (_t.time() - t0) * 1000)
+                _log_mcp_call(name, True, (_t.time() - t0) * 1000,
+                              text=_qtext(fa, fk))
                 return r
             except Exception as e:
                 _log_mcp_call(name, False, (_t.time() - t0) * 1000,
-                              "%s: %s" % (type(e).__name__, e))
+                              "%s: %s" % (type(e).__name__, e),
+                              text=_qtext(fa, fk))
                 raise
 
         return deco(inner)
@@ -507,6 +542,27 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
         it = _it(question or "")
         gp = analyse(con, question, hits, it, hc_no=(hc.get("verdict") == "no"))
         asm = _assemble(con, question, hits, top=3)
+
+        # ★ 记下「这次被问了什么」（2026-11-04 加）。
+        #
+        #   为什么必须记：此前 kb_search 会走 obs.log_query，而 kb_ask 【没有那一行】——
+        #   于是 122 次问答的 query 一条都没留，只剩 job_log 里的耗时（"7445.8ms"）。
+        #   而审计评测集时才发现：我们连「用户实际问了什么」都不知道，
+        #   只好手写 20 条 natural 查询（CP 只有 0.3712）。手写的不如真话。
+        #
+        #   为什么用 obs 而不是自己写表：obs.log_query 已经存了 hits（含 kind/text）
+        #   与 top_uid，pick 命令靠它回答「用户看到的第 N 条是哪条」。
+        #   kb_ask 走同一条路，那两个功能立刻对它也可用。
+        #
+        #   mode="ask" 是新值 —— 这样以后能把「问答」与「检索」分开看。
+        try:
+            from bili_digest.quality import obs as _obs
+            _obs.log_query(con, question, mode="ask", granularity="ask",
+                           n_hits=len(hits or []),
+                           top_uid=((hits or [{}])[0].get("item_uid")),
+                           hits=hits)
+        except Exception:
+            pass          # 观测不得成为主流程的失败点
 
         # ★ 三档并存，不选一档。
         #

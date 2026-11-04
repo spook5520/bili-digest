@@ -426,7 +426,7 @@ def collect_pool(con, vi, q: str, variants: list, k: int = 10) -> list:
 
 
 def run(limit: int = 30, k: int = 10, qkind: str = "title",
-        compare: bool = False, per_item: int = 1) -> dict:
+        compare: bool = False, per_item: int = 1, dump: str = "") -> dict:
     from bili_digest.schema.core_schema import connect
     from bili_digest.paths import DB, VEC
     from bili_digest.retrieve import rag_core as rc
@@ -522,6 +522,23 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
     tot = sum(dist.values())
     nd_all = [ndcg(g, k) for _u, _q, _p, g in rows]
     cp_all = [context_precision(g, k) for _u, _q, _p, g in rows]
+    # ── per-query 得分落盘（供配对检验算 rho）──
+    #
+    # 为什么需要（2026-11-04）：MDE 的公式要分清「独立两组」还是「配对」。
+    #   独立两组  MDE = 2.8016 * sd / sqrt(n)
+    #   配对      MDE = 2.8016 * sd * sqrt(1 - rho) / sqrt(n)
+    # 而本项目所有 A/B 都是【同一批 query 跑两个配置】= 配对设计。
+    # 所以之前按独立公式算出的 MDE（natural 档 0.248）高估了 2~3 倍 ——
+    # 真实值取决于 rho（同一 query 在两个配置下得分的相关性），
+    # 而 rho 只能从 per-query 得分算出来，不能猜。
+    _dump = dump
+    if _dump:
+        import json as _j
+        per_q = [{"q": _q, "ndcg": ndcg(g, k), "cp": context_precision(g, k)}
+                 for _u, _q, _p, g in rows]
+        with open(_dump, "w", encoding="utf-8", newline="\n") as _f:
+            _j.dump(per_q, _f, ensure_ascii=False, indent=1)
+        print(f"  per-query 得分已写入 {_dump}（{len(per_q)} 条）")
     print(f"  池内 nDCG@{k} 均值 {statistics.mean(nd_all):.4f}"
           f"  ·  CP@{k} 均值 {statistics.mean(cp_all):.4f}"
           f"  （CP 标准差 {statistics.stdev(cp_all):.4f}）")
@@ -594,7 +611,13 @@ if __name__ == "__main__":
                           "★ 为什么要它：n=80 时 MDE=0.046（σ=0.147），"
                           "而这一夜多数改动的 Δ 在 0.003~0.03 —— 全部在窗口外。"
                           "per-item=4 可把 n 提到 300+，MDE 降到 0.023。"))
+    ap.add_argument("--dump", default="",
+                    help=("把 per-query 得分写成 JSON（供配对检验算 rho）。"
+                          "MDE 的公式要分清独立两组 vs 配对："
+                          "配对是 2.8016*sd*sqrt(1-rho)/sqrt(n)，"
+                          "而 rho 只能从 per-query 得分算，不能猜。"))
     ap.add_argument("--compare", action="store_true",
                     help="额外跑一组参数对比（检验评估的分辨力）")
     a = ap.parse_args()
-    run(limit=a.limit, qkind=a.qkind, compare=a.compare, per_item=a.per_item)
+    run(limit=a.limit, qkind=a.qkind, compare=a.compare, per_item=a.per_item,
+        dump=getattr(a, "dump", ""))
