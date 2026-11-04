@@ -294,7 +294,29 @@ def cmd_search(a) -> None:
     # 验证过（R@10 三档都不变），所以做成开关而不是改默认。
     _CONTENT = ("subtitle", "subtitle_seg", "summary", "key_points",
                 "insights", "audience", "seg_summary", "meta")
-    if seg_mode:
+    # --sources：按证据角色选来源（2026-11-04 加）。
+    #
+    # 为什么加：--kinds 早就能精确指定，但要记 12 个 kind 名，
+    # 而用户真正想说的是「我只要视频讲的」「连摘要一起」「全都要」。
+    # 三档正好对应 provenance（schema/types.py 的角色定义）：
+    #   primary   只用正文             subtitle_seg / body
+    #   derived   再加摘要要点与标题    summary / key_points / insights /
+    #                                 seg_summary / audience / meta
+    #   all       全部（含评论弹幕）    <- 默认行为，保持兼容
+    #
+    # 注意 subtitle 不在任何档里 —— 它已出池（与 subtitle_seg 重叠 99%，
+    # 只做时间定位），只在 -g seg / --kinds 显式指定时才可能出现。
+    _SRC = getattr(a, "sources", None)
+    if _SRC:
+        from bili_digest.schema.types import provenance_of as _pof
+        _want = {"primary": {"primary"},
+                 "derived": {"primary", "context", "derived"},
+                 "all": {"primary", "context", "derived", "reaction"}}[_SRC]
+        _POOL_KINDS = ("subtitle_seg", "body", "meta", "summary", "key_points",
+                       "insights", "audience", "seg_summary", "annotation",
+                       "growth", "comment", "danmaku")
+        _kinds = [k for k in _POOL_KINDS if _pof(k) in _want]
+    elif seg_mode:
         _kinds = ["subtitle_seg"]
     elif _aud == "exclude":
         _kinds = list(_CONTENT)

@@ -281,6 +281,10 @@ def main() -> int:
                    help="就地批注第 N 条所属的条目")
     p.add_argument("--pin", action="store_true",
                    help="把这次查询登记进问题池")
+    p.add_argument("--sources", choices=["primary", "derived", "all"],
+                   help=("按证据角色选来源：primary=只用正文 / "
+                         "derived=再加摘要要点与标题 / all=全部（含评论弹幕，默认）。"
+                         "比 --kinds 好记：按 provenance 分档，不按 12 个 kind 名"))
     p.add_argument("--audience", choices=["include", "exclude"],
                    help="观众反应（评论/弹幕）：include 纳入、exclude 排除。"
                         "不给则各粒度按原默认（block 含、item 排除）")
