@@ -201,15 +201,23 @@ let ALL = null;
 let FOCUS = null;
 try {
   const _ls = G.d3Force("link");
-  if (_ls && _ls.strength) {
-    _ls.strength(l => {
-      const k = l.kind || "";
-      if (k === "category") return 1.0;
-      if (k === "moc_moc") return 0.6;
-      return 0.05;
-    });
+  if (_ls) {
+    if (_ls.strength) {
+      _ls.strength(l => {
+        const k = l.kind || "";
+        if (k === "category") return 1.0;
+        if (k === "moc_moc") return 0.8;
+        return 0.06;
+      });
+    }
+    if (_ls.distance) {
+      _ls.distance(l => (l.kind === "category" || l.kind === "moc_moc") ? 45 : 130);
+    }
   }
-} catch (e) { /* d3Force API 变化就退回默认均匀强度 */ }
+  // 斥力：默认 -30 对 1,403 个节点远远不够，全被压成一个球
+  const _ch = G.d3Force("charge");
+  if (_ch && _ch.strength) _ch.strength(-160);
+} catch (e) { /* d3Force API 变化就退回默认 */ }
 G.onNodeClick(n => {
     if (!ALL) ALL = G.graphData();
     if (FOCUS === n.id) {                              // 再点一次取消
