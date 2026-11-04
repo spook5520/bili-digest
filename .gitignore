@@ -147,3 +147,7 @@ _subtitle_body.jsonl
 
 # 临时下载的论文
 _f*.pdf
+\n# agent 审计稿（一次性）\n_archive/agent-audits-*/
+
+# 双向配对缓存（related_bidirectional 生成，可按 DB mtime 重建）
+related_bidir.json

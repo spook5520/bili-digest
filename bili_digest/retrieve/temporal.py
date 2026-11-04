@@ -29,19 +29,16 @@ import time
 from datetime import datetime, timedelta, timezone
 
 
-def now_sec() -> int:
-    """当前 Unix 时间戳（秒）—— **全项目唯一的时间来源**
-
-    为什么放在这里而不是 core_schema：
-      它是「时间」概念，而 temporal 就是时间概念的家。此前它定义在数据层
-      core_schema，导致 temporal 自己反而绕过它（三处 `int(time.time())`）——
-      专门的时间模块却不用统一的时间函数，是概念错位。
-      core_schema 现在从本模块导入并 re-export，保持既有调用点不变。
-
-    内部一律用 time.time() 的整数秒；需要计时（而非记时间戳）的地方
-    应直接用 time.time() 的差值，不要用本函数。
-    """
-    return int(time.time())
+# ★ now_sec 已移到 schema/time.py（2026-11-04），本模块 re-export 保持兼容。
+#
+#   上一版把它从 core_schema 搬到这里，理由是「temporal 是时间概念的家」。
+#   而 temporal 住在 retrieve/ 包里 —— 于是「时间的家」变成了检索层的私产，
+#   而 schema（数据层）要用它就得 import retrieve，构成【依赖倒置】。
+#   lint-imports 的「schema 不许依赖任何业务包」当场破掉，才看见这件事。
+#
+#   时间戳不属于任何业务层。它现在住在 schema/time.py —— 比 schema 与 retrieve
+#   都低的位置，两边都能用，谁也不用依赖谁。
+from bili_digest.schema.time import now_sec as now_sec  # noqa: E402,F401
 
 
 # 相对时间：数字 + 单位

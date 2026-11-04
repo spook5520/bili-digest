@@ -81,9 +81,14 @@ TIERS = (TIER_KNOWLEDGE, TIER_CACHE, TIER_RAW, TIER_DISCARDED)
 BLOCK_KINDS = ("video", "up", "partition", "keyword", "tag")
 
 
-# now_sec 的定义已归位到 temporal（时间概念的家）——
-# 从那里导入并 re-export，既有调用点无需改动。
-from bili_digest.retrieve.temporal import now_sec  # noqa: E402,F401
+# now_sec 定义在 schema/time.py（时间戳是基础设施，不属于任何业务层）。
+#
+# ★ 2026-11-04 改：此前它 import 自 retrieve.temporal —— 而那是【检索层】，
+#   于是 schema（数据层）依赖 retrieve（业务层），正是依赖倒置。
+#   lint-imports 的「schema 不许依赖业务包」当场破掉，这是根因。
+#   而 retrieve/temporal.py 现在从 schema/time.py import 并 re-export，
+#   30+ 个既有 import 点不用改。
+from bili_digest.schema.time import now_sec  # noqa: E402,F401
 
 
 def make_uid(platform: str, item_id: str) -> str:

@@ -485,7 +485,24 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
     con = _con()
     try:
         vi = _get_index()
-        hits = rc.hybrid(con, vi, question, top_k=top_k)
+        # ★ 走 retrieve(block) 而不是 rc.hybrid（2026-11-04 改）。
+        #
+        #   实测两个查询暴露了问题：
+        #     「Frida 怎么安装」   hybrid top-8 前四位全是 comment，内容为
+        #                       「装不上 / 未知命令 / 没有 exe」的求救；
+        #                       retrieve(block) 是 key_points / seg_summary / summary / meta
+        #     「Rust 异步运行时」  hybrid 里 4 条 comment；retrieve(block) 全是 subtitle_seg
+        #
+        #   根因：retrieve() 的 block 分支有 include_audience_blocks（默认 False，
+        #   排除 comment/danmaku），而 hybrid() 直接查全池 —— 152,263 条评论占可搜块 70%。
+        #   评论确实在说「安装」，但说的是「安装失败了」——那是另一件事。
+        #
+        #   而这不等于「评论没用」（观众常补充、纠错、给命令）：kb_search 那条路
+        #   仍可按需 include。这里只是让【问答】走内容优先的路。
+        #
+        #   注意 kb_gap 仍走 hybrid —— 它的用途是判「库里缺什么」，必须看全池。
+        from bili_digest.retrieve import retrieve as _rv
+        hits = _rv.retrieve(con, vi, question, granularity="block", top_k=top_k)
         hc = has_content(con, question, hits)
         it = _it(question or "")
         gp = analyse(con, question, hits, it, hc_no=(hc.get("verdict") == "no"))
