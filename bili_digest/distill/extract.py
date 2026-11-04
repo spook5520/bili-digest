@@ -297,9 +297,13 @@ def select_evidence(con, uid: str, sub_samples: int = 12,
         m, s = divmod(item["duration_sec"], 60)
         header_parts.append(f"时长：{m}分{s}秒")
     try:
-        ex = json.loads(item["extras"] or "{}")
-        if ex.get("desc"):
-            header_parts.append(f"简介：{str(ex['desc'])[:200]}")
+        # 走归一（2026-11-04，同 evidence.py 的理由）：
+        # 简介的键名有三代 —— intro 1002 / desc 101 / description 0，
+        # 直接读 desc 对 77% 的条目取空，于是「简介」这一行在提示词里经常缺席。
+        from bili_digest.schema.types import item_extras as _ie
+        ex = _ie(item["extras"])
+        if ex.get("intro"):
+            header_parts.append(f"简介：{str(ex['intro'])[:200]}")
     except Exception:
         pass
 

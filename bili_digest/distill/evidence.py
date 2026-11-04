@@ -67,12 +67,21 @@ def gather(con: sqlite3.Connection, uid: str) -> dict:
     if row:
         ev["title"] = row["title"] or ""
         ev["duration"] = row["duration_sec"] or 0
+        # ★ 走 item_extras 归一（2026-11-04）。
+        #
+        #   原来直接读 ex.get("desc") —— 而实测 item.extras 有【三代】键名：
+        #     intro 1002 条（第2代）· desc 101 条（第3代）· description 0 条
+        #   所以直接读 desc 对 1002 条（77%）取到空串，而这一行写的正是
+        #   「证据段」的简介 —— 它空着，下游 skill 就分不清「没简介」和「没读到」。
+        #
+        #   归一后 1103 条有简介（1002 + 101）。同一个修法也该用在 extract.py:301。
+        from bili_digest.schema.types import item_extras as _ie
         try:
-            ex = json.loads(row["extras"] or "{}") or {}
-        except (ValueError, TypeError):
+            ex = _ie(row["extras"])
+        except Exception:
             ex = {}
         ev["tags"] = ex.get("tags") or []
-        ev["desc"] = ex.get("desc") or ""
+        ev["desc"] = ex.get("intro") or ""
 
     # 块计数（一次查完，避免多次往返）
     #

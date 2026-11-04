@@ -353,6 +353,39 @@ def snapshot(full: bool = False) -> dict:
     except Exception as _e2:
         rows["缺口线索"] = ("WARN", "-", str(_e2)[:40])
 
+    # ⑱ 内容层密度 —— 「可搜的池子里，有多少是内容本身」
+    #
+    #   为什么需要（2026-11-04）：检索不准的根因不是权重，是【密度】。
+    #   实测 298,964 块按 provenance 分：
+    #     reaction 210,704（70.5%）  comment 152,263 + danmaku 58,441
+    #     primary   83,637（28.0%）  但其中 80,000 是 subtitle（已出池做时间定位）
+    #     derived    3,693（ 1.2%）
+    #     context      930（ 0.3%）
+    #   → **可搜池 218,964 里，内容本身只有 3,637 = 1.7%**，而观众反应占 96.2%。
+    #
+    #   而 usearch 不支持 metadata filter（只有「搜向量返回 key/distance」），
+    #   所以「检索时过滤」必然是「拉 candidate_k → 回 SQL 查 → 内存滤」。
+    #   candidate_k 128→512 时 top3 零变化 —— 因为瓶颈不是候选数量，是候选里
+    #   本来就只有 1.7% 是正文。**这个指标就是那句话的量化。**
+    try:
+        from bili_digest.schema.types import provenance_counts as _pc
+        _c = _pc(con)
+        _tot = sum(v["blocks"] for v in _c.values()) or 1
+        # 分母排除 subtitle（它出池了，只做时间定位）—— 那才是「可搜池」
+        _sub = _q(con, "SELECT COUNT(*) FROM content_block WHERE kind='subtitle'") or 0
+        _searchable = max(1, _tot - int(_sub))
+        _prim = 0
+        _prim += _q(con, "SELECT COUNT(*) FROM content_block WHERE kind='subtitle_seg'") or 0
+        _prim += _q(con, "SELECT COUNT(*) FROM content_block WHERE kind='body'") or 0
+        _rate = _prim / _searchable
+        rows["内容层密度"] = (
+            "OK" if _rate >= 0.05 else "WARN",
+            "primary %d / 可搜 %d（%.1f%%）" % (_prim, _searchable, 100 * _rate),
+            "观众反应占 %.0f%% · 检索时若不过滤，top-10 里正文期望不到 1 条"
+            % (100 * (_c.get("reaction", {}).get("blocks", 0)) / _searchable))
+    except Exception as _e4:
+        rows["内容层密度"] = ("WARN", "-", str(_e4)[:40])
+
     # ⑰ 主题具体度 —— 「提炼出来的 topic 有没有区分力」
     #
     #   为什么需要：实测 876 个有条目的笔记、3996 个 topic 引用里，
@@ -637,7 +670,7 @@ def render(rows: dict, ages_map: dict | None = None) -> list:
     #   **一个东西存在，但没接到出口。**
     order = ["金丝雀", "索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖",
              "空壳", "抓取失败", "索引余量", "重排缓存", "表示一致性", "主题具体度",
-             "核心依赖", "B站登录态", "缺口线索"]
+             "内容层密度", "核心依赖", "B站登录态", "缺口线索"]
     for k in order:
         if k not in rows:
             continue

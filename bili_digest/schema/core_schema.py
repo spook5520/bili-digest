@@ -160,7 +160,15 @@ CREATE TABLE IF NOT EXISTS content_block (
     weight     REAL,                -- 赞数等社会证明
     extras     TEXT,
     hash       TEXT NOT NULL,       -- 增量去重键
-    created_at INTEGER
+    created_at INTEGER,
+    -- 块的角色（见 schema/types.py 的 provenance_of）：
+    --   primary  内容本身（subtitle/subtitle_seg/body）
+    --   context  元信息（meta）
+    --   reaction 观众反应（comment/danmaku）
+    --   derived  提炼产物（summary/key_points/insights/...）
+    -- 它【可以由 kind 推出】，加列不是为了让查询更快，是为了让
+    -- 「同一件事只在一处定义」——此前四个模块各列一次 kind 清单。
+    provenance TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_cb_item ON content_block(item_uid);
 CREATE INDEX IF NOT EXISTS idx_cb_kind ON content_block(kind);
@@ -276,7 +284,38 @@ def connect(db_path: str | Path, create: bool = True) -> sqlite3.Connection:
         con.execute("INSERT OR REPLACE INTO meta_kv(k,v) VALUES('schema_version',?)",
                     (str(SCHEMA_VERSION),))
         con.commit()
+        _ensure_cb_cols(con)
     return con
+
+
+def _ensure_cb_cols(con: sqlite3.Connection) -> None:
+    """给 content_block 补列（幂等）。
+
+    ★ 为什么加在 connect() 里而不是单独一个函数（2026-11-04）：
+      原来 page_no 的补列写在 ensure_page_table() 里，而那个函数【全项目 0 个调用点】——
+      于是「补列」这件事只对新库生效（DDL 的 CREATE 里有），老库靠人手工补过一次。
+      加 provenance 时才发现：写了 ALTER，跑一遍没生效，而库里也没有这一列。
+
+      代价是一次 PRAGMA table_info（实测 0.05ms 量级）—— connect() 是热路径，
+      但只查一张表的列名，可接受。
+    """
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(content_block)")}
+        if not cols:
+            return
+        if "page_no" not in cols:
+            con.execute("ALTER TABLE content_block ADD COLUMN page_no INTEGER DEFAULT 1")
+        if "provenance" not in cols:
+            con.execute("ALTER TABLE content_block ADD COLUMN provenance TEXT")
+            # 只在刚加列时回填一次 —— 不让每次 connect 都扫 29 万行
+            from bili_digest.schema.types import provenance_of as _pof
+            for (k,) in con.execute(
+                    "SELECT DISTINCT kind FROM content_block").fetchall():
+                con.execute("UPDATE content_block SET provenance=? WHERE kind=?",
+                            (_pof(k), k))
+        con.commit()
+    except sqlite3.OperationalError:
+        pass
 
 
 def _tokenizer():
@@ -893,6 +932,20 @@ def ensure_page_table(con) -> None:
     cols = {r[1] for r in con.execute("PRAGMA table_info(content_block)")}
     if "page_no" not in cols:
         con.execute("ALTER TABLE content_block ADD COLUMN page_no INTEGER DEFAULT 1")
+    # provenance（2026-11-04）：老库补列 + 回填。
+    # 回填用 kind → role 的映射（唯一的真相源是 types.provenance_of）。
+    # 不回填也能跑（读到 NULL 时按 kind 现算），但回填后 health 能一条 SQL 数完。
+    if "provenance" not in cols:
+        con.execute("ALTER TABLE content_block ADD COLUMN provenance TEXT")
+    try:
+        from bili_digest.schema.types import provenance_of as _pof
+        todo = list(con.execute(
+            "SELECT DISTINCT kind FROM content_block WHERE provenance IS NULL"))
+        for (k,) in todo:
+            con.execute("UPDATE content_block SET provenance=? WHERE kind=? "
+                        "AND provenance IS NULL", (_pof(k), k))
+    except Exception:
+        pass          # 回填失败不影响可用：读取侧会按 kind 现算
     con.commit()
 
 

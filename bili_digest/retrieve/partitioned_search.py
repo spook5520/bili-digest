@@ -145,7 +145,18 @@ def _load_index():
     # 会静默出错 —— usearch 不会因 ndim 对不上而报错，只会加载出一个维度
     # 错配的索引，检索结果全乱或为空。rag_core 一直是从 EMBED_DIM 取的。
     idx = Index(ndim=EMBED_DIM, metric=MetricKind.Cos, dtype=ScalarKind.F32)
-    idx.load(str(VEC))
+    # ★ 走 resolve_current_path，不要直接用 paths.VEC（2026-11-04）。
+    #
+    #   索引是「版本化文件名 + CURRENT 指针」，而 paths.VEC 是固定名
+    #   vectors.usearch —— 它只在「从未重建过」的布局里存在。
+    #   实测：清理旧代时删了 vectors.usearch（262 MB 旧版），
+    #   于是这里 load 报 RuntimeError: Missing file!，而库里真正在用的
+    #   vectors.1793731092.usearch（CURRENT 指向）完好无损。
+    #
+    #   同一件事此前在 check_index / test_both_paths_agree 上各犯过一次
+    #   （health 报「缺 82389」那个 bug）—— 这是第三处。
+    from bili_digest.retrieve.rag_core import resolve_current_path as _rcp
+    idx.load(str(_rcp(VEC)))
     return idx
 
 def search(con, vi, model, query: str, top_k: int = 8,

@@ -1700,7 +1700,13 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     #     key_points / insights / audience / seg_summary）都该压，判据统一用
     #     「该条目有没有正文」（条目级，比块级 extras 更可靠也更省事）。
     _MIX_PENALTY = float(_os.environ.get("KB_SUMMARY_COMMENT_PENALTY", "0.5"))
-    _DERIVED = ("summary", "key_points", "insights", "audience", "seg_summary")
+    # ★ 原来这里写死一个元组 _DERIVED = (summary/key_points/insights/audience/seg_summary)。
+    #   而同一件事在别处还有三种表达（_DEFAULT_EXCLUDED / --audience exclude /
+    #   KIND_WEIGHT）—— 加一个 kind 要改四处。
+    #   2026-11-04 起改读 schema/types.py 的 provenance_of，那是唯一真相源。
+    #   （注：provenance 里 annotation / growth 也算 derived，它们各只有 4 / 1 块，
+    #     所以这一处的影响可忽略。）
+    from bili_digest.schema.types import PROV_DERIVED as _PD, provenance_of as _pof
     if _MIX_PENALTY < 1.0 and rows_map:
         _no_text_uids = set()
         try:
@@ -1717,7 +1723,7 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
             _adj = []
             for _bid, _sc in ranked:
                 _row = rows_map.get(_bid)
-                if (_row is not None and _row["kind"] in _DERIVED
+                if (_row is not None and _pof(_row["kind"]) == _PD
                         and _row["item_uid"] in _no_text_uids):
                     _sc = _sc * _MIX_PENALTY
                 _adj.append((_bid, _sc))
