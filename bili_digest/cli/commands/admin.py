@@ -531,6 +531,36 @@ def cmd_index(a) -> None:
           f"{'，耗时 ' + str(r.get('elapsed')) + 's' if r.get('elapsed') else ''}")
     print(f"  索引总量 {vi.size}  内存 {vi.memory_mb():.1f}MB  → {a.vec}")
     con.close()
+    # ★ 清理旧代的索引文件（2026-11-04 加）。
+    #
+    #   为什么需要：索引是「版本化文件名 + CURRENT 指针」（Windows 上 mmap 打开的
+    #   文件在解除映射前不能改名，所以只能写新文件 + 换指针）。
+    #   而「旧文件什么时候删」从没写进任何地方 —— 实测跑 3 次 index 就留下
+    #   vectors.usearch(262 MB) + vectors.1793731081.usearch(364 MB) 两个死文件，
+    #   加上它们的 keys.json 共 634 MB。
+    #
+    #   删的判据：不是 CURRENT 指向的这一代、且不是 CURRENT 本身。
+    #   在 con.close() 之后删，因为此时 VectorIndex 已经释放（否则 Windows 上删不掉）。
+    try:
+        from pathlib import Path as _P
+        _vec = _P(str(a.vec))
+        _cur = _vec.with_name(_vec.stem + ".CURRENT")
+        _keep = _cur.read_text(encoding="utf-8").strip() if _cur.exists() else ""
+        _keep_keys = _keep[:-len(".usearch")] + ".keys.json" if _keep.endswith(".usearch") else ""
+        _freed = 0
+        for _f in list(_vec.parent.glob("vectors*.usearch")) + \
+                list(_vec.parent.glob("vectors*.keys.json")):
+            if _f.name in (_keep, _keep_keys):
+                continue
+            try:
+                _freed += _f.stat().st_size
+                _f.unlink()
+            except OSError:
+                pass          # Windows 上被占用就跳过，下次再删
+        if _freed:
+            print(f"  清理旧代索引：释放 {_freed / 1048576:.0f} MB")
+    except Exception:
+        pass
 
 
 def cmd_adapter(a) -> None:
