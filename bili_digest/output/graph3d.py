@@ -65,7 +65,9 @@ const D = __DATA__;
 let W = false, M = false;
 const G = ForceGraph3D()(document.getElementById("g"))
   .backgroundColor("#0b0e14")
-  .nodeVal(n => n.kind === "moc" ? 14 : 1)
+  // 大小用 sqrt 映射 degree —— 线性映射会让 238 度的 MOC 变成巨球，
+  // 而 5 度的笔记缩成看不见的点（实测 MOC 均值 26.9 / 笔记 5.0，差 5.4 倍）
+  .nodeVal(n => n.kind === "moc" ? 6 + Math.sqrt(n.deg || 10) : 0.6 + Math.sqrt(n.deg || 1) * 0.5)
   .nodeColor(n => n.group === "MOC" ? "#d4a017" : hue(n.group))
   .nodeLabel(n => "<b>" + esc(n.name) + "</b><br><span style='opacity:.6'>" + esc(n.group) + " · " + n.kind + "</span>")
   .linkOpacity(0.22)
@@ -82,6 +84,14 @@ const G = ForceGraph3D()(document.getElementById("g"))
   //   严格的 HEB 要让边经过 LCA（两者共同的 MOC）—— 那要自定义
   //   linkGeometry（约 150~200 行）。先看「按类型给曲率」够不够，
   //   不够再上真 HEB。
+  // ★ 抑制透视失真（2026-11-04 加）。
+  //
+  //   3D 可视化最常见的错误：用【大小】编码 degree，而透视让远的小、近的大
+  //   -> 看的人分不清「这个节点小是因为 degree 低，还是因为离得远」。
+  //
+  //   两个正交的抑制手段（都不需要换 camera 类型，那在 3d-force-graph 里不稳）：
+  //     ① 相机拉远 + 小 FOV  ≈ 正交投影（透视被压缩）
+  //     ② 节点大小按 degree 的平方根映射（而不是线性），让差异不被距离淹没
   .linkCurvature(l => {
       const k = String((l.source && l.source.kind) || "");
       const t = String((l.target && l.target.kind) || "");
@@ -148,8 +158,43 @@ function applyHelix(){
 //
 //   而对 compound graph 最自然的交互是「点 MOC 展开它的成员」——
 //   因为 inclusion 关系本来就在数据里（MOC-笔记 2,390 条），不用另算。
+// 相机：拉远 + 小 FOV，近似正交（减少「近大远小」污染大小编码）
+setTimeout(() => {
+  try {
+    G.cameraPosition({x: 0, y: 0, z: 1400});
+    const cam = G.camera();
+    if (cam && cam.fov !== undefined) {
+      cam.fov = 22;
+      cam.updateProjectionMatrix();
+    }
+  } catch (e) { /* 相机 API 变了就退回默认，不阻断渲染 */ }
+}, 60);
+
+// ★ 用力强度表达「嵌套」（2026-11-04 加）。
+//
+//   报告说 inclusion 该用【嵌套/边界】编码（位置是最强通道），
+//   而我之前用「球壳半径」是【深度】（定量通道排第 6）。
+//
+//   而 3D 里最接近「嵌套」的不是画一个球把笔记圈起来（球会互相穿插），
+//   是【让分类边的力远强于网状边】——
+//     category（MOC-笔记）strength 1.0  -> 成员被牢牢拉到 MOC 周围
+//     moc_moc            strength 0.6
+//     笔记-笔记          strength 0.05   -> 松散，自由展开
+//   于是每个 MOC 自然形成一个「星团」，成员围绕它，而星团之间被网状边轻连。
+//   那就是「嵌套」在力导向里的等价物 —— 而它不需要我算圆的位置。
 let ALL = null;
 let FOCUS = null;
+try {
+  const _ls = G.d3Force("link");
+  if (_ls && _ls.strength) {
+    _ls.strength(l => {
+      const k = l.kind || "";
+      if (k === "category") return 1.0;
+      if (k === "moc_moc") return 0.6;
+      return 0.05;
+    });
+  }
+} catch (e) { /* d3Force API 变化就退回默认均匀强度 */ }
 G.onNodeClick(n => {
     if (!ALL) ALL = G.graphData();
     if (FOCUS === n.id) {                              // 再点一次取消
