@@ -63,9 +63,15 @@ def backfill(con, rows: list, verbose: bool = True) -> dict:
                 skipped += 1
                 continue
             subs = fetcher.fetch_subtitles_all(meta, ck) or {}
+            # 返回结构是 {page_no: {cid, duration, lines}} —— lines 才是字幕数组。
+            # 我第一版写的是 for _cid, arr in subs.items(): lines.extend(arr)，
+            # 而 arr 是 dict（键为 cid/duration/lines）—— 对 dict 做 extend 拿到的是键名。
+            # 于是写进了 2,394 个内容为 "cid" / "duration" / "lines" 的垃圾块，
+            # 而它们还通过了 add_block 的去重（hash 不同），污染了检索。
             lines = []
-            for _cid, arr in (subs.items() if isinstance(subs, dict) else []):
-                lines.extend(arr or [])
+            for _no, box in (subs.items() if isinstance(subs, dict) else []):
+                if isinstance(box, dict):
+                    lines.extend(box.get("lines") or [])
             if not lines:
                 skipped += 1
                 continue
