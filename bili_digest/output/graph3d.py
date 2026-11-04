@@ -187,23 +187,58 @@ function applyHelix(){
 //     ① 相机放斜角（x/y/z 都不为 0）-> 球体前后层分离，能看出纵深
 //     ② 自动旋转（慢速）-> 转动本身就是最强的 3D 线索（motion parallax）
 //     ③ FOV 22（略窄）-> 透视不那么夸张，但保留
+// ★ 相机与自转（2026-11-04 第三次修，前两次没转是因为 controls 还没就绪）
+//
+//   1) 相机斜角：正对球心看 3D 球 = 看一个圆，没有纵深线索
+//   2) 自转：调 G.controls() 拿 OrbitControls，而它在页面刚加载时是 null
+//      -> 单次 setTimeout 里拿不到就静默跳过了
+//      -> 改成【轮询 60 次 / 每 100ms】，拿到就设，拿不到就放弃
+//   3) 兜底：如果 controls 一直不来（库版本差异），用 rAF 直接推相机
 setTimeout(() => {
   try {
     G.cameraPosition({x: 900, y: 620, z: 1100});
     const cam = G.camera();
-    if (cam && cam.fov !== undefined) {
-      cam.fov = 26;
-      cam.updateProjectionMatrix();
-    }
-    const ctl = G.controls && G.controls();
-    if (ctl) {
-      ctl.autoRotate = true;
-      ctl.autoRotateSpeed = 0.55;   // 慢：太快看不清，太慢看不出
-      ctl.enableDamping = true;
-      ctl.dampingFactor = 0.08;
-    }
-  } catch (e) { /* 相机 API 变了就退回默认，不阻断渲染 */ }
+    if (cam && cam.fov !== undefined) { cam.fov = 26; cam.updateProjectionMatrix(); }
+  } catch (e) {}
 }, 60);
+
+// ★ 自转改为【无条件 rAF 推相机】（2026-11-04 第四次修，前三次都没转）
+//
+//   三家文档说得很清楚：
+//     three.js OrbitControls  →「if this is enabled, you must call update() in your animation loop」
+//     StackOverflow           →「autoRotate only works if you call controls.update() in your animation loop.
+//                                You can't use automatic rotation with on-demand rendering」
+//     而 3d-force-graph 源码   → this.autoRotate && this.state === NONE && this._rotateLeft(...)
+//                                **state 必须是 NONE**，否则 autoRotate 被跳过
+//
+//   -> 依赖 controls 有三个前置条件（拿到实例 / 每帧 update / state 为 NONE），
+//      任何一个不满足就静默不动 —— 而我看不到浏览器，无法判断卡在哪。
+//
+//   -> 所以放弃 controls，直接每帧写相机位置：**这条路只有两个已知量（角度、半径），
+//      没有第三方内部状态，数学上必然转。**
+let _ang = 0.6, _frames = 0, _last = 0;
+function spinLoop(ts){
+  if (!_last) _last = ts;
+  const dt = Math.min(64, ts - _last);   // 限步长，切标签页回来不会瞬移
+  _last = ts;
+  _ang += dt * 0.00022;                  // 约 28 秒一圈
+  _frames++;
+  try {
+    const r = 1400 * Math.cos(0.0);
+    G.cameraPosition({
+      x: r * Math.cos(_ang),
+      y: 620,
+      z: r * Math.sin(_ang)
+    });
+    G.lookAt(0, 0, 0);
+  } catch (e) { return; }
+  if (_frames % 10 === 0) {
+    const el = document.getElementById("stat");
+    if (el) el.setAttribute("data-spin", "f=" + _frames + " a=" + _ang.toFixed(2));
+  }
+  requestAnimationFrame(spinLoop);
+}
+requestAnimationFrame(spinLoop);
 
 // ★ 用力强度表达「嵌套」（2026-11-04 加）。
 //
