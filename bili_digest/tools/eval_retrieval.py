@@ -203,6 +203,43 @@ def context_precision(gains: list, k: int = 10, rel: int = 2) -> float:
     return acc / total_rel
 
 
+def cp_by_item(pool: list, gains: list, k: int = 10, rel: int = 2) -> tuple:
+    """按【条目】聚合后的 CP + 覆盖条目数 —— 测「覆盖面」
+
+    为什么需要它（2026-11-04）：
+
+      现有的 `context_precision` 是**块级**指标。而「subtitle 出池」这类改动
+      改的是【粒度】，块级 CP 会涨 —— 但涨的原因可能是两回事：
+        ① 真的换到了更好的表示（段比句有上下文）
+        ② 或者只是「同一段的不同切法不再互相挤占名额」
+      单看块级 CP 分不清。所以补这一个：**先在条目维度去重，再算 CP**。
+
+      两个一起看才有信息量：
+        CP(块)  涨 + CP(条目) 也涨  -> 真的变好了
+        CP(块)  涨 + CP(条目) 掉    -> 靠牺牲覆盖面换来的（10 个名额塞满同一段）
+
+    返回 (cp_item, n_items)：n_items 是 top-k 里覆盖了几个不同条目。
+    """
+    seen, g_item = set(), []
+    for (row, g) in zip(pool[:k], gains[:k]):
+        uid = row[2] if isinstance(row, (tuple, list)) and len(row) > 2 else row
+        if uid in seen:
+            continue
+        seen.add(uid)
+        g_item.append(g)
+    n = len(g_item)
+    if n == 0:
+        return 0.0, 0
+    total_rel = sum(1 for x in g_item if x is not None and x >= rel)
+    if total_rel == 0:
+        return 0.0, n
+    acc, tp = 0.0, 0
+    for i, x in enumerate(g_item):
+        if x is not None and x >= rel:
+            tp += 1
+            acc += tp / (i + 1)
+    return acc / total_rel, n
+
 # natural 档的查询集 —— 人工写的，来自这一夜实际排查时真问过的那些问题。
 # 形状：短（4~14 字）· 含一个专有名词 · 带疑问或目的。
 # 不改它们：这一档的价值就是「不受语料、LLM、模板影响」。
@@ -522,6 +559,16 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
     tot = sum(dist.values())
     nd_all = [ndcg(g, k) for _u, _q, _p, g in rows]
     cp_all = [context_precision(g, k) for _u, _q, _p, g in rows]
+    # ★ 按条目聚合的 CP + 覆盖条目数（2026-11-04 加）。
+    #
+    #   为什么两个都要报：块级 CP 涨，可能是「换到了更好的表示」，
+    #   也可能是「同一段的不同切法不再挤占名额」。
+    #   只有当【覆盖条目数不降】时，前者才成立。
+    _cp_item, _n_items = [], []
+    for _u, _q, _p, _g in rows:
+        _c, _n = cp_by_item(_p, _g, k)
+        _cp_item.append(_c)
+        _n_items.append(_n)
     # ── per-query 得分落盘（供配对检验算 rho）──
     #
     # 为什么需要（2026-11-04）：MDE 的公式要分清「独立两组」还是「配对」。
@@ -542,6 +589,8 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
     print(f"  池内 nDCG@{k} 均值 {statistics.mean(nd_all):.4f}"
           f"  ·  CP@{k} 均值 {statistics.mean(cp_all):.4f}"
           f"  （CP 标准差 {statistics.stdev(cp_all):.4f}）")
+    print(f"  按条目 CP@{k} 均值 {statistics.mean(_cp_item):.4f}"
+          f"  ·  平均覆盖 {statistics.mean(_n_items):.1f} 个条目（top-{k}）")
     print(f"  含「3 分（专门回答）」的查询: "
           f"{sum(1 for _u,_q,_p,g in rows if 3 in g)}/{len(rows)}")
     print(f"\n  分数分布（共 {tot} 对）:", end=" ")
