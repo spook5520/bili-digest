@@ -210,13 +210,31 @@ def _delete_blocks(con, where: str, args: tuple = ()) -> int:
 
 def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
           min_chars: int = DEFAULT_MIN, max_chars: int = DEFAULT_MAX,
-          drop_lines: bool = True, verbose: bool = True,
+          drop_lines: bool = False, verbose: bool = True,
           incremental: bool = False, uids: list | None = None) -> dict:
     """重建字幕段
 
-    drop_lines=True 时删除原始字幕行块（替代模式）——
-    它们只用于时间定位，不该参与检索（并存会让干扰翻倍，
-    实测字面档 -7.2pt）。
+    drop_lines 默认 False（2026-11-04 改，原来是 True）。
+
+    ★ 为什么改：原来那个 True 的理由是「它们只用于时间定位，不该参与检索
+      （并存会让干扰翻倍，实测字面档 -7.2pt）」。**但那件事已经有别的机制做了** ——
+      检索池用 _DEFAULT_EXCLUDED = "subtitle" 排除它（见 rag_core）。
+
+      **「不参与检索」和「删掉」是两件事，而它们被混在一起了。**
+      为「不进池」而删掉事实层，代价是：
+        · 第二次跑 --build 收集不到字幕 -> subtitle_seg 从 218 个条目掉到 22 个
+        · 笔记里的块锚点失效（重建换了 id）
+        · subtitle 从 80,000 块变成 0（这一夜实测到的一次）
+
+      而按「记录层该只追加不修改」的标准（append-only fact + rebuildable view）：
+        subtitle      是【事实】（B站返回的字幕行）
+        subtitle_seg  是【视图】（按语义切出来的段）
+      **删视图没问题，删事实不行。** 而原默认行为是删事实。
+
+      保留 subtitle 的成本：80,000 块在 _DEFAULT_EXCLUDED 里，压根不进索引，
+      所以实际成本是 0（只占 264 MB 库里的几十 MB）。
+
+      drop_lines=True 仍可用（显式传），用于「确定不要原始行」的场合。
 
     ★★ 但这个默认值会造成【不可逆的数据损失】，实测踩到过：
       `drop_lines=True` 删掉 subtitle 后，第二次跑全量 `--build` 时
@@ -478,8 +496,12 @@ def main() -> int:
     ap.add_argument("--min-chars", type=int, default=DEFAULT_MIN)
     ap.add_argument("--max-chars", type=int, default=DEFAULT_MAX)
     ap.add_argument("--preview", metavar="BVID", help="预览切分（不写库）")
-    ap.add_argument("--keep-lines", action="store_true",
-                    help="保留原始字幕行块（默认删除，见文档说明）")
+    # ★ 语义反转（2026-11-04）：原来是 --keep-lines（默认删），现在改成
+    #   --drop-lines（默认保留）。理由见 build() 的 docstring ——
+    #   「不参与检索」已经由检索池的 _DEFAULT_EXCLUDED 做了，
+    #   不该再用「删掉事实层」来实现它。
+    ap.add_argument("--drop-lines", action="store_true",
+                    help="删除原始字幕行块（默认保留；保留的成本是 0，因为不进索引）")
     # ★ 加 --incremental（2026-11-04）。理由：
     #   build() 里本来就有 incremental 分支（「只挑有字幕、无段落的条目」），
     #   但 CLI 没暴露它 —— 于是只剩 --uid 一条路，而 --uid 要列全条目名。
@@ -495,18 +517,24 @@ def main() -> int:
         preview(a.preview, a.pause, a.jump)
     elif a.build:
         r = build(a.pause, a.jump, a.min_chars, a.max_chars,
-                  drop_lines=not a.keep_lines, uids=a.uid,
+                  drop_lines=a.drop_lines, uids=a.uid,
                   incremental=a.incremental)
         if r.get("aborted"):
             # 幂等性保护拦下的情况（见 build 的说明）—— 这不是错误，
             # 而是「跑下去会毁数据」的判断，所以要讲清楚为什么没做。
             print(f"  [!] 未执行：{r['note']}")
             return
-        print(f"  重建 {r['segments']} 段（{r['items']} 条视频）"
-              f"  耗时 {r['seconds']}s")
-        print(f"  参数 {r['params']}")
-        print(f"  内容块 {r['total_blocks']}:")
-        for k, v in r["by_kind"].items():
+        # ★ 用 get 不用 []（2026-11-04 修）：早返回的分支（aborted / 无字幕）
+        #   没有 seconds 键，直接取会 KeyError —— 而那个键只在正常返回时才有。
+        print(f"  重建 {r.get('segments', 0)} 段（{r.get('items', 0)} 条视频）"
+              f"  耗时 {r.get('seconds', '?')}s")
+        # ★ 同样用 get（2026-11-04）：早返回分支没有 params / total_blocks。
+        print(f"  参数 {r.get('params')}")
+        print(f"  内容块 {r.get('total_blocks', '?')}:")
+        # ★ 三处都是同一个 bug（早返回分支缺键）—— 2026-11-04 一起修：
+        #   seconds / total_blocks / by_kind。根因是 build() 有两条返回路径
+        #   （正常返回带全部键，aborted 早返回只有 note），而 main() 按正常路径写。
+        for k, v in (r.get("by_kind") or {}).items():
             print(f"    {k:<16} {v:>6}")
         # 本操作删旧块插新块，向量与 FTS 索引立刻失效。
         # 不提示的后果实测过：393 条 subtitle_seg 没入索引，
