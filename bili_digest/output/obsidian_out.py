@@ -286,6 +286,11 @@ def build_frontmatter(item: dict, budget: dict, tags: list[str],
             lines.append(f"gen_refs: {yaml_escape(prov['where'])}")
         if prov.get("evidence_basis"):
             lines.append(f"evidence_basis: {yaml_escape(prov['evidence_basis'])}")
+        # 图谱着色用：社区簇 id 与人可读的代表词（见 _provenance 里的说明）
+        if prov.get("community") is not None:
+            lines.append(f"community: {prov['community']}")
+        if prov.get("comm_label"):
+            lines.append(f"comm_label: {yaml_escape(prov['comm_label'])}")
     lines.append("---")
     return "\n".join(lines)
 
@@ -433,6 +438,30 @@ def _provenance(con: sqlite3.Connection, item_uid: str) -> dict:
             out["evidence_basis"] = "none"
         out["n_tx"] = _tx
         out["n_cm"] = _cm
+        # ★ community / comm_label：知识图谱的簇（2026-11-04 加）
+        #
+        #   为什么加：graph.json 的 colorGroups 此前按 evidence_basis 分色，
+        #   而那表达的是「证据类型」不是「知识结构」—— evidence_basis 只有 4 个值，
+        #   其中 comment-only(540) + none(313) = 67% 是灰和红，
+        #   于是图谱看上去就是「一片灰 + 几块红」的双色。
+        #
+        #   而 community 表有 104 个簇（前 8 个覆盖 41% 的条目），
+        #   rep_terms 还是人可读的（「科普」「效率工具」「安卓逆向」）——
+        #   那才是图谱该用的颜色维度。
+        try:
+            _cr = con.execute(
+                "SELECT comm_id, size, rep_terms FROM community WHERE item_uid=?",
+                (item_uid,)).fetchone()
+            if _cr:
+                out["community"] = _cr[0]
+                out["comm_size"] = _cr[1]
+                try:
+                    _terms = json.loads(_cr[2] or "[]")
+                except Exception:
+                    _terms = []
+                out["comm_label"] = (_terms[0] if _terms else "")
+        except Exception:
+            pass
         # outcome：正文块占全部块的比例（粗粒度，但可判「这份笔记覆盖了多少原话」）
         tot = sum(kinds.values()) or 1
         out["outcome"] = round(100.0 * (kinds.get("subtitle_seg", 0)

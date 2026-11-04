@@ -112,13 +112,23 @@ def main(out: str = "_vault/_首页.md") -> int:
           "*它的作用是让「打开 vault 就看到东西」成立 —— Bergman 2021 实测："
           "84% 的书签从未被重访，而重访的 16% 里只有 4% 是通过书签菜单到达的。*"]
 
-    con.close()
     # 顺带把 Graph view 的显示配置也写上 —— 让「一条命令重建整份 vault 的可见层」成立。
-    # 它不依赖 DB，但和首页同属「打开 vault 就能看到的东西」，放一起最省事。
+    # ★ 在 con.close() 之前调（2026-11-04）：社区着色要查 community 表，
+    #   而此前 con 已经关了 —— 于是 colorGroups 只会写出 MOC + 灰两组，
+    #   图谱看起来仍是单色。
+    # ★ 不要 except: pass（2026-11-04）。
+    #
+    #   实测踩到：这里原本是 `except Exception: pass`，于是 graph_config 抛了什么
+    #   完全看不见 —— graph.json 停在上一版（3 组 evidence_basis 配色），
+    #   而我以为「跑过 make_home 就更新了」。
+    #   **那是静默失败的又一次：异常被吞掉，产物看起来「还在」。**
     try:
-        graph_config("_vault")
-    except Exception:
-        pass
+        _n = graph_config("_vault", con=con)
+        print(f"  图谱配置：{_n} 组颜色 → _vault/.obsidian/graph.json")
+    except Exception as _e:
+        print(f"  [!] 图谱配置失败：{type(_e).__name__}: {_e}")
+        raise
+    con.close()
 
     with open(out, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(L) + "\n")
@@ -128,19 +138,29 @@ def main(out: str = "_vault/_首页.md") -> int:
 
 
 
-def graph_config(vault: str = "_vault") -> int:
+def graph_config(vault: str = "_vault", con=None) -> int:
     """把 Graph view 的显示配置写进 .obsidian/graph.json
 
     为什么需要这个函数：_vault/ 在 .gitignore 里（笔记是本地产物），
     所以 graph.json 的配置【只在本机】—— 换台机器重导一遍，
     图谱就回到默认的「一团灰点」，而没人会记得当初调过什么。
 
-    配的是什么、为什么：
-      colorGroups         MOC 金色 / 笔记灰色 —— 101 个 MOC 本来就是图谱骨架，
-                          只是默认同色所以看不出来。这是唯一能做视觉分层的官方手段。
-      showOrphans         false —— 248 个「入度 0」的节点在图上是飘着的点，没有信息。
-      showArrow           已经是 false（Obsidian 默认）
-      textFadeMultiplier  已经是 0（只显示大节点的名字）
+    ★ 2026-11-04 重写。此前两个设定让图谱失去结构：
+
+      search="-path:_主题"   把 101 个 MOC 排除了 —— 而 MOC 是图谱的枢纽。
+                             Obsidian 的节点大小按【连线数】算，MOC 本来会自然变大，
+                             但被排除后图上只剩 1,282 个叶子节点，
+                             于是看起来是「一堆孤立的点」。
+
+      colorGroups 按 evidence_basis  —— 那表达的是【证据类型】不是【知识结构】。
+                             而它只有 4 个值，其中 comment-only(540) + none(313)
+                             = 67% 是灰和红，于是图谱看上去就是双色。
+
+    现在：
+      search              只排 _全部标签（纯索引页，没有语义）
+      colorGroups         MOC 一色 + 前 8 个社区各一色 + 其余灰
+                          社区来自 community 表（104 个簇，前 8 个覆盖 41%），
+                          而 rep_terms 是人可读的（「科普」「效率工具」「安卓逆向」）
 
     ⚠ 限制：Obsidian 运行时会在退出时把内存状态写回这个文件。
     所以要在【Obsidian 关闭时】跑，或者跑完重开一次。
@@ -155,65 +175,61 @@ def graph_config(vault: str = "_vault") -> int:
             g = json.loads(p.read_text(encoding="utf-8"))
         except (ValueError, OSError):
             g = {}
+
     # ★ color 是 {a, rgb}，rgb 是【整数】（三个 8-bit 分量打包）：
     #     rgb = (r << 16) | (g << 8) | b
     #   而【不是】 {a, r, g, b} 三分量 —— 那个写法 Obsidian 不认，会静默不生效。
-    #   依据：obsidian-typings 的 GraphColorAttributes 类型定义。
-    def _rgb(r, g, b):
-        return (r << 16) | (g << 8) | b
-    # ★ 按 evidence_basis 上色，而不是按 MOC / 笔记（2026-11-04 改）。
-    #
-    #   为什么改：search 已经排除了 MOC（默认只显示笔记层），
-    #   而那两层配色里有一半是给 MOC 的 —— 它压根不显示，配色永远不生效。
-    #
-    #   而「按 evidence_basis 上色」才是【有信息的分层】：
-    #     mixed          有正文也有评论      -> 绿（摘要有原话支撑）
-    #     comment-only   只有评论            -> 灰（摘要从观众评论推的）
-    #     none           什么素材都没有      -> 红（空壳）
-    #   一眼看出「哪一片的摘要不可靠」—— 比「哪个是 MOC」有用得多。
-    g["colorGroups"] = [
-        {"query": '[evidence_basis:mixed]',
-         "color": {"a": 1, "rgb": _rgb(80, 180, 120)}},
-        {"query": '[evidence_basis:comment-only]',
-         "color": {"a": 1, "rgb": _rgb(140, 145, 155)}},
-        {"query": '[evidence_basis:none]',
-         "color": {"a": 1, "rgb": _rgb(210, 90, 90)}},
-    ]
-    g["collapse-color-groups"] = False
-    g["showOrphans"] = False
+    def _rgb(r, gn, b):
+        return (r << 16) | (gn << 8) | b
+
+    PALETTE = [_rgb(0x3b, 0x82, 0xf6),   # 蓝
+               _rgb(0x10, 0xb9, 0x81),   # 青绿
+               _rgb(0xf5, 0x9e, 0x0b),   # 琥珀
+               _rgb(0xef, 0x44, 0x44),   # 红（社区用，不是 error 语义）
+               _rgb(0x8b, 0x5c, 0xf6),   # 紫
+               _rgb(0x06, 0xb6, 0xd4),   # 天蓝
+               _rgb(0x84, 0xcc, 0x16),   # 黄绿
+               _rgb(0xf9, 0x72, 0xb6)]   # 粉
+
+    groups = []
+    # ① MOC 一色 —— 它是骨架，要能从一堆叶子里一眼认出来
+    groups.append({"query": "path:_主题",
+                   "color": {"a": 1, "rgb": _rgb(0xd4, 0xa0, 0x17)}})
+
+    # ② 前 8 个社区各一色
+    labels = []
+    if con is not None:
+        try:
+            rows = list(con.execute(
+                "SELECT comm_id, MAX(size) sz, MAX(rep_terms) rt FROM community "
+                "WHERE size >= 20 GROUP BY comm_id ORDER BY sz DESC LIMIT 8"))
+        except Exception:
+            rows = []
+        for i, (cid, sz, rt) in enumerate(rows):
+            try:
+                terms = json.loads(rt or "[]")
+            except Exception:
+                terms = []
+            labels.append((cid, terms[0] if terms else "", sz))
+            groups.append({"query": "[community:%s]" % cid,
+                           "color": {"a": 1, "rgb": PALETTE[i % len(PALETTE)]}})
+
+    # ③ 其余淡灰
+    groups.append({"query": "", "color": {"a": 1, "rgb": _rgb(0x6b, 0x72, 0x80)}})
+
+    g["colorGroups"] = groups
+    # 只排 _全部标签（纯索引页，1,200 行链接会把图谱糊成蜘蛛网）
+    g["search"] = "-path:_全部标签"
+    # 显示孤立点 —— 334 个 size=1 的条目正是「收了但没连上任何主题」的信号，
+    # 藏起来等于把它抹掉。它们该被看见，因为那是【该补什么】的线索。
+    g["showOrphans"] = True
     g.setdefault("showArrow", False)
     g.setdefault("textFadeMultiplier", 0)
+    g.setdefault("nodeSizeMultiplier", 1.0)
+    g.setdefault("lineSizeMultiplier", 1.0)
+    g.setdefault("linkDistance", 250)
 
-    # ★ 默认只显示笔记层（2026-11-04，依据实测）。
-    #
-    #   四条实测把「图谱难看」定位得很清楚：
-    #     连通分量       2 个，最大 1373（99.9%）  -> 没有孤岛把视野切开
-    #     聚类系数       0.189（社交网络常 0.5+）  -> 不是「几个清晰社群」，是「一片均匀的网」
-    #     度偏度         11.14                    -> 重尾：几个巨大中心 + 一堆单腿悬挂
-    #     2 跳邻居       P50 76 · P90 419 · 均值 166
-    #
-    #   而 Obsidian 的局部图谱默认就是 2 跳 —— 166 个点画在 1000px 画布上，
-    #   每点约 60px²，**那是物理上画不下，调参数解决不了**。
-    #
-    #   排除 MOC 之后：
-    #                  边     1跳 P50   2跳 P50   2跳 P90
-    #     含 MOC      4642      5         76        419
-    #     排除 MOC    2097      3         12         20
-    #   -> 2 跳 P50 从 76 降到 12（减 84%），P90 从 419 降到 20（减 95%）
-    #
-    #   而「只留相关笔记」这一层唯一健康：偏度 1.22（近正态），
-    #   对比现状 11.14 / 只留主题 11.56。
-    #   注意「只留主题」聚类系数是 0.0000 —— 它不是网络是星形，
-    #   看着干净但只告诉你「属于哪类」，不告诉你「哪些笔记相似」。
-    g["search"] = "-path:_主题"
-
-    # 拉开距离：250 -> 400。它直接减少交叉、稀释中心区 ——
-    # 而你这张图的问题是「中心密集 + 边缘悬挂」，不是「节点太多」。
-    g["linkDistance"] = 400
     p.write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("写入 %s" % p)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "_vault/_首页.md"))
+    for cid, lab, sz in labels:
+        print("    社区 %-4s %-14s %3d 条" % (cid, lab, sz))
+    return len(groups)
