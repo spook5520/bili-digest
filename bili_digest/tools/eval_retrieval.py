@@ -586,9 +586,20 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
         with open(_dump, "w", encoding="utf-8", newline="\n") as _f:
             _j.dump(per_q, _f, ensure_ascii=False, indent=1)
         print(f"  per-query 得分已写入 {_dump}（{len(per_q)} 条）")
+    # ★ nDCG 的标准差也要报（2026-11-04 加）。
+    #
+    #   此前只报 CP 的 sd，于是**nDCG 的变化无法判 MDE** ——
+    #   而 MDE = 2.8016 * sd / sqrt(n) 需要 sd 才能算。
+    #   结果是「nDCG 涨了 0.068」这样的说法无法判断是真变化还是噪声。
+    _nd_sd = statistics.stdev(nd_all) if len(nd_all) > 1 else 0.0
+    _mde_nd = 2.8016 * _nd_sd / (len(nd_all) ** 0.5) if _nd_sd else 0.0
+    _mde_cp = (2.8016 * statistics.stdev(cp_all) / (len(cp_all) ** 0.5)
+               if len(cp_all) > 1 else 0.0)
     print(f"  池内 nDCG@{k} 均值 {statistics.mean(nd_all):.4f}"
-          f"  ·  CP@{k} 均值 {statistics.mean(cp_all):.4f}"
-          f"  （CP 标准差 {statistics.stdev(cp_all):.4f}）")
+          f"  ·  CP@{k} 均值 {statistics.mean(cp_all):.4f}")
+    print(f"  波动 nDCG σ={_nd_sd:.4f} MDE={_mde_nd:.4f}"
+          f"  ·  CP σ={statistics.stdev(cp_all) if len(cp_all) > 1 else 0:.4f}"
+          f" MDE={_mde_cp:.4f}   <- 差值小于 MDE 就说「测不出」")
     print(f"  按条目 CP@{k} 均值 {statistics.mean(_cp_item):.4f}"
           f"  ·  平均覆盖 {statistics.mean(_n_items):.1f} 个条目（top-{k}）")
     print(f"  含「3 分（专门回答）」的查询: "
