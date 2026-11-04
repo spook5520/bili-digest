@@ -277,6 +277,8 @@ function build(){
   document.title = "B站知识库 · " + nodes.length + " 节点 " + L.length + " 边";
 }
 build();
+// 全部铺开后自动适配视野 —— 否则 1,403 个点会有一部分在屏幕外
+setTimeout(() => { try { G.zoomToFit(900, 40); } catch (e) {} }, 2500);
 document.getElementById("w").onchange = e => { W = e.target.checked; build(); };
 document.getElementById("m").onchange = e => { M = e.target.checked; build(); };
 document.querySelectorAll('input[name="L"]').forEach(el => {
