@@ -54,6 +54,7 @@ _TMPL = """<!doctype html><meta charset="utf-8">
     <label><input type="radio" name="L" value="shell"> 球壳分层（MOC 内 / 笔记外）</label>
     <label><input type="radio" name="L" value="radial"> 放射层级（只对 MOC 有效）</label>
     <label><input type="radio" name="L" value="helix"> 螺旋时间轴（按收藏时间）</label>
+    <label><input type="radio" name="L" value="flat"> 平面 2.5D（y 压到 0，层级用嵌套）</label>
   </div>
   <div class="stat" id="stat"></div>
   <div class="hint">拖拽旋转 · 滚轮缩放 · 点节点看标题</div>
@@ -217,6 +218,26 @@ G.onNodeClick(n => {
     document.getElementById("stat").textContent =
         "聚焦 " + (n.name || n.id) + " · " + nodes.length + " 节点 · " + links.length + " 边";
 });
+// ★ 平面 2.5D（2026-11-04 加）。
+//
+//   力导向在 3D 里自然成球 —— 因为各方向没有约束，对称就是默认。
+//   而那正是「用【深度】编码层级」的来源（球壳半径 = 深度，Munzner 排第 6）。
+//
+//   平面的做法不是「关闭 3D」，是把 y 固定为 0：
+//     -> 力只在 xz 平面里算，于是节点铺成一张网
+//     -> 而「深度」这个弱通道消失，剩下的只有【位置】（最强通道）
+//     -> 那时 MOC 强吸引形成星团 = 「点在圆内」的近似，
+//        人在平面里读「包含」比在球里读「半径」快得多
+//
+//   代价：失去「旋转遍历」—— 而那是 3D 唯一真正值得保留的东西。
+//   所以两者并存：flat 看结构，force 转着看探索。
+function applyFlat(on){
+  const D3 = G.graphData();
+  D3.nodes.forEach(n => {
+    if (on) { n.fy = 0; G.nodeRel(n)({x: n.x || 0, y: 0, z: n.z || 0}, 700); }
+    else { n.fy = undefined; }
+  });
+}
 function build(){
   let links = M ? D.strong.filter(l => String(l.source).startsWith("moc:") && String(l.target).startsWith("moc:"))
                 : D.strong.slice();
@@ -235,6 +256,7 @@ function build(){
       G.dagMode(null);
   }
   G.graphData({nodes: nodes, links: L});
+  applyFlat(LAYOUT === "flat");
   if (LAYOUT === "shell") setTimeout(() => applyShell(600), 300);
   if (LAYOUT === "helix") setTimeout(applyHelix, 300);
   document.getElementById("stat").textContent = nodes.length + " 节点 · " + L.length + " 边";
