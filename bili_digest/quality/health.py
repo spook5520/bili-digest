@@ -353,6 +353,45 @@ def snapshot(full: bool = False) -> dict:
     except Exception as _e2:
         rows["缺口线索"] = ("WARN", "-", str(_e2)[:40])
 
+    # ⑲ 字幕新鲜度 —— 「上次探测『无正文条目有没有字幕了』是哪天」
+    #
+    #   为什么需要（2026-11-04）：B站的 AI 字幕是【发布后异步生成】的
+    #   （官方公告：「在稿件对观众发布一段时间后，算法若判定其无字幕，
+    #    会自动为其添加字幕」）。所以「无字幕」这个判定会过期。
+    #
+    #   而这一轮的实测说明它不能外推：
+    #     历史  重扫 1062 条 -> 352 条有（33%），其中 344 条 ai-zh（97.7%）
+    #     本轮  再扫剩下的 860 条 -> 有字幕 0（0%）· 稿件失效 4 · 190 秒
+    #   **0% 不是「字幕没在长」，是「那 352 条已经进库了，剩下的是重扫后仍没有的」。**
+    #
+    #   所以这项检查不是「有没有 bug」，是「该不该再扫一次」：
+    #     上次探测超过 90 天 -> WARN（该重跑了，成本约 3 分钟）
+    try:
+        import json as _j
+        row = con.execute("SELECT ts, detail FROM job_log "
+                          "WHERE step='probe_subtitle' ORDER BY ts DESC LIMIT 1"
+                          ).fetchone()
+        if not row:
+            rows["字幕新鲜度"] = ("WARN", "从未探测",
+                                  "跑 python -m bili_digest.quality.probe_subtitle"
+                                  "（约 3 分钟，857 条）")
+        else:
+            from bili_digest.retrieve.temporal import now_sec
+            _ts, _d = int(row[0]), str(row[1] or "")
+            _days = (now_sec() - _ts) / 86400.0
+            try:
+                _info = _j.loads(_d) if _d.startswith("{") else {}
+            except ValueError:
+                _info = {}
+            _hit = _info.get("hit", "?")
+            rows["字幕新鲜度"] = (
+                "OK" if _days < 90 else "WARN",
+                "上次探测 %.0f 天前 · 860 条里命中 %s" % (_days, _hit),
+                "" if _days < 90 else
+                "超过 90 天，建议重扫（AI 字幕是发布后异步生成的，判定会过期）")
+    except Exception:
+        pass
+
     # ⑱ 内容层密度 —— 「可搜的池子里，有多少是内容本身」
     #
     #   为什么需要（2026-11-04）：检索不准的根因不是权重，是【密度】。
@@ -670,7 +709,7 @@ def render(rows: dict, ages_map: dict | None = None) -> list:
     #   **一个东西存在，但没接到出口。**
     order = ["金丝雀", "索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖",
              "空壳", "抓取失败", "索引余量", "重排缓存", "表示一致性", "主题具体度",
-             "内容层密度", "核心依赖", "B站登录态", "缺口线索"]
+             "内容层密度", "字幕新鲜度", "核心依赖", "B站登录态", "缺口线索"]
     for k in order:
         if k not in rows:
             continue
