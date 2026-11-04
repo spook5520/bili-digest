@@ -309,6 +309,8 @@ def build_frontmatter(item: dict, budget: dict, tags: list[str],
             lines.append(f"gen_refs: {yaml_escape(prov['where'])}")
         if prov.get("evidence_basis"):
             lines.append(f"evidence_basis: {yaml_escape(prov['evidence_basis'])}")
+        if prov.get("status"):
+            lines.append(f"status: {prov['status']}")
         # 图谱着色用：社区簇 id 与人可读的代表词（见 _provenance 里的说明）
         if prov.get("community") is not None:
             lines.append(f"community: {prov['community']}")
@@ -461,6 +463,51 @@ def _provenance(con: sqlite3.Connection, item_uid: str) -> dict:
             out["evidence_basis"] = "none"
         out["n_tx"] = _tx
         out["n_cm"] = _cm
+
+        # ★ status：这条笔记处在生命周期哪一步（2026-11-04 加）
+        #
+        #   为什么要单独一个字段而不是用 lifecycle.tier：
+        #   实测那两者【几乎正交】——
+        #     tier=raw 483 条里 436 条有 summary（而「raw」本该是「没提炼」）
+        #     tier=cache 376 条里 343 条没 summary
+        #   **tier 表达的是「存储策略」（哪些值得花空间），不是「提炼状态」。**
+        #
+        #   而按 faceted classification（Ranganathan 1933 的 PMEST）：
+        #   「no single axis captures what a document IS」——
+        #   一个字段只能表达一个 facet，硬塞会让另一个维度的信息丢失。
+        #
+        #   四档（单值 + 闭合枚举，所以该是 frontmatter 而不是 tag）：
+        #     raw       抓到了，还没提炼
+        #     derived   提炼过（有 summary）
+        #     reviewed  人看过并确认（现在 0 篇，字段先留着）
+        #     archived  决定不再维护（版本过时 / 内容失效）
+        #
+        #   ★ archived 接的是 supersede.py 已有的能力：它检测「有更新版本」，
+        #     但那结果此前没进任何字段 —— 于是「这条过时了」只存在于脚本输出里。
+        try:
+            _has_sum = con.execute(
+                "SELECT 1 FROM derived WHERE item_uid=? AND kind='summary' LIMIT 1",
+                (item_uid,)).fetchone() is not None
+        except Exception:
+            _has_sum = False
+        _sup = ""
+        try:
+            _r2 = con.execute(
+                "SELECT 1 FROM supersede WHERE item_uid=? LIMIT 1",
+                (item_uid,)).fetchone()
+            if _r2:
+                _sup = "archived"
+        except Exception:
+            pass
+        if _sup:
+            out["status"] = _sup
+        elif _has_sum:
+            out["status"] = "derived"
+        elif _tx or _cm:
+            out["status"] = "raw"
+        else:
+            out["status"] = "raw"
+
         # ★ community / comm_label：知识图谱的簇（2026-11-04 加）
         #
         #   为什么加：graph.json 的 colorGroups 此前按 evidence_basis 分色，
@@ -1511,8 +1558,52 @@ def write_moc(con: sqlite3.Connection, vault: str | Path, min_members: int = 3,
                     _sum[r["item_uid"]] = _c if isinstance(_c, str) else str(_c or "")
         except Exception:
             pass
-        for t, pid in members:
-            L.append("- [[%s]]" % note_filename({"title": t, "item_id": pid})[:-3])
+        # ★ 大 MOC 按社区簇分子组（2026-11-04 加）。
+        #
+        #   为什么：209 条平铺的列表 = 压缩失效。而注释里那句「人要的是宽入口、
+        #   不需要更细的分类」的依据是「实测人打开过的 6 个 MOC」—— 6 个样本，
+        #   而它测的是「打不打开」，不是「打开后能不能用」。
+        #
+        #   实测 community 表 104 个簇（前 8 个覆盖 530 条），而每个条目【只属于一个簇】
+        #   —— 那是本库里唯一互斥的分组。用它把大 MOC 切成 3~5 组，
+        #   每组落在「一次能处理 5~20 个」的区间（IA 的 breadth 研究：
+        #   2 层 × 8~16 个 比 4 层 × 4 个 更快更少错，Larson & Czerwinski 1998）。
+        #
+        #   小 MOC（<= 40 条）不加分组 —— 分出来每组 2~3 条，反而多一层要翻。
+        _comm = {}
+        if len(members) > 40:
+            try:
+                _cids = ["bilibili:" + pid for _, pid in members if pid]
+                for _i in range(0, len(_cids), 400):
+                    _chunk = _cids[_i:_i + 400]
+                    _ph = ",".join("?" * len(_chunk))
+                    for r in con.execute(
+                            "SELECT item_uid, size, rep_terms FROM community "
+                            "WHERE item_uid IN (%s)" % _ph, _chunk):
+                        try:
+                            _t = json.loads(r["rep_terms"] or "[]")
+                        except Exception:
+                            _t = []
+                        _comm[r["item_uid"]] = (_t[0] if _t else "") or "未分组"
+            except Exception:
+                _comm = {}
+
+        if _comm:
+            _grp = {}
+            for _it in members:
+                _lab = _comm.get("bilibili:" + (_it[1] or ""), "未分组")
+                _grp.setdefault(_lab, []).append(_it)
+            _order = sorted(_grp.items(), key=lambda kv: -len(kv[1]))
+            L += ["", "*按社区簇分成 %d 组 —— 每组是「一起出现的那些视频」*" % len(_order)]
+            _walk = [(lab, its) for lab, its in _order]
+        else:
+            _walk = [(None, members)]
+
+        for _lab, _items in _walk:
+            if _lab is not None:
+                L += ["", "### %s（%d 条）" % (_lab, len(_items)), ""]
+            for t, pid in _items:
+                L.append("- [[%s]]" % note_filename({"title": t, "item_id": pid})[:-3])
             _s = _sum.get("bilibili:" + (pid or "")) or ""
             # ★ 跳过元信息开头（2026-11-04）。
             #
