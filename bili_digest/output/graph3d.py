@@ -48,13 +48,14 @@ _TMPL = """<!doctype html><meta charset="utf-8">
   <div class="hint">节点大小 = 连线数 · 颜色 = 社区簇 · 金色 = 主题 MOC</div>
   <label><input type="checkbox" id="w"> 显示弱边（同主题，会糊）</label>
   <label><input type="checkbox" id="m"> 只看 MOC 层级</label>
+  <label><input type="checkbox" id="iso"> 显示孤岛（207 个没连上的）</label>
   <div style="margin-top:8px">
     <b style="font-size:11px">布局</b>
-    <label><input type="radio" name="L" value="force" checked> 力导向（默认，糊）</label>
-    <label><input type="radio" name="L" value="shell"> 球壳分层（MOC 内 / 笔记外）</label>
+    <label><input type="radio" name="L" value="force" checked> <b>球（3D）</b>（默认）</label>
+    <label><input type="radio" name="L" value="flat"> 平面（y=0，看起来像 2D）</label>
+    <label><input type="radio" name="L" value="shell"> 球壳（内球 MOC / 外球笔记）</label>
     <label><input type="radio" name="L" value="radial"> 放射层级（只对 MOC 有效）</label>
-    <label><input type="radio" name="L" value="helix"> 螺旋时间轴（按收藏时间）</label>
-    <label><input type="radio" name="L" value="flat"> 平面 2.5D（y 压到 0，层级用嵌套）</label>
+    <label><input type="radio" name="L" value="helix"> 螺旋时间轴</label>
   </div>
   <div class="stat" id="stat"></div>
   <div class="hint">拖拽旋转 · 滚轮缩放 · 点节点看标题</div>
@@ -77,7 +78,7 @@ if (typeof ForceGraph3D === "undefined") {
 </script>
 <script>
 const D = __DATA__;
-let W = false, M = false;
+let W = false, M = false, SHOW_ISO = false;
 const G = ForceGraph3D()(document.getElementById("g"))
   .backgroundColor("#0b0e14")
   // 大小用 sqrt 映射 degree —— 线性映射会让 238 度的 MOC 变成巨球，
@@ -131,6 +132,8 @@ const G = ForceGraph3D()(document.getElementById("g"))
   });
 function hue(s){ let h = 0; s = String(s || ""); for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return "hsl(" + h + ",70%,62%)"; }
 function esc(s){ return String(s || "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+// 默认力导向球 —— 「球可以」，上一轮我误读成「不要球」而改成平面，
+// 而平面 y=0 看起来就是 2D（用户：「你不是 3d 的啊」）。改回球。
 let LAYOUT = "force";
 // ★ 球壳分层（2026-11-04 加）：把 [层级] 和 [网状] 分到两个球壳上。
 //
@@ -267,8 +270,13 @@ function build(){
   const keep = new Set();
   links.forEach(l => { keep.add(l.source); keep.add(l.target); });
   const nodeById = new Map(D.nodes.map(n => [n.id, n]));
+  // ★ 默认隐藏「没有任何边」的节点（2026-11-04 修「太密集」）。
+  //
+  //   实测 224 个孤岛（度数 0）—— 它们在球里是飘着的一团，而看不到任何结构。
+  //   而那 207 个（修过 topic_member 之后）正是「还没连上任何主题」的条目。
+  //   隐藏不等于删除：勾上「显示孤岛」就回来。
   const nodes = M ? D.nodes.filter(n => n.kind === "moc")
-                  : D.nodes.filter(n => keep.has(n.id));
+                  : (SHOW_ISO ? D.nodes : D.nodes.filter(n => keep.has(n.id)));
   const ids = new Set(nodes.map(n => n.id));
   const L = links.filter(l => ids.has(l.source) && ids.has(l.target))
                  .map(l => ({source: nodeById.get(l.source), target: nodeById.get(l.target)}));
@@ -289,6 +297,7 @@ build();
 setTimeout(() => { try { G.zoomToFit(900, 40); } catch (e) {} }, 2500);
 document.getElementById("w").onchange = e => { W = e.target.checked; build(); };
 document.getElementById("m").onchange = e => { M = e.target.checked; build(); };
+document.getElementById("iso").onchange = e => { SHOW_ISO = e.target.checked; build(); };
 document.querySelectorAll('input[name="L"]').forEach(el => {
   el.onchange = e => { LAYOUT = e.target.value; build(); };
 });
