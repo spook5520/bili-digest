@@ -188,12 +188,14 @@ def snapshot(full: bool = False) -> dict:
         real = _q(con, "SELECT COUNT(*) FROM content_block WHERE kind IN "
                        "('subtitle','subtitle_seg','danmaku','comment','meta')")
         if base is None:
-            rows["关键词基线"] = ("WARN", "未记录", "跑 python -m bili_digest.retrieve.keywords")
+            rows["关键词基线"] = ("WARN", "未记录",
+                                  "跑 python -m bili_digest.retrieve.keywords --build")
         else:
             gap = int(real) - int(base)
             rows["关键词基线"] = ("OK" if gap == 0 else "WARN",
                               "基线 %s / 实际 %d" % (base, real),
-                              "" if gap == 0 else "差 %d 块，图已过期" % gap)
+                              "" if gap == 0 else
+                              "差 %d 块 · 跑 retrieve.keywords --build" % gap)
     except Exception as e:
         rows["关键词基线"] = ("WARN", "-", str(e)[:50])
 

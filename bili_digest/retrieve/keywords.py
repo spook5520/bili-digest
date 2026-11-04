@@ -294,6 +294,23 @@ def main() -> int:
     con = connect(DB)
     con.row_factory = __import__("sqlite3").Row
 
+    # ★ 不带任何参数时不能静默退出（2026-11-04 修）。
+    #
+    #   踩到的形态：health 的「关键词基线」WARN 提示「跑
+    #   python -m bili_digest.retrieve.keywords」，而那个命令不带 --build
+    #   就什么都不做、退出码 0、零输出 —— 照做的人会以为「跑过了」，
+    #   而基线一次都没更新。
+    #
+    #   **「提示的命令跑不出结果」比「不提示」更糟** —— 它制造了一个
+    #   「我已经修过了」的假象。
+    if not (a.build or a.stats or a.search):
+        print("  用法（至少给一个）：")
+        print("    --build     重建词表与二部图（会更新 meta_kv 的 kw_block_total 基线）")
+        print("    --edges     同时物化 keyword_block 边（约 97 万行 / 45 MB）")
+        print("    --stats     看当前词表统计")
+        print("    --search X  试搜一个查询")
+        con.close()
+        return 2
     if a.build:
         r = build(con, min_df=a.min_df, edges=a.edges)
         print(f"  {r}")
