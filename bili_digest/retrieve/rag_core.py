@@ -1043,6 +1043,28 @@ def index_chunks(con: sqlite3.Connection, vindex: VectorIndex,
             if dropped and verbose:
                 print(f"    回收孤立向量 {dropped} 条")
 
+    # ★ 还要回收「要重编码」的那些 —— 它们的 id 仍在索引里（2026-11-04 修）。
+    #
+    #   上面 stale 只回收「主表已删」的 id。而 todo 里还有另一类：
+    #   **id 在镜像里，但 text_hash 变了**（id 复用导致：旧块删了、id 被新块拿走）。
+    #   那类 id 在 indexable_ids 里 → 不算 stale → 不 remove →
+    #   **而索引里已有这个 key → 下面 add 时撞 Duplicate keys。**
+    #
+    #   实测就是这条路径报的错：
+    #     RuntimeError: Duplicate keys not allowed in high-level wrappers
+    #   而当时只能靠 `index --rebuild` 绕开（15 分钟）。
+    #   正确的做法是先 remove 再 add —— usearch 的 remove 是 5ms/万条量级。
+    if not rebuild and have:
+        _recode = {r["id"] for r in todo} & have
+        if _recode:
+            try:
+                vindex.remove(sorted(_recode))
+                have -= _recode
+                if verbose:
+                    print(f"    重编码前先移除旧向量 {len(_recode)} 条")
+            except Exception:
+                pass
+
     if not todo:
         # 即使没有新块，也可能刚回收过孤立向量 —— 那也要落盘镜像
         if dropped:
