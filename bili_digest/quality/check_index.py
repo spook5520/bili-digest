@@ -125,6 +125,56 @@ def gc_vec_state(verbose: bool = True) -> dict:
         con.close()
 
 
+def check_index_drift(verbose: bool = True) -> dict:
+    """索引里实际的 key 与主表该索引的块，差多少
+
+    ★ 这是【真正的】孤儿检查（2026-11-04 加）。
+
+      `gc_vec_state()` 查的是「vec_state 里指向已删块的记录」——
+      而 vec_state 只是【记账】，它清了不等于索引里的向量没了。
+      真正的孤儿是【索引里存在、而主表已删】的那些 key ——
+      它们没人指向，占着空间，而且最危险的是：**id 一旦复用，
+      旧向量会被当成新块的向量**（那正是 Duplicate keys 的来源）。
+
+      三方关系：
+        content_block  主表（该索引的块，排除 subtitle —— 它出池）
+        _vec_keys()    索引里实际有哪些 key（读 keys 镜像，唯一可信）
+        vec_state      记账（会漂移，不能当判据）
+
+      判据：
+        extra   = 索引有、主表没有  -> 孤儿向量（该删）
+        missing = 主表有、索引没有  -> 漏索引（该补）
+    """
+    from bili_digest import paths
+    con = sqlite3.connect(str(paths.DB))
+    con.row_factory = sqlite3.Row
+    try:
+        keys = _vec_keys(con)
+        if not keys:
+            return {"extra": -1, "missing": -1, "note": "读不到索引 key"}
+        # 该索引的块：排除 subtitle（它在 KB_EXCLUDE_KINDS 里，只做时间定位）
+        from bili_digest.retrieve import rag_core as _rc
+        excluded = set(getattr(_rc, "_EXCLUDED", set())) or {"subtitle"}
+        should = {r["id"] for r in con.execute(
+            "SELECT id, kind FROM content_block") if r["kind"] not in excluded}
+        extra = keys - should
+        missing = should - keys
+        if verbose:
+            if extra:
+                print("  索引孤儿            %d 条（索引有、主表已删）  ✗" % len(extra))
+            else:
+                print("  索引孤儿            0  ✓")
+            if missing:
+                print("  漏索引              %d 条（主表有、索引没有）  ✗" % len(missing))
+            else:
+                print("  漏索引              0  ✓")
+        return {"extra": len(extra), "missing": len(missing),
+                "extra_sample": sorted(extra)[:5],
+                "missing_sample": sorted(missing)[:5]}
+    finally:
+        con.close()
+
+
 def check_data_completeness(verbose: bool = True) -> dict:
     """数据完整性抽查 —— 检出「静默降级」的后果
 

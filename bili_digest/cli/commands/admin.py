@@ -547,6 +547,15 @@ def cmd_index(a) -> None:
         _cur = _vec.with_name(_vec.stem + ".CURRENT")
         _keep = _cur.read_text(encoding="utf-8").strip() if _cur.exists() else ""
         _keep_keys = _keep[:-len(".usearch")] + ".keys.json" if _keep.endswith(".usearch") else ""
+        # ★ 如果 CURRENT 指向的文件不存在，就别删任何东西（2026-11-04 加）。
+        #
+        #   实测踩到：CURRENT 指向 vectors.1793794814.usearch，而那个文件不见了。
+        #   于是「保留 CURRENT 指的、删其它」= 「保留一个幽灵名字、把所有真实文件删光」——
+        #   索引从此彻底为空，而没人报错。
+        #   判据很简单：先确认要保留的东西真的在，再删别的。
+        if _keep and not (_vec.parent / _keep).exists():
+            print("  [!] CURRENT 指向的 %s 不存在 —— 跳过清理（否则会删光真实索引）" % _keep)
+            return
         _freed = 0
         for _f in list(_vec.parent.glob("vectors*.usearch")) + \
                 list(_vec.parent.glob("vectors*.keys.json")):

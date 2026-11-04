@@ -369,6 +369,10 @@ def main() -> int:
     p.add_argument("--tier", type=int, default=0, choices=[0, 1, 2, 3],
                    help="只显示某一层：1=UP主动引用 · 2=提炼时提到 · 3=观众/其它 · 0=全部")
     p.add_argument("--limit", type=int, default=40)
+    p.add_argument("--export", metavar="FILE",
+                   help=("把候选 BV 导出成一行一个，可直接喂给 fetch（分批 30~40 个）。"
+                         "为什么需要：第 1 层有 134 个候选，靠手工复制「要看它是什么」"
+                         "不现实 —— 那正是「预测主动」没闭环的地方：能给建议，不能给队列"))
     p.set_defaults(fn=cmd_clues)
 
     p = sub.add_parser("gate",

@@ -205,6 +205,22 @@ def _delete_blocks(con, where: str, args: tuple = ()) -> int:
     ph = ",".join("?" * len(ids))
     con.execute(f"DELETE FROM block_fts WHERE rowid IN ({ph})", ids)
     con.execute(f"DELETE FROM content_block WHERE {where}", args)
+    # ★ vec_state 也要清（2026-11-04 补）。
+    #
+    #   同一个病第三次：block_fts 是第一次（注释里那句「累积 51,852 条孤儿」），
+    #   这里是第二次。表现是双写不一致（dual-write problem）：
+    #     DELETE content_block 成功 -> vec_state 的记账行没删
+    #     -> 索引里那个 id 上的向量也没删
+    #     -> SQLite 复用那个 id -> 新块撞上旧向量 -> Duplicate keys
+    #
+    #   清 vec_state 不能清索引里的向量（那是 usearch 的文件），
+    #   但它至少让「记账与实际索引」的差可被发现 ——
+    #   见 quality/check_index.py 的 check_index_drift()。
+    #   索引里的残留只能靠 index --rebuild 清，所以删块量大之后要排一次重建。
+    try:
+        con.execute(f"DELETE FROM vec_state WHERE block_id IN ({ph})", ids)
+    except sqlite3.OperationalError:
+        pass          # 老库可能没有这张表
     return len(ids)
 
 

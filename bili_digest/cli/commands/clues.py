@@ -79,6 +79,32 @@ def cmd_clues(a) -> None:
 
     missing = {bv: v for bv, v in seen.items() if bv not in have}
 
+    # ★ --export：把候选导出成可执行队列（2026-11-04 加）。
+    #
+    #   为什么：clues 一直给「要看它是什么：python -m bili_digest fetch BVxxx」，
+    #   而第 1 层有 134 个候选 —— 手工复制 134 次不现实，于是这条「预测主动」
+    #   的能力停在「给建议」这一步，从没变成「给队列」。
+    #
+    #   导出而非直接抓，是【可撤销】原则：导出一个文件，人看一眼再决定，
+    #   而不是让一条命令直接对 134 个 BV 发起请求。
+    _exp = getattr(a, "export", None)
+    if _exp:
+        _rows = []
+        for _bv, _hits in sorted(missing.items(), key=lambda kv: -len(kv[1])):
+            _ks = {k for _u, k in _hits}
+            _t = 1 if "meta" in _ks else (
+                2 if (_ks & {"key_points", "summary", "insights"}) else 3)
+            if tier and _t != tier:
+                continue
+            _rows.append(_bv)
+        with open(_exp, "w", encoding="utf-8", newline="\n") as _f:
+            _f.write("\n".join(_rows) + "\n")
+        print("导出 %d 个候选 BV -> %s" % (len(_rows), _exp))
+        print("下一步（分批 30~40 个 —— Windows 命令行上限 8191 字符）：")
+        print("  python -m bili_digest fetch " + " ".join(_rows[:5]) + " ...")
+        con.close()
+        return
+
     # 分层
     # 拿每个「提到它的条目」的标题，判两件事：是不是配套、是不是同 UP
     titles = {}

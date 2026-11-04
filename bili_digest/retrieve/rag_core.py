@@ -511,6 +511,31 @@ class VectorIndex:
             #   CURRENT 是普通小文件，没人 mmap，os.replace 它畅通无阻。
             #   读端 2 行、写端 3 行、不用停服务。
             self._resolve_current()
+            # ★ 「CURRENT 存在但目标文件不存在」= 索引损坏，不是首次运行（2026-11-04 加）。
+            #
+            #   实测踩到：CURRENT 指向 vectors.1793794814.usearch，而那个文件不存在。
+            #   于是下面 `if self.path.exists()` 为假 → 静默新建空 Index →
+            #   **所有检索返回 []，而调用方分不清「库里没有」与「索引坏了」。**
+            #
+            #   那是 silent failure / empty-result conflation —— 它污染的是【结论】
+            #   不是【可用性】：调用方拿到的是「答案是：没有」，会被写进回答。
+            #   同构案例 vibesql #1642：filter_map 吞掉 None → 0 行 → 593/623 测试失败。
+            #
+            #   只在【读路径】抛（readonly=True），因为写路径（rebuild）本来就要新建。
+            if readonly and not self.path.exists():
+                _cur = getattr(self, "_current_ptr", None)
+                _name = ""
+                try:
+                    _name = _cur.read_text(encoding="utf-8").strip() if _cur else ""
+                except Exception:
+                    pass
+                if _name:
+                    raise RuntimeError(
+                        "索引文件不存在，但 CURRENT 指向它 —— 这是【索引损坏】，"
+                        "不是首次运行：\n"
+                        "  CURRENT = %s\n"
+                        "  目标    = %s\n"
+                        "修法：python -m bili_digest index --rebuild" % (_name, self.path))
             if self.path.exists():
                 # readonly=True 用 `view`（mmap），否则 `load`（全读进内存）。
                 #
