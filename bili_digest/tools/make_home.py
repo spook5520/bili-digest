@@ -113,9 +113,64 @@ def main(out: str = "_vault/_首页.md") -> int:
           "84% 的书签从未被重访，而重访的 16% 里只有 4% 是通过书签菜单到达的。*"]
 
     con.close()
+    # 顺带把 Graph view 的显示配置也写上 —— 让「一条命令重建整份 vault 的可见层」成立。
+    # 它不依赖 DB，但和首页同属「打开 vault 就能看到的东西」，放一起最省事。
+    try:
+        graph_config("_vault")
+    except Exception:
+        pass
+
     with open(out, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(L) + "\n")
     print("生成 %s · %d 行" % (out, len(L)))
+    return 0
+
+
+
+
+def graph_config(vault: str = "_vault") -> int:
+    """把 Graph view 的显示配置写进 .obsidian/graph.json
+
+    为什么需要这个函数：_vault/ 在 .gitignore 里（笔记是本地产物），
+    所以 graph.json 的配置【只在本机】—— 换台机器重导一遍，
+    图谱就回到默认的「一团灰点」，而没人会记得当初调过什么。
+
+    配的是什么、为什么：
+      colorGroups         MOC 金色 / 笔记灰色 —— 101 个 MOC 本来就是图谱骨架，
+                          只是默认同色所以看不出来。这是唯一能做视觉分层的官方手段。
+      showOrphans         false —— 248 个「入度 0」的节点在图上是飘着的点，没有信息。
+      showArrow           已经是 false（Obsidian 默认）
+      textFadeMultiplier  已经是 0（只显示大节点的名字）
+
+    ⚠ 限制：Obsidian 运行时会在退出时把内存状态写回这个文件。
+    所以要在【Obsidian 关闭时】跑，或者跑完重开一次。
+    """
+    import json
+    from pathlib import Path as _P
+    p = _P(vault) / ".obsidian" / "graph.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    g = {}
+    if p.exists():
+        try:
+            g = json.loads(p.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            g = {}
+    # ★ color 是 {a, rgb}，rgb 是【整数】（三个 8-bit 分量打包）：
+    #     rgb = (r << 16) | (g << 8) | b
+    #   而【不是】 {a, r, g, b} 三分量 —— 那个写法 Obsidian 不认，会静默不生效。
+    #   依据：obsidian-typings 的 GraphColorAttributes 类型定义。
+    def _rgb(r, g, b):
+        return (r << 16) | (g << 8) | b
+    g["colorGroups"] = [
+        {"query": "path:_主题", "color": {"a": 1, "rgb": _rgb(255, 200, 60)}},   # 金：MOC
+        {"query": "path:B站", "color": {"a": 1, "rgb": _rgb(150, 155, 165)}},    # 灰：笔记
+    ]
+    g["collapse-color-groups"] = False
+    g["showOrphans"] = False
+    g.setdefault("showArrow", False)
+    g.setdefault("textFadeMultiplier", 0)
+    p.write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("写入 %s" % p)
     return 0
 
 

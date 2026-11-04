@@ -344,6 +344,37 @@ def snapshot(full: bool = False) -> dict:
     except Exception as _e2:
         rows["缺口线索"] = ("WARN", "-", str(_e2)[:40])
 
+    # ⑰ 主题具体度 —— 「提炼出来的 topic 有没有区分力」
+    #
+    #   为什么需要：实测 876 个有条目的笔记、3996 个 topic 引用里，
+    #     df>=50（泛词，如「知识科普」209、「效率工具」204）占 34%
+    #     df<=3（这个条目独有）占 44%
+    #   **一篇的 5 个 topic 平均只有 2 个真正描述了内容。**
+    #
+    #   而其中 69 篇（7.9%）的 topic **全是泛词** —— 不是「排序选错」，
+    #   是「提炼本身失败」：某期 Windows 视频的 4 个 topic 是
+    #   Windows(111)/知识科普(209)/B站弹幕文化(123)/操作系统(64)，
+    #   没有一个能区分它讲的是「优化」还是「安装」。
+    #
+    #   判据：min(df of topics) 仍然 >= 50 -> 这篇的 topic 没有区分力。
+    #   补救不是「重排序」（无具体词可选），是重新提炼 —— 但重提炼前
+    #   得先改 prompt 要求「至少 2 个词 df < X」，否则会得到同样的泛词。
+    try:
+        _df = {r[0]: r[1] for r in con.execute(
+            "SELECT topic, COUNT(*) FROM topic_member GROUP BY topic")}
+        _per = {}
+        for r in con.execute("SELECT item_uid, topic FROM topic_member"):
+            _per.setdefault(r[0], []).append(_df.get(r[1], 1))
+        _tot2 = len(_per)
+        _bad2 = sum(1 for v in _per.values() if v and min(v) >= 50)
+        _rate = _bad2 / _tot2 if _tot2 else 0
+        rows["主题具体度"] = (
+            "OK" if _rate < 0.02 else "WARN",
+            "%d/%d 篇全是泛词（%.1f%%）" % (_bad2, _tot2, 100 * _rate),
+            "目标 <2% · 根治要改提炼 prompt（要求至少 2 个词 df 小），重排序无用")
+    except Exception as _e3:
+        rows["主题具体度"] = ("WARN", "-", str(_e3)[:40])
+
     # ⑯ 表示一致性 —— 「同一事实有两处存处，而读取只认一处」
     #
     #   为什么需要它：这一夜查出五次同类分裂，每一次都【不报错】——
@@ -530,8 +561,8 @@ def render(rows: dict) -> list:
     #   因为只改了 snapshot() 没改这里。这与「加了字段没接降权」是同一类：
     #   **一个东西存在，但没接到出口。**
     order = ["金丝雀", "索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖",
-             "空壳", "抓取失败", "索引余量", "重排缓存", "表示一致性", "核心依赖",
-             "B站登录态", "缺口线索"]
+             "空壳", "抓取失败", "索引余量", "重排缓存", "表示一致性", "主题具体度",
+             "核心依赖", "B站登录态", "缺口线索"]
     for k in order:
         if k not in rows:
             continue
