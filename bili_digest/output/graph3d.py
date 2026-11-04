@@ -177,13 +177,30 @@ function applyHelix(){
 //   而对 compound graph 最自然的交互是「点 MOC 展开它的成员」——
 //   因为 inclusion 关系本来就在数据里（MOC-笔记 2,390 条），不用另算。
 // 相机：拉远 + 小 FOV，近似正交（减少「近大远小」污染大小编码）
+// ★ 相机放在【斜角】并自动旋转（2026-11-04 修「到底哪里有 3D」）。
+//
+//   之前是 cameraPosition({x:0, y:0, z:1400}) —— **正对球心**。
+//   而正对看一个 3D 球，看到的就是一个【圆】：没有透视、没有遮挡、没有纵深线索。
+//   **所以页面到底有没有 3D，取决于相机在哪，而不是场景有没有 z 轴。**
+//
+//   三件事让「3D」一眼可见：
+//     ① 相机放斜角（x/y/z 都不为 0）-> 球体前后层分离，能看出纵深
+//     ② 自动旋转（慢速）-> 转动本身就是最强的 3D 线索（motion parallax）
+//     ③ FOV 22（略窄）-> 透视不那么夸张，但保留
 setTimeout(() => {
   try {
-    G.cameraPosition({x: 0, y: 0, z: 1400});
+    G.cameraPosition({x: 900, y: 620, z: 1100});
     const cam = G.camera();
     if (cam && cam.fov !== undefined) {
-      cam.fov = 22;
+      cam.fov = 26;
       cam.updateProjectionMatrix();
+    }
+    const ctl = G.controls && G.controls();
+    if (ctl) {
+      ctl.autoRotate = true;
+      ctl.autoRotateSpeed = 0.55;   // 慢：太快看不清，太慢看不出
+      ctl.enableDamping = true;
+      ctl.dampingFactor = 0.08;
     }
   } catch (e) { /* 相机 API 变了就退回默认，不阻断渲染 */ }
 }, 60);
