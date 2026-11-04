@@ -203,10 +203,62 @@ def context_precision(gains: list, k: int = 10, rel: int = 2) -> float:
     return acc / total_rel
 
 
-def build_queries(con, kind: str = "title", limit: int = 40, per_item: int = 1) -> list:
-    """造查询集：三档难度"""
+# natural 档的查询集 —— 人工写的，来自这一夜实际排查时真问过的那些问题。
+# 形状：短（4~14 字）· 含一个专有名词 · 带疑问或目的。
+# 不改它们：这一档的价值就是「不受语料、LLM、模板影响」。
+_NATURAL_QUERIES = (
+    "Frida 怎么安装",
+    "CIDR 是什么",
+    "WASM 为什么比 JS 快",
+    "光刻机光源原理",
+    "安卓逆向 hook 怎么实现",
+    "卡塔兰数",
+    "哪个视频讲了光刻机",
+    "怎么学逆向",
+    "Frida 和 Xposed 差别",
+    "RAG 增量更新怎么做",
+    "系统学 Java 该看哪套课",
+    "计算机网络 考研速通",
+    "USB HID 协议怎么从零实现",
+    "BIOS 怎么改默认设置",
+    "群晖 内网穿透",
+    "显卡花屏怎么修",
+    "弹幕文化 起源",
+    "开源许可证 怎么选",
+    "Docker 和虚拟机 区别",
+    "音游 判定延迟 怎么调",
+)
+
+
+def build_queries(con, kind: str = "title", limit: int = 40,
+                  per_item: int = 1) -> list:
+    """造查询集：四档难度
+
+    档           query 来源                                    天花板
+    title       条目标题                                     R@1 100%（饱和）
+    topic       derived.topics 前 3 个主题词拼接              0.83（但不自然）
+    fragment    subtitle_seg 中段的 18~80 字切片              0.94（字面重合）
+    natural     人工写的真实问句（20 条）                     待测
+    """
     out = []
-    if kind == "title":
+    if kind == "natural":
+        # ── natural 档：人会怎么问 ──
+        #
+        # 为什么需要（2026-11-04 评测集审计后）：
+        #   fragment 的 query 是「原文切片」-> 与源块共享字面 -> 天花板 0.94，分辨不出改进
+        #   topic    的 query 是「derived.topics 前 3 个主题词拼接」
+        #            -> 「显卡维修 硬件故障诊断 跨境物流」不是任何人会输入的查询
+        #   **两档都不是「真实查询」的好代理。**
+        #
+        # 而这一档的查询是【人工写的】，来自实际排查时真问过的那些问题。
+        # 共同形状：短（4~14 字）· 含一个专有名词 · 带疑问或目的。
+        # 硬编码不是缺点 —— 反而是它唯一的优点：不受语料、LLM、模板影响。
+        #
+        # gold 仍由 LLM 判（复用同一套四档 prompt 与缓存），所以换档不用重标。
+        # 返回的 uid 是占位串 —— run() 里没用到它（只用了 q）。
+        for q in _NATURAL_QUERIES[:limit]:
+            out.append(("natural", q))
+    elif kind == "title":
         # kind 必须含 subtitle_seg：切分之后细块（subtitle）只留作时间定位，
         # 检索用的是段落块。此前只查 'subtitle'，于是查询集只覆盖 20 个条目
         # （而 subtitle_seg 覆盖 148 个）—— 查询数上不去、n=20 卡住分辨率的
@@ -374,7 +426,7 @@ def collect_pool(con, vi, q: str, variants: list, k: int = 10) -> list:
 
 
 def run(limit: int = 30, k: int = 10, qkind: str = "title",
-        compare: bool = False) -> dict:
+        compare: bool = False, per_item: int = 1) -> dict:
     from bili_digest.schema.core_schema import connect
     from bili_digest.paths import DB, VEC
     from bili_digest.retrieve import rag_core as rc
@@ -395,7 +447,7 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
     t0 = time.time()
     rows = []
     judged = 0
-    for n, (uid, q) in enumerate(build_queries(con, qkind, limit), 1):
+    for n, (uid, q) in enumerate(build_queries(con, qkind, limit, per_item), 1):
         pool = collect_pool(con, vi, q, variants, k)
         if not pool:
             continue
@@ -534,8 +586,15 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("limit", nargs="?", type=int, default=24)
     ap.add_argument("--qkind", default="title",
-                    choices=["title", "topic", "fragment"])
+                    choices=["title", "topic", "fragment", "natural"])
+    ap.add_argument("--per-item", type=int, default=1,
+                    help=("每条目取几段当查询（同档扩充，不换难度）。"
+                          "实测 ICC=0.004，同条目查询的 Δ 几乎不相关，"
+                          "名义 n 可当有效 n 用。默认 1。"
+                          "★ 为什么要它：n=80 时 MDE=0.046（σ=0.147），"
+                          "而这一夜多数改动的 Δ 在 0.003~0.03 —— 全部在窗口外。"
+                          "per-item=4 可把 n 提到 300+，MDE 降到 0.023。"))
     ap.add_argument("--compare", action="store_true",
                     help="额外跑一组参数对比（检验评估的分辨力）")
     a = ap.parse_args()
-    run(limit=a.limit, qkind=a.qkind, compare=a.compare)
+    run(limit=a.limit, qkind=a.qkind, compare=a.compare, per_item=a.per_item)
