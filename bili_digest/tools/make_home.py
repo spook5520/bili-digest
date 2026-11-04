@@ -276,6 +276,17 @@ def graph_config_layer(vault: str = "_vault", layer: str = "net") -> int:
     if layer not in _S:
         raise SystemExit("layer 只能是 net / tree / both")
     g["search"] = _S[layer]
+    # ★ 密度三参数（2026-11-04 加）。
+    #
+    #   实测这份 graph.json 是 repelStrength=20 / scale=0.1635 / showOrphans=True ——
+    #   **scale 0.16 意味着整个图被缩到 16%，42 万个像素都挤在一个小圈里。**
+    #   那不是「节点多」，是「缩太小 + 斥力太弱」。
+    #
+    #   而 Obsidian 的 repelStrength 范围是 0~100（默认 10），
+    #   对本库 1,403 个节点该给 60；scale 该回到 0.5 以上；孤岛默认不画。
+    g["repelStrength"] = 60
+    g["scale"] = 0.6
+    g["showOrphans"] = False
     # local graph：实测 2 跳在本库是 P50 92 / P90 431 个节点，没法读；1 跳约 6.75 个
     g["localJumps"] = 1
     p.write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
