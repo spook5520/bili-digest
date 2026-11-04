@@ -70,6 +70,25 @@ const G = ForceGraph3D()(document.getElementById("g"))
   .nodeLabel(n => "<b>" + esc(n.name) + "</b><br><span style='opacity:.6'>" + esc(n.group) + " · " + n.kind + "</span>")
   .linkOpacity(0.22)
   .linkWidth(0.4)
+  // ★ 曲率编码 adjacency（2026-11-04 加）—— 这是「换通道」而不是「换布局」。
+  //
+  //   Holten 那篇说 compound graph 的两个关系"不该用同一个视觉通道"。
+  //   而位置已经被 inclusion 占用了（球壳半径 / 放射角度），
+  //   所以 adjacency 该换个通道 —— **曲率是 3D 里最便宜的那个**。
+  //
+  //   层级边（category / moc_moc）直走：它们是「从属」，方向就是关系本身。
+  //   网状边弯曲：它们是「对等」，弯曲让它们从金色骨架里浮出来。
+  //
+  //   严格的 HEB 要让边经过 LCA（两者共同的 MOC）—— 那要自定义
+  //   linkGeometry（约 150~200 行）。先看「按类型给曲率」够不够，
+  //   不够再上真 HEB。
+  .linkCurvature(l => {
+      const k = String((l.source && l.source.kind) || "");
+      const t = String((l.target && l.target.kind) || "");
+      if (k === "moc" || t === "moc") return 0;      // 层级边：直
+      if (l.kind === "moc_moc") return 0;
+      return 0.32;                                    // 网状边：弯
+  })
   // ★ 按【边类型】上色（2026-11-04 改）。此前只分「MOC 相关 / 其他」两类。
   //
   //   本项目有三种边，而它们的语义完全不同：
@@ -122,6 +141,37 @@ function applyHelix(){
   });
   D3.nodes.filter(n => n.kind === "moc").forEach(d => G.nodeRel(d)({x:0, y:0, z:0}, 800));
 }
+// ★ semantic zoom：点 MOC 只显示它的成员 + 点笔记只显示一度邻居（2026-11-04 加）。
+//
+//   为什么这个比换布局有用：1,403 个节点一屏看不过来，而「聚焦 + 上下文」
+//   （focus+context）是可视化里比「换个坐标系」有效得多的做法。
+//
+//   而对 compound graph 最自然的交互是「点 MOC 展开它的成员」——
+//   因为 inclusion 关系本来就在数据里（MOC-笔记 2,390 条），不用另算。
+let ALL = null;
+let FOCUS = null;
+G.onNodeClick(n => {
+    if (!ALL) ALL = G.graphData();
+    if (FOCUS === n.id) {                              // 再点一次取消
+        FOCUS = null;
+        if (ALL) { G.graphData(ALL); ALL = null; }
+        return;
+    }
+    FOCUS = n.id;
+    const keep = new Set([n.id]);
+    const cur = G.graphData();
+    cur.links.forEach(l => {
+        const s = l.source && l.source.id, t = l.target && l.target.id;
+        if (s === n.id) keep.add(t);
+        if (t === n.id) keep.add(s);
+    });
+    const nodes = cur.nodes.filter(x => keep.has(x.id));
+    const ids = new Set(nodes.map(x => x.id));
+    const links = cur.links.filter(l => ids.has(l.source.id) && ids.has(l.target.id));
+    G.graphData({nodes: nodes, links: links});
+    document.getElementById("stat").textContent =
+        "聚焦 " + (n.name || n.id) + " · " + nodes.length + " 节点 · " + links.length + " 边";
+});
 function build(){
   let links = M ? D.strong.filter(l => String(l.source).startsWith("moc:") && String(l.target).startsWith("moc:"))
                 : D.strong.slice();
