@@ -233,3 +233,52 @@ def graph_config(vault: str = "_vault", con=None) -> int:
     for cid, lab, sz in labels:
         print("    社区 %-4s %-14s %3d 条" % (cid, lab, sz))
     return len(groups)
+
+
+def graph_config_layer(vault: str = "_vault", layer: str = "net") -> int:
+    """切 Graph View 的【层】—— net（网状）/ tree（层级）/ both
+
+    为什么需要两套（2026-11-04 实测）：
+
+      本项目图谱的度数：
+        MOC 节点（101 个）   中位 7 · 均值 26.9 · P90 75 · max 238
+        笔记节点（1266 个）  中位 4 · 均值 5.0  · P90 9  · max 17
+      **差 5.4 倍（均值）/ 14 倍（P90）** —— 层级【已经存在】，它是 hub-and-spoke。
+
+      边类型：MOC-笔记 2,313（53%）· 笔记-笔记 2,011（46%）· MOC-MOC 202（5%）
+      **53:46 那已经是混合结构** —— 不需要新建机制，需要的是让两层各自可读。
+
+      问题：Obsidian 全局图所有节点同大同粗，于是「连 26.9 条的 MOC」与
+      「连 4 条的笔记」画在同一画布上 —— 视线被 5 个巨枢纽吸走，笔记层糊成背景。
+      **那不是结构不好，是一个视图承担了两种阅读任务。**
+
+    三档：
+      net   search=-path:"_主题"   只看网状（1,266 笔记 + 2,011 边，平均度约 3.2）
+      tree  search=path:"_主题"    只看层级（101 MOC + 202 条 MOC-MOC 边）
+      both  不筛（两层压平，就是现在的样子）
+
+    ⚠ 要在 Obsidian 关闭时跑，否则它退出时会把内存状态写回。
+    """
+    import json
+    from pathlib import Path as _P
+    p = _P(vault) / ".obsidian" / "graph.json"
+    if not p.exists():
+        return 0
+    try:
+        g = json.loads(p.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return 0
+    _S = {
+        "net": '-path:"_主题" -path:_全部标签',
+        "tree": 'path:"_主题"',
+        "both": "-path:_全部标签",
+    }
+    if layer not in _S:
+        raise SystemExit("layer 只能是 net / tree / both")
+    g["search"] = _S[layer]
+    # local graph：实测 2 跳在本库是 P50 92 / P90 431 个节点，没法读；1 跳约 6.75 个
+    g["localJumps"] = 1
+    p.write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("  图谱视图 -> %s（search=%s）" % (layer, g["search"]))
+    return 1
+
