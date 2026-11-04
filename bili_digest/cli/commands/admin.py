@@ -130,6 +130,23 @@ def cmd_moc(a) -> None:
     """
     from bili_digest.output import obsidian_out as oo
     con = db_of(a)
+    # ★ 先从 derived.topics 重建 topic_member（2026-11-04 加）。
+    #
+    #   为什么必须：write_moc 从 topic_member 读成员，而那张表是
+    #   derived.topics 的【副本】—— 新提炼的条目不会自动进去。
+    #
+    #   实测踩到：刚提炼了 23 个孤岛，derived 有 topics 了，
+    #   而 topic_member 里它们是 0 —— 于是 moc 跑完孤岛一个没少（224）。
+    #   手动 rebuild_entity 之后 -> 4155 行（+159）-> 孤岛 224 -> 207。
+    #
+    #   那又是「同一事实两处表示，只有一处被维护」：derived.topics 是源，
+    #   topic_member 是派生物，而派生物没有在生成它的命令里被重建。
+    try:
+        from bili_digest.distill import topics as _tp
+        _r = _tp.rebuild_entity(con)
+        print("  topic_member 重建：%d 条成员（%d 个主题）" % (_r["members"], _r["topics"]))
+    except Exception as _e:
+        print("  [!] topic_member 重建失败：%s: %s" % (type(_e).__name__, _e))
     r = oo.write_moc(con, a.vault, min_members=a.min_members)
     print(f"  生成 {r['written']} 个主题笔记（成员 >= {a.min_members}）→ {a.vault}/_主题/")
     for t, c in list(r["topics"].items())[:12]:
