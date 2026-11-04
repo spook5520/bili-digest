@@ -89,6 +89,7 @@ BLOCK_KINDS = ("video", "up", "partition", "keyword", "tag")
 #   而 retrieve/temporal.py 现在从 schema/time.py import 并 re-export，
 #   30+ 个既有 import 点不用改。
 from bili_digest.schema.time import now_sec  # noqa: E402,F401
+from bili_digest.schema.types import in_fts
 
 
 def make_uid(platform: str, item_id: str) -> str:
@@ -602,6 +603,13 @@ def add_block(con: sqlite3.Connection, item_uid: str, kind: str, text: str, *,
     返回 block id；重复则返回 None。
     """
     h = block_hash(kind, text, offset_sec, seq)
+    # ★ 出池的 kind 不进 FTS（2026-11-04 修）。
+    #
+    #   实测：subtitle 在 FTS 里 244,342 行（占 51%），而检索几乎不选它
+    #   （BM25 偏好短文本，而字幕碎片词太少）—— 占空间不干活。
+    #   而向量索引早就排除了它（_EXCLUDED），FTS 没有 —— 两个索引两套口径。
+    if index_fts and not in_fts(kind):
+        index_fts = False
     cur = con.execute("""
         INSERT OR IGNORE INTO content_block(
             item_uid,kind,offset_sec,seq,text,author,weight,extras,hash,created_at)

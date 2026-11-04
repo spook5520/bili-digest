@@ -193,3 +193,23 @@ def provenance_counts(con) -> dict:
         cur[0] += n
         cur[1] += m
     return {k: {"blocks": v[0], "items": v[1]} for k, v in out.items()}
+
+
+# ── 进不进 FTS 的 kind ──
+#
+# 为什么放这里（2026-11-04）：
+#   出池规则（subtitle 不进检索池）此前只在 rag_core._EXCLUDED 里，
+#   而 core_schema.add_block 看不到它 —— 于是：
+#     向量索引  排除 subtitle ✓
+#     FTS       包含 subtitle ✗（244,342 行，占 FTS 的 51%）
+#   两个索引用两套口径，而 subtitle 在 FTS 里几乎不被选中
+#   （BM25 偏好短文本，而字幕碎片词太少）—— 占空间不干活。
+#
+# 放 schema/types 是因为 core_schema 与 rag_core 都要用，
+# 而 schema 是 floor 层（见 .importlinter 的 schema-is-floor 契约）。
+NO_FTS_KINDS = frozenset({"subtitle"})
+
+
+def in_fts(kind: str) -> bool:
+    """这个 kind 该不该进 FTS —— 与「进不进向量索引」同一口径"""
+    return kind not in NO_FTS_KINDS
