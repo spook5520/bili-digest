@@ -48,6 +48,13 @@ _TMPL = """<!doctype html><meta charset="utf-8">
   <div class="hint">节点大小 = 连线数 · 颜色 = 社区簇 · 金色 = 主题 MOC</div>
   <label><input type="checkbox" id="w"> 显示弱边（同主题，会糊）</label>
   <label><input type="checkbox" id="m"> 只看 MOC 层级</label>
+  <div style="margin-top:8px">
+    <b style="font-size:11px">布局</b>
+    <label><input type="radio" name="L" value="force" checked> 力导向（默认，糊）</label>
+    <label><input type="radio" name="L" value="shell"> 球壳分层（MOC 内 / 笔记外）</label>
+    <label><input type="radio" name="L" value="radial"> 放射层级（只对 MOC 有效）</label>
+    <label><input type="radio" name="L" value="helix"> 螺旋时间轴（按收藏时间）</label>
+  </div>
   <div class="stat" id="stat"></div>
   <div class="hint">拖拽旋转 · 滚轮缩放 · 点节点看标题</div>
 </div>
@@ -80,6 +87,41 @@ const G = ForceGraph3D()(document.getElementById("g"))
   });
 function hue(s){ let h = 0; s = String(s || ""); for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return "hsl(" + h + ",70%,62%)"; }
 function esc(s){ return String(s || "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+let LAYOUT = "force";
+// ★ 球壳分层（2026-11-04 加）：把 [层级] 和 [网状] 分到两个球壳上。
+//
+//   Holten 那篇说 compound graph 难画，是因为 inclusion（包含）与
+//   adjacency（邻接）"不该用同一个视觉通道"。力导向把两者都变成「距离」，
+//   于是 MOC 的强吸引把所有笔记拉成一团。
+//
+//   球壳分层换一个通道：**层级用【半径】编码** ——
+//     MOC 在内球（r=60），笔记在外球（r=220）
+//   于是「笔记属于哪个 MOC」由「它离内球哪个方向最近」表达，
+//   而「笔记之间怎么连」在外球表面自由展开。两个关系各占一个通道。
+//
+//   而这是 3D 才有的 —— 2D 只有一个平面，放不下「同心球」。
+function applyShell(dur){
+  const D3 = G.graphData();
+  const R = {moc: 60, note: 220};
+  D3.nodes.forEach(n => {
+    const r0 = Math.hypot(n.x||0, n.y||0, n.z||0) || 1;
+    const t = R[n.kind] || 220;
+    const k = t / r0;
+    G.nodeRel(n)({x: (n.x||0)*k, y: (n.y||0)*k, z: (n.z||0)*k}, dur);
+  });
+}
+function applyHelix(){
+  const D3 = G.graphData();
+  const notes = D3.nodes.filter(n => n.kind !== "moc");
+  const n = Math.max(1, notes.length);
+  notes.forEach((d, i) => {
+    const t = i / n;
+    const ang = t * Math.PI * 2 * 6;          // 6 圈
+    const rad = 120 + t * 220;
+    G.nodeRel(d)({x: Math.cos(ang) * rad, y: (t - 0.5) * 700, z: Math.sin(ang) * rad}, 800);
+  });
+  D3.nodes.filter(n => n.kind === "moc").forEach(d => G.nodeRel(d)({x:0, y:0, z:0}, 800));
+}
 function build(){
   let links = M ? D.strong.filter(l => String(l.source).startsWith("moc:") && String(l.target).startsWith("moc:"))
                 : D.strong.slice();
@@ -92,13 +134,23 @@ function build(){
   const ids = new Set(nodes.map(n => n.id));
   const L = links.filter(l => ids.has(l.source) && ids.has(l.target))
                  .map(l => ({source: nodeById.get(l.source), target: nodeById.get(l.target)}));
+  if (LAYOUT === "radial") {
+      G.dagMode(M ? "radialout" : null).dagLevelDistance(28);
+  } else {
+      G.dagMode(null);
+  }
   G.graphData({nodes: nodes, links: L});
+  if (LAYOUT === "shell") setTimeout(() => applyShell(600), 300);
+  if (LAYOUT === "helix") setTimeout(applyHelix, 300);
   document.getElementById("stat").textContent = nodes.length + " 节点 · " + L.length + " 边";
   document.title = "B站知识库 · " + nodes.length + " 节点 " + L.length + " 边";
 }
 build();
 document.getElementById("w").onchange = e => { W = e.target.checked; build(); };
 document.getElementById("m").onchange = e => { M = e.target.checked; build(); };
+document.querySelectorAll('input[name="L"]').forEach(el => {
+  el.onchange = e => { LAYOUT = e.target.value; build(); };
+});
 </script>"""
 
 
