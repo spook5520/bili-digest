@@ -86,7 +86,16 @@ def cmd_health(a) -> None:
         _c.close()
     except Exception:
         pass
-    for ln in _h.render(rows):
+    # 读「每项挂了多久」—— 超 7 天的 WARN 会被 render 升级成 ✗。
+    # 读失败不影响渲染（观测不得成为失败点）。
+    _ages = {}
+    try:
+        _c2 = _s.connect(str(_DB))
+        _ages = _h.ages(_c2)
+        _c2.close()
+    except Exception:
+        pass
+    for ln in _h.render(rows, _ages):
         print(ln)
     # 退出码契约：FAIL→2、WARN→3、全 OK→0（语义见 cli/exit_codes.py）
     return EC.from_rows(rows)

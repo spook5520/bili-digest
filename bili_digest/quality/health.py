@@ -340,7 +340,14 @@ def snapshot(full: bool = False) -> dict:
                 if _bv not in _have:
                     _tier1.add(_bv)
         _n = len(_tier1)
-        rows["缺口线索"] = ("OK" if _n else "OK",
+        # ★ 原来写的是 ("OK" if _n else "OK") —— 两个分支都是 OK，
+        #   于是这一项【永远不 WARN】，也就永远不进「该修什么」的列表。
+        #   （2026-11-04 修）
+        #
+        #   它的语义是「UP 在视频简介/评论里提到过、但库里没收藏的 BV」——
+        #   那是「值得补抓的候选」。数量持续增长说明「提过但没抓」在堆积。
+        #   阈值 200 是经验值：130 个是这两个月的常态，翻倍说明该跑一轮 clues 了。
+        rows["缺口线索"] = ("WARN" if _n > 200 else "OK",
                             "第 1 层 %d 个候选（UP 主动引用、库里没有）" % _n,
                             "要看清单：kb clues --tier 1" if _n else "")
     except Exception as _e2:
@@ -391,9 +398,16 @@ def snapshot(full: bool = False) -> dict:
     #   统计每个派生字段的「写出篇数 / 该有篇数」，低于 90% 就是分裂。
     try:
         _tot = con.execute("SELECT COUNT(*) FROM item WHERE platform='bilibili'").fetchone()[0]
+        # ★ 原来用 LIKE '%view%' OR '%play%' 判「有没有播放量」——
+        #   而那把「只有 play 没有 view」这 1175 篇算成「有」（2026-11-04 修）。
+        #   而 build_frontmatter 只读 view，所以那 1175 篇的 views 字段实际是空的。
+        #   LIKE 只判存在性，判不出「这个键名是不是前端认的那个」。
+        #
+        #   改成 json_extract 精确取 keys —— 和 build_frontmatter 的读取口径一致。
         _n_view = con.execute(
-            "SELECT COUNT(*) FROM item WHERE platform='bilibili' "
-            "AND (extras LIKE '%view%' OR extras LIKE '%play%')").fetchone()[0]
+            "SELECT COUNT(*) FROM item WHERE platform='bilibili' AND ("
+            "  json_extract(extras,'$.view') IS NOT NULL"
+            "  OR json_extract(extras,'$.play') IS NOT NULL)").fetchone()[0]
         _n_tag = con.execute("SELECT COUNT(DISTINCT item_uid) FROM tag").fetchone()[0]
         _n_tx = con.execute(
             "SELECT COUNT(DISTINCT item_uid) FROM content_block "
@@ -553,7 +567,66 @@ def history(con, days: int = 30) -> list:
     return out
 
 
-def render(rows: dict) -> list:
+def ages(con, days: int = 60) -> dict:
+    """每一项【连续挂了多久】—— 让 WARN 有年龄，超期才能升级
+
+    为什么需要（2026-11-04）：`record()` 已经把每次状态写进 job_log，
+    `history()` 也能数「过去 30 天红过几次」。**但屏幕上看不到「挂了多久」** ——
+    而「差 1 块」和「差两周」在输出里长得一模一样。
+
+    这正是 record() 那段注释说的问题：
+      「差 466 块是 WARN，差 1 块也是 WARN，连着红两周还是 WARN，
+        人就开始忽略它，判据随之失效。」
+
+    修法只有一条：**要么修，要么承认不修。挂着是最坏的状态。**
+    所以这里算「连续 WARN 的天数」，render() 里超过 7 天就显示成 ✗。
+
+    返回 {项名: 连续天数}（只含当前 WARN/FAIL 且能查到历史的项）。
+    """
+    from bili_digest.retrieve.temporal import now_sec
+    now = now_sec()
+    cut = now - days * 86400
+    out = {}
+    try:
+        rs = list(con.execute(
+            "SELECT step, status, ts FROM job_log WHERE scope='health' AND ts > ? "
+            "ORDER BY ts DESC", (cut,)))
+    except Exception:
+        return out
+    # 每项取最近一次状态，再往回数「连续非 ok 的最早时间」
+    seen = {}
+    for step, st, ts in rs:
+        name = step.replace("health:", "", 1)
+        if name in seen:
+            continue
+        seen[name] = st
+    for name, st in seen.items():
+        if st == "ok":
+            continue
+        first = None
+        for step, st2, ts in rs:
+            if step != "health:" + name:
+                continue
+            if st2 == "ok":
+                break
+            first = ts
+        if first:
+            out[name] = (now - first) / 86400.0
+    return out
+
+
+def render(rows: dict, ages_map: dict | None = None) -> list:
+    """渲染成表格。ages_map 是 {项名: 连续挂了几天} —— 超期就升级成 ✗
+
+    为什么要有 ages_map（2026-11-04）：WARN 不产生行动，就变成背景噪音，
+    下一条 WARN 也不会被看见，于是 health 永远不绿，于是你再也不看 health。
+    **要么修，要么承认不修 —— 挂着是最坏的状态。**
+
+    这也是数据工程里 freshness SLA 的思路：不只报「当前值」，还报「这个值
+    已经这样多久了」。而「多久」这件事事件驱动抓不到（没发生不会触发）。
+    """
+    ages_map = ages_map or {}
+    STALE_DAYS = 7.0
     lines = ["", "  ── 库健康 ─────────────────────────────", ""]
     # 金丝雀排第一 —— 它是唯一能抓「请求成功但结果空」的检查，
     # 其余都是比对型（库 vs 向量、基线 vs 实际），而空的时候没有东西可比。
@@ -570,6 +643,18 @@ def render(rows: dict) -> list:
             continue
         st, val, note = rows[k]
         mark = {"OK": "✓", "WARN": "!", "FAIL": "✗"}.get(st, "?")
+        # 超期升级：WARN 挂了 > 7 天就显示成 ✗，并计入下面的失败数。
+        # 这不是「更严格」，是「让状态有时效」—— 挂两周的 WARN 和刚出现的
+        # WARN 不该长得一样，而原来它们确实一样。
+        age = ages_map.get(k)
+        if st == "WARN" and age is not None and age >= STALE_DAYS:
+            mark = "✗"
+            st = "FAIL"
+            note = (note + " " if note else "") + "（WARN 已挂 %.0f 天，超 %.0f 天阈值）" % (
+                age, STALE_DAYS)
+            rows[k] = ("FAIL", val, note)
+        elif age is not None and age >= 1:
+            note = (note + " " if note else "") + "（挂 %.0f 天）" % age
         lines.append("  [%s] %-10s %-28s %s" % (mark, k, val, note))
     bad = [k for k, (st, _, _) in rows.items() if st == "FAIL"]
     warn = [k for k, (st, _, _) in rows.items() if st == "WARN"]
