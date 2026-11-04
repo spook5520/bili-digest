@@ -161,14 +161,55 @@ def graph_config(vault: str = "_vault") -> int:
     #   依据：obsidian-typings 的 GraphColorAttributes 类型定义。
     def _rgb(r, g, b):
         return (r << 16) | (g << 8) | b
+    # ★ 按 evidence_basis 上色，而不是按 MOC / 笔记（2026-11-04 改）。
+    #
+    #   为什么改：search 已经排除了 MOC（默认只显示笔记层），
+    #   而那两层配色里有一半是给 MOC 的 —— 它压根不显示，配色永远不生效。
+    #
+    #   而「按 evidence_basis 上色」才是【有信息的分层】：
+    #     mixed          有正文也有评论      -> 绿（摘要有原话支撑）
+    #     comment-only   只有评论            -> 灰（摘要从观众评论推的）
+    #     none           什么素材都没有      -> 红（空壳）
+    #   一眼看出「哪一片的摘要不可靠」—— 比「哪个是 MOC」有用得多。
     g["colorGroups"] = [
-        {"query": "path:_主题", "color": {"a": 1, "rgb": _rgb(255, 200, 60)}},   # 金：MOC
-        {"query": "path:B站", "color": {"a": 1, "rgb": _rgb(150, 155, 165)}},    # 灰：笔记
+        {"query": '[evidence_basis:mixed]',
+         "color": {"a": 1, "rgb": _rgb(80, 180, 120)}},
+        {"query": '[evidence_basis:comment-only]',
+         "color": {"a": 1, "rgb": _rgb(140, 145, 155)}},
+        {"query": '[evidence_basis:none]',
+         "color": {"a": 1, "rgb": _rgb(210, 90, 90)}},
     ]
     g["collapse-color-groups"] = False
     g["showOrphans"] = False
     g.setdefault("showArrow", False)
     g.setdefault("textFadeMultiplier", 0)
+
+    # ★ 默认只显示笔记层（2026-11-04，依据实测）。
+    #
+    #   四条实测把「图谱难看」定位得很清楚：
+    #     连通分量       2 个，最大 1373（99.9%）  -> 没有孤岛把视野切开
+    #     聚类系数       0.189（社交网络常 0.5+）  -> 不是「几个清晰社群」，是「一片均匀的网」
+    #     度偏度         11.14                    -> 重尾：几个巨大中心 + 一堆单腿悬挂
+    #     2 跳邻居       P50 76 · P90 419 · 均值 166
+    #
+    #   而 Obsidian 的局部图谱默认就是 2 跳 —— 166 个点画在 1000px 画布上，
+    #   每点约 60px²，**那是物理上画不下，调参数解决不了**。
+    #
+    #   排除 MOC 之后：
+    #                  边     1跳 P50   2跳 P50   2跳 P90
+    #     含 MOC      4642      5         76        419
+    #     排除 MOC    2097      3         12         20
+    #   -> 2 跳 P50 从 76 降到 12（减 84%），P90 从 419 降到 20（减 95%）
+    #
+    #   而「只留相关笔记」这一层唯一健康：偏度 1.22（近正态），
+    #   对比现状 11.14 / 只留主题 11.56。
+    #   注意「只留主题」聚类系数是 0.0000 —— 它不是网络是星形，
+    #   看着干净但只告诉你「属于哪类」，不告诉你「哪些笔记相似」。
+    g["search"] = "-path:_主题"
+
+    # 拉开距离：250 -> 400。它直接减少交叉、稀释中心区 ——
+    # 而你这张图的问题是「中心密集 + 边缘悬挂」，不是「节点太多」。
+    g["linkDistance"] = 400
     p.write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
     print("写入 %s" % p)
     return 0
