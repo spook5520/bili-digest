@@ -73,6 +73,29 @@ CALLOUT_SPARSE = (
 )
 
 
+# ── 共享只读向量索引 ──
+#
+# 为什么需要（2026-11-04）：suggest_related 里原本每篇都新建一次
+# VectorIndex(str(VEC), readonly=True) —— 而它的 __init__ 会 mmap 那个
+# 587 MB 的文件。1,295 篇 = mmap 1,295 次，实测 3.7 秒/篇。
+#
+# 而 readonly=True 的实例是可复用的（只读、不写、不改状态）。
+# 共享之后同一批计算从 80 分钟降到个位数分钟。
+_SHARED_VI = {}
+
+
+def shared_vi():
+    """进程内共享的只读向量索引；索引不可用时返回 None"""
+    if "vi" not in _SHARED_VI:
+        try:
+            from bili_digest.retrieve import rag_core as _rc
+            from bili_digest.paths import VEC as _VEC
+            _SHARED_VI["vi"] = _rc.VectorIndex(str(_VEC), readonly=True)
+        except Exception:
+            _SHARED_VI["vi"] = None
+    return _SHARED_VI["vi"]
+
+
 def yaml_escape(v) -> str:
     """YAML 值转义：需要时加引号"""
     s = str(v)
@@ -1342,7 +1365,10 @@ def suggest_related(con: sqlite3.Connection, item_uid: str,
             _r = con.execute("SELECT title FROM item WHERE uid=?", (item_uid,)).fetchone()
             _q = (_r[0] if _r else "") or ""
         if _q:
-            _vi = _rc.VectorIndex(str(_VEC), readonly=True)
+            # 共享实例（见文件顶部 shared_vi 的说明）—— 每篇新建会 mmap 587MB
+            _vi = shared_vi()
+            if _vi is None:
+                raise RuntimeError("索引不可用")
             _hits = _rc.hybrid(con, _vi, _q, top_k=8)
             _picked = []
             for _h in _hits:
