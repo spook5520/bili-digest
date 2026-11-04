@@ -78,6 +78,35 @@ def build() -> str:
     # ④ 图表：按覆盖度着色 —— 这一张最有用，空壳会自己聚成一堆
     L += _graph("图谱 · 按覆盖度", "coverage")
 
+    # ★ ⑥ 图谱：按社区簇着色（2026-11-04 加）
+    #
+    #   为什么加：下面那几个 graph 视图按 author / topics / coverage 着色，
+    #   而那三个都是「一条笔记多个值」（author 一个、topics 五个、coverage 三档），
+    #   **community 是唯一【互斥】的分组** —— 每个条目只属于一个簇。
+    #
+    #   实测 community 表 104 个簇（前 8 个覆盖 530 条），
+    #   而 cluster 的 rep_terms 是人可读的（音乐 / 效率工具 / Minecraft 模组 / 硬件评测）。
+    #   **互斥分组才能在图上看出「哪里是一团、哪里是桥」** —— 多值分组只会让颜色糊在一起。
+    L += _graph("图谱 · 按社区簇", "community")
+
+    # ★ ⑦ 表格：按证据基础看（2026-11-04 加）
+    #
+    #   evidence_basis 是这一夜加的字段：transcript / mixed / comment-only / none。
+    #   它回答「这条摘要是从视频原话推的，还是从观众评论推的」——
+    #   而这件事【从摘要本身看不出来】，读起来一模一样。
+    L += ["  - type: table", "    name: 按证据基础看（摘要有没有原话支撑）",
+          "    filters:", "      and:", '        - file.hasProperty("evidence_basis")',
+          "    order:", "      - evidence_basis", "      - file.name",
+          "      - author", "      - coverage",
+          "    sort:", "      - property: evidence_basis", "        direction: ASC"]
+
+    # ★ ⑧ 表格：按主题簇看（comm_label 是人可读的簇名）
+    L += ["  - type: table", "    name: 按主题簇看（community 的人读名）",
+          "    filters:", "      and:", '        - file.hasProperty("comm_label")',
+          "    order:", "      - comm_label", "      - file.name",
+          "      - topics", "      - coverage",
+          "    sort:", "      - property: comm_label", "        direction: ASC"]
+
     # ⑤ 只看有字幕的（full），用于「读得懂的才看」
     L += ["  - type: table", "    name: 有字幕的", "    filters:",
           "      and:", '        - coverage == "full"', "    order:"]
