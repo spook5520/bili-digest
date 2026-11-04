@@ -63,10 +63,20 @@ const G = ForceGraph3D()(document.getElementById("g"))
   .nodeLabel(n => "<b>" + esc(n.name) + "</b><br><span style='opacity:.6'>" + esc(n.group) + " · " + n.kind + "</span>")
   .linkOpacity(0.22)
   .linkWidth(0.4)
+  // ★ 按【边类型】上色（2026-11-04 改）。此前只分「MOC 相关 / 其他」两类。
+  //
+  //   本项目有三种边，而它们的语义完全不同：
+  //     category   MOC-笔记 2,313   分类边（层级）—— 一对多，MOC 名字就是类名
+  //     moc_moc    MOC-MOC    202   上层边（层级）—— 主题之间的上层关系
+  //     其他       笔记-笔记 2,011  关联边（网状）—— 对等、无语义
+  //
+  //   而插件给不了这个区分（它们只有一种 wikilink 边）—— 所以这张图上
+  //   **金色骨架 = 层级，灰蓝雾 = 网状**，那是唯一能同时看出两种结构的做法。
   .linkColor(l => {
-      const a = l.source && l.source.group === "MOC";
-      const b = l.target && l.target.group === "MOC";
-      return (a || b) ? "#d4a01755" : "#3b82f655";
+      const k = l.kind || "";
+      if (k === "moc_moc") return "#f0c040cc";   // 亮金：层级的上层
+      if (k === "category") return "#d4a01766";  // 金：层级
+      return "#3b82f633";                        // 蓝灰：网状
   });
 function hue(s){ let h = 0; s = String(s || ""); for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return "hsl(" + h + ",70%,62%)"; }
 function esc(s){ return String(s || "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
@@ -138,13 +148,31 @@ def build(con=None, vault: str = "_vault") -> dict:
                               "group": "MOC", "kind": "moc"})
                 n_moc += 1
                 for bv in bvs:
-                    strong.append({"source": "moc:" + name, "target": "bilibili:" + bv})
+                    strong.append({"source": "moc:" + name, "target": "bilibili:" + bv,
+                                   "kind": "category"})
+                # ★ MOC-MOC 边（2026-11-04 补）。
+                #
+                #   之前漏了它，于是「层级骨架」缺了上层连接 —— 101 个 MOC
+                #   在图上是一堆互不相连的金色球，而它们本来就该连成网。
+                #
+                #   数据在 MOC 文件的「## 相关主题」段：
+                #     [[Minecraft 模组]]（共 39） · [[游戏模组]]（共 39）
+                #   而那段是 `write_moc` 按「共享成员 >= 3」生成的 —— 所以它是真的。
+                _i = txt.find("## 相关主题")
+                if _i >= 0:
+                    _seg = txt[_i:].split("\n## ")[0]
+                    for _t in re.findall(r"\[\[([^\]|#]+)", _seg):
+                        _t = _t.strip()
+                        if _t and _t != name:
+                            strong.append({"source": "moc:" + name,
+                                           "target": "moc:" + _t,
+                                           "kind": "moc_moc"})
 
         try:
             for r in con.execute("SELECT src, dst, kind FROM edge"):
                 if r["src"] not in uids or r["dst"] not in uids:
                     continue
-                d = {"source": r["src"], "target": r["dst"]}
+                d = {"source": r["src"], "target": r["dst"], "kind": r["kind"]}
                 (weak if r["kind"] == "shared_topic" else strong).append(d)
         except Exception:
             pass
