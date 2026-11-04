@@ -310,6 +310,50 @@ def build_queries(con, kind: str = "title", limit: int = 40, per_item: int = 1) 
     return out[:limit]
 
 
+_POOL_CACHE: dict = {}
+
+
+def _retrieve(con, vi, q: str, k: int, **kw):
+    """统一检索入口：默认走 hybrid，KSR_POOLS=1 时走分池（federated + RRF）。
+
+    为什么放这一层而不是改 hybrid：评测要能【同一份 gold、同一个 k、只换检索路】
+    做对照。而 hybrid 是生产路径，不该为了评测塞开关进去。
+
+    字段归一：PoolIndex 返回 {block_id, pool, rank, score}，
+    而评测只用 h.get("id") or h.get("block_id")，再补 text / item_uid 即可。
+    """
+    import os as _os
+    if not _os.environ.get("KB_USE_POOLS"):
+        from bili_digest.retrieve import rag_core as _rc
+        return _rc.hybrid(con, vi, q, top_k=k, **kw)
+    import numpy as _np
+    from bili_digest.retrieve import rag_core as _rc
+    from bili_digest.retrieve.pools import PoolIndex
+    key = id(vi)
+    pi = _POOL_CACHE.get(key)
+    if pi is None:
+        pi = PoolIndex(con, vi)
+        _POOL_CACHE[key] = pi
+    model = _rc.deps()["model"]
+    qv = _np.array(list(model.query_embed([q]))[0], dtype=_np.float32)
+    # 每池贡献 k//2 条（不少于 3）—— 五路各取一点，融合后按 k 截断。
+    # 取 k 而不是更大会让 reaction 一路独大（它自己有 21 万条候选）。
+    # per_pool 从 k//2 提到 3k —— 第一版每池只出 5 条（k=10 时），
+    # 而单池 candidate_k=128 能覆盖 10 倍以上的宽度。分池若每池只出 5 条，
+    # 「某池第 6~10 名（可能正是对的）」就被丢掉了。
+    hits = pi.search(q, qv, per_pool=max(10, k * 3))
+    out = []
+    for h in hits[:k]:
+        row = con.execute(
+            "SELECT id, kind, text, item_uid FROM content_block WHERE id=?",
+            (h["block_id"],)).fetchone()
+        if row:
+            out.append({"id": row["id"], "block_id": row["id"], "kind": row["kind"],
+                        "text": row["text"], "item_uid": row["item_uid"],
+                        "score": h["score"]})
+    return out
+
+
 def collect_pool(con, vi, q: str, variants: list, k: int = 10) -> list:
     """多路入池：每个变体各取 top-k，求并集（避免只用一路造成的 pooling 偏差）
 
@@ -319,7 +363,7 @@ def collect_pool(con, vi, q: str, variants: list, k: int = 10) -> list:
     from bili_digest.retrieve import rag_core as rc
     seen, pool = set(), []
     for kw in variants:
-        hits = rc.hybrid(con, vi, q, top_k=k, **kw)
+        hits = _retrieve(con, vi, q, k, **kw)
         for h in hits:
             bid = h.get("id") or h.get("block_id")
             if bid is None or bid in seen:
@@ -406,7 +450,7 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
             gmap = {}
             for (bid, _t, _u), g in zip(pool, gains):
                 gmap[bid] = g
-            hits = rc.hybrid(con, vi, q, top_k=k, **kw)
+            hits = _retrieve(con, vi, q, k, **kw)
             g = []
             for h in hits:
                 bid = h.get("id") or h.get("block_id")
@@ -446,7 +490,7 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
             out = []
             for uid, q, pool, gains in rows:
                 gmap = {bid: g for (bid, _t, _u), g in zip(pool, gains)}
-                hits = rc.hybrid(con, vi, q, top_k=k, **kw)
+                hits = _retrieve(con, vi, q, k, **kw)
                 g = []
                 for h in hits:
                     bid = h.get("id") or h.get("block_id")

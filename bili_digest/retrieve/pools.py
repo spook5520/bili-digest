@@ -47,6 +47,7 @@ G[X_P] 保持连通的必要条件是  M  >~ log(n) / s
   而按比例的配额（PM-2：1.7% x 128 = 2 条）等于没做。
 """
 
+import os as _os
 import sqlite3
 
 import numpy as np
@@ -80,10 +81,23 @@ POOLS = (
 #     context   低   —— meta 只有标题+简介
 #     reaction  最低 —— 观众反应是补充，不是答案
 #
-#   ⚠ 这组权重是手工看的 3 个查询，**没有评测集验证** ——
-#     下一次改它之前先用 eval_retrieval 跑 80 个 fragment + 30 个 topic 对照。
-POOL_WEIGHT = {"fts": 1.3, "primary": 0.7, "derived": 0.5,
-               "context": 0.35, "reaction": 0.3}
+#   ★ 第二版（fts 1.3 -> 0.9，primary 0.7 -> 1.0）：上一版实跑抓到
+#     「Frida」这个短查询的 top-10 里 fts 占 9 条、primary 0 条 ——
+#     分池刚解决「被 comment 挤掉」，又被 FTS 从上面压住。
+#     而按「证据强度」排，primary（作者原话）本就该高于 fts（词面匹配）：
+#     词面匹配的价值是「锁定精确术语」，不是「判定哪块更该排前面」。
+#
+#   ⚠ 两个版本都**没有评测集验证过** —— 实测 fragment 80 个查询上
+#     ΔnDCG +0.0029 / ΔCP -0.0294，而 MDE 是 0.063：
+#     **这组数据分不出差别，而 CP 的方向还是负的。**
+#     下一次改权重之前，先想清楚「要测什么」——nDCG 测不出角色分布，
+#     而分池的收益恰恰在角色分布上。
+POOL_WEIGHT = {"fts": 0.9, "primary": 1.0, "derived": 0.7,
+               "context": 0.45, "reaction": 0.3}
+
+# 实验开关：KB_POOL_EQUAL=1 时所有池权重 = 1.0，用来验证「手工权重到底有没有用」。
+if (_os.environ.get("KB_POOL_EQUAL") or "") == "1":
+    POOL_WEIGHT = {k: 1.0 for k in POOL_WEIGHT}
 
 # 判定一个池要不要「全量算」。超过这个数就走 HNSW。
 BRUTE_MAX = 20000
