@@ -60,7 +60,21 @@ _TMPL = """<!doctype html><meta charset="utf-8">
   <div class="hint">拖拽旋转 · 滚轮缩放 · 点节点看标题</div>
 </div>
 <div id="g"></div>
-<script src="//unpkg.com/3d-force-graph"></script>
+<!-- 必须是 https:// 而不是 //unpkg.com —— 后者是「协议相对」，
+     在 file:// 下会解析成 file://unpkg.com/...，必然加载失败（2026-11-04 修）。 -->
+<script src="https://unpkg.com/3d-force-graph"></script>
+<script>
+// 加载失败要【看得见】——否则就是白屏，而白屏看起来像「我的代码写错了」。
+if (typeof ForceGraph3D === "undefined") {
+  document.getElementById("g").innerHTML =
+    '<div style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;'
+    + 'flex-direction:column;gap:12px;color:#c9d1d9;font:14px/1.6 sans-serif;text-align:center">'
+    + '<b>3d-force-graph 没加载出来</b>'
+    + '<div style="color:#8b949e;max-width:420px">这个页面从 CDN 取渲染库。<br>'
+    + '如果没网或被墙，它会白屏。<br>'
+    + '解法：连上网络重开一次，或跟我说「内联这个库」。</div></div>';
+}
+</script>
 <script>
 const D = __DATA__;
 let W = false, M = false;
@@ -359,6 +373,25 @@ def write(con=None, vault: str = "_vault", out: str = "") -> str:
     html = _TMPL.replace("__DATA__", json.dumps(
         {"nodes": d["nodes"], "strong": d["strong"], "weak": d["weak"]},
         ensure_ascii=False))
+    # ★ 内联渲染库（2026-11-04 加）。
+    #
+    #   为什么：之前用 <script src="//unpkg.com/3d-force-graph">，而那是
+    #   「协议相对」URL —— 在 file:// 下会解析成 file://unpkg.com/...，必然失败。
+    #   **改 https:// 能修，但那还要联网，而双击打开的直觉是「它就该能看」。**
+    #
+    #   所以：库文件放到 output/vendor/（1.3 MB，含 three.js 的 standalone 版），
+    #   生成时内联进 HTML —— 于是产物 4 MB 但**零网络依赖**，双击即看。
+    #   没有 vendor 文件时退回 CDN（并保留「加载失败」的可见提示）。
+    _v = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      "vendor", "3d-force-graph.min.js")
+    if os.path.exists(_v):
+        try:
+            _lib = open(_v, encoding="utf-8").read()
+            html = html.replace(
+                '<script src="https://unpkg.com/3d-force-graph"></script>',
+                "<script>" + _lib + "</script>")
+        except OSError:
+            pass
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         f.write(html)
