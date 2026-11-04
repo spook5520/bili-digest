@@ -150,6 +150,43 @@ def _qtext(fa, fk) -> str:
 _orig_tool = server.tool
 
 
+
+def _index_degraded() -> str:
+    """索引是否不可用；返回原因（空串 = 健康）
+
+    ★ 为什么 kb_ask 需要这个（2026-11-04）。
+
+      实测踩到：CURRENT 指向 vectors.1793794814.usearch，而那个文件不存在。
+      于是 VectorIndex 静默新建空索引 —— **所有语义检索返回 0 条**，
+      而 kb_ask 照样判 `state: absent` 并说「库里没有」。
+
+      那是把【基础设施坏了】说成【内容缺口】—— 两句完全不同的话：
+        absent    查询成功了，库里确实没有      -> 该补抓 / 该去外面搜
+        degraded  查询没完整执行                -> 该修索引，不该说「没有」
+
+      措辞取自 hanzoai SDK 的 SearchResults.degraded 文档：
+        「Degraded is true when retrieval failed and the empty result set is an
+         outage rather than a real absence of matches.」
+
+      而 ES 的做法是分层报（timed_out / _shards.failed / hits.total.relation），
+      不试图用一个布尔说「坏没坏」。这里只报最关键的一层：索引文件在不在。
+    """
+    try:
+        from bili_digest.paths import VEC
+        cur = VEC.with_name(VEC.stem + ".CURRENT")
+        if not cur.exists():
+            return ""          # 旧布局（固定文件名），由调用方自己判断
+        name = cur.read_text(encoding="utf-8").strip()
+        if not name:
+            return ""
+        if not (VEC.parent / name).exists():
+            return ("CURRENT 指向 %s，而该文件不存在 —— 索引损坏。\n"
+                    "  此时语义检索返回 0 条，下面看到的是 SQLite 关键词路的结果。\n"
+                    "  修法：python -m bili_digest index --rebuild" % name)
+        return ""
+    except Exception:
+        return ""
+
 def _logged_tool(*a, **kw):
     deco = _orig_tool(*a, **kw)
 
@@ -825,7 +862,20 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
         #   实测踩到：查「zzz不存在的东西」时 verdict=no，但候选池里有一堆
         #   只是碰巧共现的评论，于是 state 落进 mentioned_only，说成
         #   「只有观众提到过」—— 而它压根不存在，那是错的。
-        if hc.get("verdict") == "no":
+        # ★ 索引不可用 -> state = degraded，而不是 absent（2026-11-04 加）。
+        #
+        #   为什么必须【最先判】：如果语义检索根本没跑成，
+        #   下面 enough / thin / absent 的判定本身就没有依据 ——
+        #   它们都建立在「返回的块是检索真的找到的」这个前提上。
+        _deg = _index_degraded()
+        if _deg:
+            out["state"] = "degraded"
+            out["degraded_reason"] = _deg
+            out["say"] = (
+                "【索引不可用】下面这些是关键词路的结果，"
+                "可能漏掉语义相近但字面不同的内容。不要据此说「库里没有」。")
+            out["go_fix"] = "python -m bili_digest index --rebuild（约 15 分钟）"
+        elif hc.get("verdict") == "no":
             out["state"] = "absent"
             out["say"] = ("没有：%d 条命中里没有一条正文 —— 那是「别人提到过」，不是「有人讲过」。"
                           % (len(hits or [])))
