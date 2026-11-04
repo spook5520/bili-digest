@@ -1593,9 +1593,28 @@ def write_moc(con: sqlite3.Connection, vault: str | Path, min_members: int = 3,
             for _it in members:
                 _lab = _comm.get("bilibili:" + (_it[1] or ""), "未分组")
                 _grp.setdefault(_lab, []).append(_it)
+            # ★ 只留前 6 组，其余归「其他」（2026-11-04 修）。
+            #
+            #   实测踩到：「知识科普」209 条跨 36 个社区，按簇分出来是【16 组】，
+            #   其中 61 条落进「未分组」（它们是 size=1 的孤立簇，rep_terms 是 []）。
+            #   16 组已经到 IA 的 breadth 上限（Larson: 8~16 个一层），
+            #   再加「未分组 61 条」就等于没分。
+            #
+            #   而分组的目的不是「精确归类」，是「让人敢往下翻」——
+            #   所以留最大的 6 组（覆盖大部分），其余合并。
+            # 「未分组」并进「其他」—— 它不该占一个正文位置（2026-11-04）
+            #   那 61 条是 size=1 的孤立簇（rep_terms 是 []），
+            #   把它们当第一组展示，等于把「没有簇」当成一种簇。
+            _none_items = _grp.pop("未分组", [])
             _order = sorted(_grp.items(), key=lambda kv: -len(kv[1]))
-            L += ["", "*按社区簇分成 %d 组 —— 每组是「一起出现的那些视频」*" % len(_order)]
-            _walk = [(lab, its) for lab, its in _order]
+            _head, _tail = _order[:6], _order[6:]
+            if _none_items:
+                _tail = list(_tail) + [("未分组", _none_items)]
+            if _tail:
+                _head.append(("其他（%d 组共 %d 条）" % (len(_tail), sum(len(x[1]) for x in _tail)),
+                              [it for _l, its in _tail for it in its]))
+            L += ["", "*按社区簇分成 %d 组 —— 每组是「一起出现的那些视频」*" % len(_head)]
+            _walk = [(lab, its) for lab, its in _head]
         else:
             _walk = [(None, members)]
 
