@@ -152,11 +152,23 @@ def check_index_drift(verbose: bool = True) -> dict:
         keys = _vec_keys(con)
         if not keys:
             return {"extra": -1, "missing": -1, "note": "读不到索引 key"}
-        # 该索引的块：排除 subtitle（它在 KB_EXCLUDE_KINDS 里，只做时间定位）
+        # 该索引的块：必须用【与 index_chunks 完全相同的过滤】，否则会误报。
+        #
+        #   第一版只排除了 kind（_EXCLUDED），没排除「无信息块」——
+        #   于是报出 5,435 条「漏索引」，而用生产路径同样的 info_len 判据再算，漏索引是 0。
+        #   **那是「同一规则两处表示，只维护一处」的第 N 次。**
         from bili_digest.retrieve import rag_core as _rc
         excluded = set(getattr(_rc, "_EXCLUDED", set())) or {"subtitle"}
-        should = {r["id"] for r in con.execute(
-            "SELECT id, kind FROM content_block") if r["kind"] not in excluded}
+        _info_len = getattr(_rc, "info_len", None)
+        _min_info = getattr(_rc, "MIN_INFO_CHARS", 0)
+        should = set()
+        for _r in con.execute("SELECT id, kind, text FROM content_block"):
+            if _r["kind"] in excluded:
+                continue
+            # 无信息块不进索引（与 index_chunks 的判据一致）
+            if _info_len is not None and _info_len(_r["text"]) < _min_info:
+                continue
+            should.add(_r["id"])
         extra = keys - should
         missing = should - keys
         if verbose:

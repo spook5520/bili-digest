@@ -879,9 +879,9 @@ def short_weight(text: str) -> float:
 
 
 def indexable_count(con: sqlite3.Connection) -> int:
-    """可索引的块数 —— 口径说明，但【当前无人调用】
+    """可索引的块数 —— 口径说明，但【口径的单一表述（2026-11-04 修：此前漏排 _EXCLUDED）】
 
-    ★ 现状（2026-10-30 审计）：零引用。真正在做这个判定的是
+    ★ 现状（2026-11-04）：test_core.TestIndexUnification.test_both_paths_agree 在用。真正在做这个判定的是
       quality/audit.py:97-105，它自己算了一遍 n_indexable（那边已经读过
       content_block 的 text，顺路统计，不额外扫表）。
 
@@ -896,7 +896,22 @@ def indexable_count(con: sqlite3.Connection) -> int:
     库里的块数与索引条数【不相等】：无信息块（info_len < MIN_INFO_CHARS）
     不进索引。判「索引是否完整」必须用可索引块数，否则会永远认为没索引完。
     """
-    rows = con.execute("SELECT text FROM content_block").fetchall()
+    # ★ 必须同时排除 _EXCLUDED 的 kind（2026-11-04 修）。
+    #
+    #   此前只过滤 info_len，于是 subtitle（238,233 块）被算进「可索引」——
+    #   报出 473,590，而实际该索引 236,679。
+    #   **这个函数自称「口径的单一表述」，口径一错，所有用它的地方全错：**
+    #     test_both_paths_agree 断言「镜像 == 可索引」，于是永远失败；
+    #     任何「索引是否完整」的判断也会永远认为没索引完。
+    #
+    #   而 index_chunks 的 SQL 现在已经有 `kind NOT IN (_EXCLUDED)` ——
+    #   两处必须一致，否则又是「同一规则两处表示」。
+    sql = "SELECT text, kind FROM content_block"
+    args = []
+    if _EXCLUDED:
+        sql += " WHERE kind NOT IN (%s)" % ",".join("?" * len(_EXCLUDED))
+        args.extend(sorted(_EXCLUDED))
+    rows = con.execute(sql, args).fetchall()
     return sum(1 for r in rows if info_len(r[0]) >= MIN_INFO_CHARS)
 
 
@@ -949,8 +964,24 @@ def index_chunks(con: sqlite3.Connection, vindex: VectorIndex,
     #   vec_state.text_hash 永远是 NULL，而 check_index.py 里那段
     #   「if not cur: continue」把所有行都跳过了：**那个检查从未生效**。
     #   列是 check_index 自己 ALTER TABLE 加的，但没有人往里写过值。
+    # ★ 出池的 kind 不进索引（2026-11-04 修）。
+    #
+    #   `_DEFAULT_EXCLUDED = "subtitle"` 从 2026-11-02 就定义在 308 行，
+    #   而【索引构建从没看过它】—— grep 全项目，_EXCLUDED 只被 check_index 用过。
+    #   于是「subtitle 出池」这条规则只在注释里存在：
+    #     seg_boundary.py:250 写着「80,000 块在 _DEFAULT_EXCLUDED 里，压根不进索引」
+    #   而实测索引 473,590 条里 236,911 是 subtitle（50%）。
+    #
+    #   后果两条：
+    #     ① 587 MB 的索引文件一半是浪费
+    #     ② 更重要 —— **subtitle 与 subtitle_seg 内容重叠 99%**，
+    #        它们占掉 top-k 的近邻名额，把真正的正文段挤出去。
+    #        那正是「内容层密度只有 1.7%」的同一个病在索引层的表现。
     sql = "SELECT id,text,hash,kind FROM content_block WHERE 1=1"
     args = []
+    if _EXCLUDED:
+        sql += " AND kind NOT IN (%s)" % ",".join("?" * len(_EXCLUDED))
+        args.extend(sorted(_EXCLUDED))
     if only_item:
         sql += " AND item_uid=?"
         args.append(only_item)

@@ -192,8 +192,21 @@ def search(con, vi, model, query: str, top_k: int = 8,
 
     total = sum(per_partition for _ in parts)
     r = vi.search(qv, min(total * 3, 400))
-    keys = r.keys.tolist()
-    dists = r.distances.tolist()
+    # usearch 在结果不足 k 条时用 (2^64-1) 填充 keys —— 必须滤掉（2026-11-04 修）。
+    #
+    # 那是它的 sentinel，不是真实 key。tolist() 会把它变成 Python int，
+    # 而它超出 SQLite 的 int64 上限 —— 下面 WHERE cb.id=? 直接
+    # OverflowError: Python int too large to convert to SQLite INTEGER。
+    #
+    # VectorIndex.search 里早就有这行过滤，而这里用的是 usearch 的【原始 Index】
+    # （vi 不是 VectorIndex），于是绕过了那层封装 —— 同一件事两处实现，
+    # 一处过滤一处不过滤。实测：删掉 236,911 个 subtitle 向量后空槽变多，
+    # 这条路立刻开始溢出。
+    _SENTINEL = (1 << 64) - 1
+    _raw_k = r.keys.tolist()
+    _raw_d = r.distances.tolist()
+    keys = [k for k in _raw_k if k != _SENTINEL]
+    dists = [d for k, d in zip(_raw_k, _raw_d) if k != _SENTINEL]
 
     rows = {}
     for k, d in zip(keys, dists):
