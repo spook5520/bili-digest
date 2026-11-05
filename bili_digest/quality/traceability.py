@@ -207,7 +207,7 @@ def cmd_claims(args) -> int:
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute(
-            "SELECT id, item_uid, text FROM content_block "
+            "SELECT id, item_uid, kind, text FROM content_block "
             "WHERE kind IN ('summary', 'key_points', 'insights') "
             "AND length(text) > 40 ORDER BY RANDOM() LIMIT ?", (args.n,)
         ).fetchall()
@@ -229,7 +229,7 @@ def cmd_claims(args) -> int:
             tally = {"verbatim": 0, "paraphrase": 0, "unsupported": 0, "inconclusive": 0}
             for c in claims:
                 tally[_v(c)] += 1
-            results.append({"uid": r["item_uid"], "claims": len(claims), **tally,
+            results.append({"uid": r["item_uid"], "kind": r["kind"], "claims": len(claims), **tally,
                             "unsupported_texts": [c.get("text") for c in claims if _v(c) == "unsupported"][:3],
                             "inconclusive_texts": [c.get("text") for c in claims if _v(c) == "inconclusive"][:3]})
     finally:
@@ -258,11 +258,38 @@ def cmd_claims(args) -> int:
         return 0
     print()
     print("  提炼块 %d 个 · 论断 %d 条" % (len(results), tot))
-    print("  verbatim    %3d  逐字有            %s" % (vb, out["verbatim_ratio"]))
-    print("  paraphrase  %3d  同一件事、措辞不同  %s   <- 压缩，税的一种形式" % (pp, out["paraphrase_ratio"]))
-    print("  unsupported %3d  找不到对应         %s   <- 生成" % (un, out["unsupported_ratio"]))
-    print("  inconclusive %2d  无法用「有没有」判   （否定式论断 / 推理步骤，不进分母）" % inc)
-    print("  ── 分母是可判的 %d 条，不是全部 %d 条 ──" % (judgeable, tot))
+    # ⚠ 两个率必须是两个名字，方向相反：
+    #
+    #   unsupported_rate = unsupported / 可判      混进 insights 会【升高】
+    #   support_rate     = (verbatim+paraphrase)/可判  混进 insights 会【降低】
+    #
+    #   今晚这两个数被交替叫过「税率」：0.139 是 unsupported 占比，0.588 是支持率 ——
+    #   **同一组数、两个名字、方向相反。** 那是「一个名字指两个构念」的第三次
+    #   （前两次是「引用」和「图谱」）。所以这里只写全名，不用「税率」。
+    print("  verbatim        %3d  逐字有              %s" % (vb, out["verbatim_ratio"]))
+    print("  paraphrase      %3d  同一件事、措辞不同    %s   <- 压缩" % (pp, out["paraphrase_ratio"]))
+    print("  unsupported     %3d  找不到对应           %s   <- 生成" % (un, out["unsupported_ratio"]))
+    print("  inconclusive    %3d  无法用「有没有」判     （否定式 / 推理步骤，不进分母）" % inc)
+    print()
+    print("  ── 两个率，方向相反，别混用 ──")
+    print("     unsupported_rate  %s   （生成占可判的比例）" % out["unsupported_ratio"])
+    print("     support_rate      %s   （有据占可判的比例）" % (round((vb + pp) / judgeable, 3) if judgeable else None))
+    print("     分母是可判的 %d 条，不是全部 %d 条" % (judgeable, tot))
+
+    if args.by_kind:
+        print()
+        print("  ── 按块类型分开（推理步骤本就不该参与「有没有」判定）──")
+        kinds = sorted({r["kind"] for r in results})
+        for k in kinds:
+            rows_k = [r for r in results if r["kind"] == k]
+            v = sum(r["verbatim"] for r in rows_k)
+            p = sum(r["paraphrase"] for r in rows_k)
+            u = sum(r["unsupported"] for r in rows_k)
+            i = sum(r["inconclusive"] for r in rows_k)
+            j = v + p + u
+            print(f"  {k:<14} 论断 {sum(r['claims'] for r in rows_k):>3} · 可判 {j:>3} · "
+                  f"unsupported {u:>2} · support_rate {round((v + p) / j, 3) if j else None}"
+                  + (f" · inconclusive {i}" if i else ""))
     print()
     for r in results:
         print("  %-26s 论断 %2d · 逐字 %2d · 改写 %2d · 无据 %2d" % (
@@ -279,6 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--top-k", type=int, default=8)
     p.add_argument("--json", action="store_true")
     p.add_argument("--claims", action="store_true", help="论断级：提炼块的每条论断能否在原话里找到支持")
+    p.add_argument("--by-kind", action="store_true", help="按块类型分开报（key_points 是事实，insights 是推理）")
     p.set_defaults(fn=None)
     a = p.parse_args(argv)
     return (cmd_claims if a.claims else cmd_measure)(a)
