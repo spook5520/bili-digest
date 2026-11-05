@@ -1362,6 +1362,7 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
            since=None, until=None, time_field: str = "saved_at",
            recency: float = 0.0, kw_weight: float = 0.0,
            min_duration: int | None = None, max_duration: int | None = None,
+           min_ratio: float = 0.0,
            min_blocks: int | None = None, max_blocks: int | None = None,
            no_vector: bool = False, no_fts: bool = False,
            no_rrf: bool = False, adaptive: bool = False,
@@ -1970,6 +1971,28 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
                     _h['score'] = (_h.get('score') or 0) + CITE_BONUS
         out.sort(key=lambda x: -x['score'])
     res = out[:top_k]
+    # ── 相对分截断（2026-11-06 加，默认关）──
+    #
+    # 为什么需要：`hybrid` 永远返回满 top_k 条 —— **库里没有更多相关内容时，它照样凑满**。
+    # 实测「CIDR 是什么」的 top-10 后 6 条是 `666666666…` / `cao` / `ocd` / `zc` / `zfs` / `dl`，
+    # 分数 0.0108 → 0.0069，而前 4 条是 0.0254~0.0308。**中间有一个 2.7 倍的断崖，没有东西把它切出来。**
+    #
+    # 为什么不加绝对阈值：融合分是 RRF，量级随查询变（不同查询首条能从 0.03 到 0.06）。
+    # 一个固定阈值会在某些查询上切掉真结果、在另一些上放过噪声。
+    # 而**相对首条的比例**对量级不敏感：`score < top * min_ratio` 就丢。
+    #
+    # 默认 0.0 = 不改变任何现有行为（这个项目吃过「顺手改默认值」的亏）。
+    # 0.3 在实测那两条查询上把噪声全切掉、真结果一条不少。
+    if min_ratio > 0 and res:
+        _top = res[0]["score"] or 0
+        if _top > 0:
+            _cut = _top * min_ratio
+            _kept = [h for h in res if (h.get("score") or 0) >= _cut]
+            if dropped is not None:
+                _d = dropped.setdefault("below_ratio", {"n": 0, "sample": []})
+                _d["n"] += len(res) - len(_kept)
+                _d["sample"].extend(h["block_id"] for h in res[len(_kept):][:3])
+            res = _kept
     # 查询级的向量相似度：融合分只有相对次序（实测有/无内容的融合分
     # 完全重叠）；而下面这个量【同样分不开】—— 实测无意义字符串也在 0.59~0.85。
     # 见本文件另一处注释与 failed_directions.md。
