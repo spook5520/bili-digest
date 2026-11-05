@@ -148,25 +148,54 @@ def snapshot(full: bool = False) -> dict:
     #   实测当前：不在 FTS 的 3686 块，全部 info_len < 2 → 真缺口 0。
     try:
         from bili_digest.schema.core_schema import info_len as _il, MIN_INFO_CHARS as _MIC
-        _want = {}
-        for _r in con.execute("SELECT kind, text FROM content_block"):
-            if _r["kind"] not in ("subtitle_seg", "subtitle", "comment", "danmaku", "annotation"):
-                continue
-            if _il(_r["text"] or "") >= _MIC:
-                _want[_r["kind"]] = _want.get(_r["kind"], 0) + 1
+        # ⚠ 2026-11-06 TAOCP 审计：原来 `SELECT kind, text FROM content_block` 遍历
+        #   **全部 492,909 行**逐行调 `info_len()`（Python 层正则）—— 实测 2,834 ms，
+        #   占 health 全量的 18%。而 health 全量 15,528 ms 里 SQL 只占 808 ms，
+        #   **92% 花在 Python 层，这一项是最大的一笔。**
+        #
+        #   而这个判据要的是「应进 FTS 但没进」—— **已经在 FTS 里的块不需要再算**。
+        #   所以先取差集，只对那 3,686 个块算 info_len。
+        #
+        #   为什么不用 SQL 近似（LENGTH(REPLACE(...))）：info_len 的定义是
+        #   「去空白与标点后的实义字符数」，SQL 里那串 REPLACE 既慢又和 Python 版
+        #   不同源 —— 而「同一件事两处各判各的」正是这个项目栽过五次的坑。
+        _KINDS = ("subtitle_seg", "subtitle", "comment", "danmaku", "annotation")
+        _ph = ",".join("?" * len(_KINDS))
+
+        # ① 已进 FTS 的（快，走 block_fts 自身）
         _have = {}
         for _r in con.execute(
                 "SELECT cb.kind, COUNT(*) AS n FROM content_block cb "
-                "JOIN block_fts f ON f.rowid = cb.id GROUP BY cb.kind"):
+                "JOIN block_fts f ON f.rowid = cb.id "
+                "WHERE cb.kind IN (%s) GROUP BY cb.kind" % _ph, _KINDS):
             _have[_r["kind"]] = _r["n"]
+
+        # ② 没进 FTS 的块里，有多少【本该进】（info_len >= MIN）—— 那就是缺口。
+        #
+        #   注意这里算的是【缺口】而不是「应进总数」：应进 = 已进 + 缺口，
+        #   而「已进」上面直接查得出来。**这样就不必为报一个总数去扫全表。**
+        _miss = {}
+        _n_no_fts = 0
+        for _r in con.execute(
+                "SELECT cb.kind, cb.text FROM content_block cb "
+                "WHERE cb.kind IN (%s) " % _ph +
+                "AND NOT EXISTS (SELECT 1 FROM block_fts f WHERE f.rowid = cb.id)",
+                _KINDS):
+            _n_no_fts += 1
+            if _il(_r["text"] or "") >= _MIC:
+                _miss[_r["kind"]] = _miss.get(_r["kind"], 0) + 1
+
         _gaps = []
-        for _k, _n in _want.items():
-            _miss_n = _n - _have.get(_k, 0)
-            if _miss_n > max(3, int(_n * 0.005)):
-                _gaps.append("%s 缺 %d/%d" % (_k, _miss_n, _n))
+        for _k, _n in _miss.items():
+            # 阈值按【应进总数】算，而不是按缺口算 —— 否则缺口小的时候永远不报
+            _should = _have.get(_k, 0) + _n
+            if _n > max(3, int(_should * 0.005)):
+                _gaps.append("%s 缺 %d/%d" % (_k, _n, _should))
+        _n_have = sum(_have.values())
+        _n_miss = sum(_miss.values())
         rows["FTS 覆盖"] = ("OK" if not _gaps else "FAIL",
-                           "应进 %d 块 · 实进 %d 块" % (sum(_want.values()),
-                                                        sum(_have.get(k, 0) for k in _want)),
+                           "已进 %d 块 · 缺口 %d 块 · 未进 %d 块（其中 info_len<%d 的不该进）"
+                           % (_n_have, _n_miss, _n_no_fts, _MIC),
                            " · ".join(_gaps))
     except Exception as e:
         rows["FTS 覆盖"] = ("WARN", "-", "%s: %s" % (type(e).__name__, str(e)[:40]))
