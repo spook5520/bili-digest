@@ -353,9 +353,16 @@ python -m bili_digest search "问题" --audience exclude   # 只要内容本身�
 | `summary` / `key_points` / `insights` / `seg_summary` | ✓ | 提炼产出 |
 | `annotation` | ✓ | 人工批注 |
 
-排除清单的定义在**一处**：`schema/types.py` 的 `NO_FTS_KINDS = frozenset({"subtitle"})`，
-而 `rag_core._DEFAULT_EXCLUDED = "subtitle"` 引用同一个概念。
-环境变量可覆盖：`KB_EXCLUDE_KINDS="subtitle,danmaku"`，`""` 回到全都进池。
+排除清单其实有**两处独立定义**，各管一个索引：
+
+```
+schema/types.py:210      NO_FTS_KINDS = frozenset({"subtitle"})   → 管【进不进 FTS】
+retrieve/rag_core.py:323 _DEFAULT_EXCLUDED = "subtitle"            → 管【进不进向量索引】
+```
+
+**两处值恰好相同，但语义不同** —— 前者是 FTS 的黑名单，后者是向量池的环境变量默认值
+（可用 `KB_EXCLUDE_KINDS` 覆盖）。所以改一处不会同步另一处：
+把 `danmaku` 加进环境变量只影响向量，FTS 照收（`""` 回到全都进池）。
 
 > **⚠ 已知未闭环**：`block_fts` 可能仍留着 `subtitle` 行的历史残留 ——
 > 出池规则改了，而 FTS 表没跟着重建。它不影响向量检索，
