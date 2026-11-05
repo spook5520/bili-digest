@@ -658,10 +658,12 @@ agent 可以先 `kb_search` 找、`kb_expand` 展开前后文、`kb_item` 取整
 | `kb_expand` | 按时间轴展开上下文（命中段前后各 2 块） |
 | `kb_synthesize` | 横向合成：综述 / 矛盾点 / 待验证问题 / 行动项 |
 | `kb_trends` | 时间维度：热点 / UP 时间线 / 沉寂 / 首发 |
-| `kb_highlights` | 弹幕密度曲线，判「在叫好还是争论」 |
 | `kb_popularity` | 按播放/点赞/弹幕排序 |
 | `kb_stats` | 规模与覆盖统计 |
 | `kb_annotate` | 读写「我的思考」批注（省略 text 为只读） |
+
+> **弹幕密度（判「在叫好还是争论」）不在这个表里** —— 它只有 CLI 入口
+> （`kb highlights <uid>`），`mcp/server.py` 里那个同名函数没有注册成 MCP 工具。
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
