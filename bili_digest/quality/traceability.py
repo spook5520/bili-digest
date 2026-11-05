@@ -300,8 +300,48 @@ def cmd_claims(args) -> int:
 
 
 
+
+CLAIM_PROMPT_B = """你在核对一段「提炼块」里的论断，与给定的「原话」之间的关系。
+
+原话（视频字幕/弹幕/评论原文，按时间顺序）：
+{verbatim}
+
+提炼块（从上面这些原话整理出来的）：
+{claim}
+
+把提炼块拆成独立的论断（一句话一条），逐条归到下面四类之一：
+
+  verbatim      原话里出现了这句话本身，或只差几个字
+  paraphrase    原话讲了相同的内容，只是说法不同
+  unsupported   原话里没有对应 —— 包括「话题相近但没讲这一条」
+  inconclusive  「原话里有没有」这个问法不适用于它（否定式陈述 / 推论）
+
+注意：只在这四类里挑一个，不要因为某条「有点像 paraphrse」就放宽到 verbatim。
+判断的标准是【关键词是否一致】：一条论断的核心名词和动词，能在原话里逐字找到才算 paraphrase；
+如果核心词换了说法（比如「判定窗口」写成「输入延迟的关系」），那仍然算 unsupported。
+
+只回答 JSON：
+{{"claims": [{{"text": "论断原文", "verdict": "...", "why": "一句话"}}]}}
+"""
+
+
 def recheck(con, n: int, top_k_blocks: int = 6) -> dict:
-    """同一批论断，换一个【顺序】再判一次 —— 量判官自己的稳定度。
+    """同一批论断，用【两个措辞不同的 prompt】各判一次 —— 量判据的边界在哪。
+
+    ⚠ 第一版测的是「把原话顺序倒过来」，实测 31/31 一致 ——
+    **而那证明的是「上下文顺序无影响」，不是「判官稳定」。**
+    因为任务是四档分类，模型不在两者之间选 —— **没有位置的地方不会有位置偏差。**
+
+    而 `temperature=0` 的重复也是同理：同一输入同一 prompt，两次会给出一样 token，
+    那证明的是 API 的确定性。
+
+    **真正会让标签变的是扰动**：prompt 措辞、批次上下文、模型版本。
+    这里扰动第一种（措辞），因为它是唯一不需要外部条件的一次；
+    而它给出的东西比总一致率有用：**翻转发生在哪些论断上 —— 那就是判据的边界。**
+
+    （原 docstring 保留在下方，作为第一版的记录。）
+
+    旧版：同一批论断，换一个【顺序】再判一次 —— 量判官自己的稳定度。
 
     为什么前四层都修完了还要这一层：
 
@@ -337,8 +377,12 @@ def recheck(con, n: int, top_k_blocks: int = 6) -> dict:
         parts = [x[0] or "" for x in vrows]
         if len(parts) < 3:
             continue
+        # 扰动 = 换措辞，不换顺序。
+        #
+        #   「同一件事」-> 「讲了相同的内容」；「只差几个字」-> 「或只差几个字」；
+        #   多一句「话题相近但没讲这一条」的括注。**语义等价，措辞不同。**
         a = _llm(CLAIM_PROMPT.format(verbatim="\n".join(parts), claim=(r["text"] or "")[:3000]))
-        b = _llm(CLAIM_PROMPT.format(verbatim="\n".join(reversed(parts)), claim=(r["text"] or "")[:3000]))
+        b = _llm(CLAIM_PROMPT_B.format(verbatim="\n".join(parts), claim=(r["text"] or "")[:3000]))
         ca, cb = (a.get("claims") or []), (b.get("claims") or [])
         if not ca or not cb or len(ca) != len(cb):
             continue
@@ -380,14 +424,14 @@ def cmd_recheck(args) -> int:
         sys.stdout.buffer.write(b"\n")
         return 0
     print()
-    print(f"  同一批论断判两次（第二次把原话顺序倒过来）")
+    print(f"  同一批论断，用两个措辞不同的 prompt 各判一次")
     print(f"    可比论断  {out['pairs']} 条")
     print(f"    判定一致  {out['same']} 条")
     print(f"    判定翻转  {out['differ']} 条")
     print(f"    **一致率 {out['agreement']}**")
     print()
     if out["differ"]:
-        print("  翻转的例子（那说明 0.139 这类数不是稳定的，是顺序依赖的）：")
+        print("  翻转的例子 —— 那就是判据的边界（不是「判官不稳」，是「这一条模糊」）：")
         for d in out["differences"]:
             print(f"    顺 {d['forward']:<12} 倒 {d['reversed']:<12} {d['text']}")
     else:
