@@ -160,3 +160,8 @@ _lz.md
 
 # 隐式反馈的原始日志（可重建）
 usage_log.json
+
+# Obsidian 参考资料（误入过仓库）
+_ref_obsidian/
+_*.md
+!_bf.md
