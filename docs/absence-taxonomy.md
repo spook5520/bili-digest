@@ -44,6 +44,31 @@ bilibili / kb-watch
   poll 失败     拉取失败：<message>                                 (5 有了但坏了)
 ```
 
+## 怎么让它不可混淆
+
+上面五条现在**靠人把 detail 写对**，而 detail 是自由文本 ——
+`kbHealthDetail` 第一版那个「若」，写的时候以为在诚实，实际是把 1 和 5 揉进一句话。
+
+**只要「没有」还以自然语言表达，这种揉合就会反复发生。**
+
+结构性的做法是让它变成判别联合：
+
+```ts
+type Absence =
+  | { kind: 'not-configured' }              // 1  什么都不用做
+  | { kind: 'not-migrated'; table: string } // 2  跑迁移
+  | { kind: 'starting' }                    // 3  等一下
+  | { kind: 'empty'; since?: string }       // 4  正常
+  | { kind: 'broken'; error: string }       // 5  修
+```
+
+`Health.detail` 从 `string` 变成这个，消费方按 `kind` 决定显示什么 ——
+**于是 `kbHealthDetail` 就没有能力把 1 和 5 混在一起**：它们返回不同的 kind，
+而渲染层对 `not-configured` 和 `broken` 用不同样式（灰字 vs 红点）。
+
+**那和 `(missing, configured)` 是同一件事**：把「这个空是什么空」从写的人脑子里搬进类型里。
+区别只在于这次的类型有五个值，而上次是两个。
+
 ## 为什么这条判据值钱
 
 五种「没有」的**修法完全不同**：1 和 4 什么都不用做、2 跑一次迁移、3 等一下、5 要修。
