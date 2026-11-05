@@ -194,19 +194,53 @@ def http_get(url: str, cookie: str | None = None, referer: str | None = None,
         #   后果是多P 逐 P 抓字幕时每 P 都返回空，看起来像「B站不给字幕」，
         #   而实际原因是请求没带登录态（Princeton 8P：修前 0 行，修后 9506 行）。
         req.add_header("Cookie", cookie if "=" in cookie else "SESSDATA=" + cookie)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = r.read()
-            if DEBUG:
-                dbg(f"  → HTTP {r.status}  {len(data)} 字节  "
-                    f"ctype={r.headers.get('Content-Type')} "
-                    f"cenc={r.headers.get('Content-Encoding')}")
-    except urllib.error.HTTPError as e:
-        dbg(f"  ✗ HTTPError {e.code} {e.reason}  url={url[:100]}")
-        raise
-    except Exception as e:
-        dbg(f"  ✗ {type(e).__name__}: {e}  url={url[:100]}")
-        raise
+    # ⚠ 重试（2026-11-06 TAOCP 审计）：原实现一次 urlopen 就抛，不区分
+    #   「暂时性网络抖动」与「资源不存在」—— 而同文件 seg.so 的路径有 3 次退避重试。
+    #   **同一项目两套策略，是遗漏不是设计。**
+    #
+    #   只对【可重试】的失败重试：连接异常（URLError/Timeout/socket）与
+    #   429/500/502/503/504。404 / 403 / 业务 code≠0 一律立刻抛 ——
+    #   重试它们不会变好，只会让「资源真的没了」看起来像网络问题。
+    _RETRY_CODES = (429, 500, 502, 503, 504)
+    _BACKOFF = (0.6, 1.8, 4.0)          # 三次，总最坏等 6.4 秒
+    last = None
+    for _attempt, _wait in enumerate(_BACKOFF + (None,)):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = r.read()
+                if DEBUG:
+                    dbg(f"  → HTTP {r.status}  {len(data)} 字节  "
+                        f"ctype={r.headers.get('Content-Type')} "
+                        f"cenc={r.headers.get('Content-Encoding')}")
+            break
+        except urllib.error.HTTPError as e:
+            last = e
+            retryable = e.code in _RETRY_CODES
+            dbg(f"  ✗ HTTPError {e.code} {e.reason}  url={url[:100]}"
+                + (f"  (第{_attempt+1}次，可重试)" if retryable and _wait else ""))
+            if not retryable or _wait is None:
+                raise
+        except Exception as e:
+            last = e
+            # 区分「可能下次就好」与「永远不行」：
+            #
+            #   socket.gaierror（DNS 解析失败）  永久 —— 重试 4 次只多花 22 秒
+            #   其余 URLError / timeout / OSError  暂时 —— 值得退避重试
+            #
+            # 实测（2026-11-06）：不可解析域名在未区分前耗时 **28.23 s**
+            # （4 次 DNS 尝试各 ~5.5 s + 6.4 s 退避）。DNS 失败要么是域名错、
+            # 要么是本机网络断了 —— 两种都不会因为等 4 秒而变好。
+            import socket as _sock
+            _reason = getattr(e, "reason", None)
+            _dns_fail = isinstance(_reason, _sock.gaierror) or isinstance(e, _sock.gaierror)
+            retryable = (not _dns_fail) and isinstance(
+                e, (urllib.error.URLError, TimeoutError, OSError))
+            dbg(f"  ✗ {type(e).__name__}: {e}  url={url[:100]}"
+                + (f"  (第{_attempt+1}次，可重试)" if retryable and _wait else ""))
+            if not retryable or _wait is None:
+                raise
+        if _wait:
+            time.sleep(_wait)
     if raw:
         return data
     try:
