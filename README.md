@@ -186,7 +186,7 @@ $ kb search "<你的查询词>"
 
 > **不给真实例子** —— 那会泄露这个库里有什么。形状对得上就够了。
 
-反过来，纯抽象概念（「原型链」这种）、人物机构名、方法论问题通常搜不到。
+反过来，纯抽象问法（「什么是方法论」这种）、人物机构名通常搜不到。**而「原型链」不算**——实测它是八条查询里最相关的一个（top1/top2 都是 JS 原型链的真人讲解）。
 **那不是检索坏了，是收藏里没有系统讲过那个** ——
 这类库的素材是「别人讲过什么」，不是「知识本身」。
 
@@ -238,7 +238,7 @@ KB_LLM_KEY=<key>
 <a id="usage"></a>
 ## 🔧 用法
 
-### 命令总览（42 个，按用途分组）
+### 命令总览（43 个，按用途分组；下表按用途列 35 条，其余见各节）
 
 > 一张表回答「这个项目能做什么」。每个命令只写它**解决什么问题** —— 参数看 `kb <命令> --help`。
 
@@ -274,7 +274,7 @@ KB_LLM_KEY=<key>
 
 | 命令 | 解决什么 |
 |:--|:--|
-| `health` | 库健康总览（10 项一致性，秒级，可当 CI 门禁） |
+| `health` | 库健康总览（17 项一致性，秒级，可当 CI 门禁） |
 | `gaps` | 检索失败信号：零结果 / 重复查询 / 低分（只读 query_log） |
 | `why` | 某条为什么是这个分级（因子分解） |
 | `stats` | 计数统计（条目/块/索引规模） |
@@ -313,7 +313,7 @@ KB_LLM_KEY=<key>
 python -m bili_digest search "问题"                     # 块粒度，定位到具体某一句
 python -m bili_digest search "问题" -g item              # 条目粒度（哪个视频），自动聚合 + 附摘要
 python -m bili_digest search "问题" -g item --rerank     # 加晚交互重排（top-1 更高，慢约 5 秒）
-python -m bili_digest search "问题" --fast               # 纯全文，不加载模型（2.2s → 1.8s，R@10 略降）
+python -m bili_digest search "问题" --fast               # 纯全文，不加载模型（1.7s → 0.45s，R@10 略降）
 python -m bili_digest search "问题" --since 30d          # 时间过滤
 python -m bili_digest search "问题" --deep               # 口语查询改写后再搜（多一次 LLM 调用）
 python -m bili_digest search "问题" --audience exclude   # 只要内容本身，不混评论与弹幕
@@ -322,7 +322,7 @@ python -m bili_digest search "问题" --audience exclude   # 只要内容本身�
 `--audience` 是观众反应（评论/弹幕）的总开关：默认 block 粒度含、item 粒度排除，
 显式给了就覆盖两边。
 
-**评论不是噪音**（观众常在评论里补充、纠错、给命令），但它的条数比字幕段高两个数量级，
+**评论不是噪音**（观众常在评论里补充、纠错、给命令），但它的条数比字幕段多一个量级，
 会霸占 top-10 过半席位。`exclude` 换来的是更高的块级精度，代价是结果多样性略降。
 
 #### 哪些块进检索池
@@ -410,11 +410,11 @@ GET https://api.bilibili.com/x/player/wbi/v2?bvid=<BV>&cid=<cid>
 补完之后重建段落（`--incremental` 只处理「有字幕、无段落」的条目）：
 
 ```bash
-python -m bili_digest.distill.seg_boundary --build --keep-lines --incremental
+python -m bili_digest.distill.seg_boundary --build --incremental
 python -m bili_digest index            # 段落变了必须重建索引
 ```
 
-> **`--keep-lines` 必带**。不带它时 `subtitle` 原始行会被删掉，
+> **默认就保留 `subtitle` 原始行**（2026-11-04 起 `drop_lines` 默认 `False`，此前相反）。
 > 而下次全量重建要从那些行里收集字幕 —— 删了就重建不出段落。
 >
 > 也别用 `--uid` 列一长串条目：Windows 命令行上限 8191 字符，
@@ -426,7 +426,7 @@ python -m bili_digest index            # 段落变了必须重建索引
 python -m bili_digest asr --list                 # 有内容但没字幕的条目（按时长升序）
 python -m bili_digest asr BVxxxxxxxxxx           # 转一条（默认只转前 30 分钟）
 python -m bili_digest asr BVxxxxxxxxxx --dry     # 只看时长/估算/依赖，不下载不转写
-python -m bili_digest asr BVxxxxxxxxxx --all     # 整条转（2 小时视频约 48 分钟）
+python -m bili_digest asr BVxxxxxxxxxx --all     # 整条转（2 小时视频约 20~35 分钟）
 ```
 
 默认引擎是 **SenseVoice**（`pip install "bili-digest[asr]"`，另需 `yt-dlp` + `ffmpeg`）。
@@ -458,7 +458,7 @@ python -m bili_digest.quality.kb_cov --library    # 覆盖率分级
 ```
 
 `health` 把分散在各处的检查合成一张表：索引一致性、陈旧向量、关键词基线、切段完整性、
-提炼覆盖、规模与可读性、抓取失败记录、重排缓存、表示一致性。全绿退出码 0，有 WARN 是 1，
+提炼覆盖、规模与可读性、抓取失败记录、重排缓存、表示一致性。退出码 0=全绿 / 2=FAIL / 3=WARN（1 是 USAGE，表示命令本身没跑成），
 有 FAIL 是 2，可直接当 CI 门禁。
 
 其中「表示一致性」查的是**派生的展示字段有没有真的写出来**：
@@ -479,7 +479,7 @@ python -m bili_digest.quality.kb_cov --library    # 覆盖率分级
 
 | 想看什么 | Graph 的 Search 框 | 代价 |
 |:---|:---|:---|
-| **笔记之间真实的相似关系** | `-path:_主题` | 只含笔记-笔记边，2 跳很小 |
+| **笔记之间真实的相似关系** | `-path:"_主题" -path:_全部标签` | 只含笔记-笔记边，2 跳很小（少了后一项会把那个超级节点放进来） |
 | **主题骨架** | `path:_主题` | 只含 MOC，边数 = 相关主题条数 |
 | 全局（默认） | 空 | **只当健康检查，不要拿它读结构** |
 
@@ -515,19 +515,19 @@ frontmatter      uid · title · author · duration · views · gen_* · evidenc
 
 ## 摘要          一句话结论
 
-## 知识要点      3 条，每条带引文（无来源块时标 〔推〕）
+## 知识要点      实测 12 条，每条带引文（无来源块时标 〔推〕）
 
 ## 章节          5~9 个时间戳 + 一句代表话（有正文的条目才有）
 
 ## 洞察
 
-## 高赞评论      3 条
+## 证据          （高赞评论是没有证据时的 fallback，段名不是「高赞评论」）
 
 ## 相关笔记      2 条 wikilink
 
 ## 复习          自测题（默认折叠）—— 放在最后，读过的人再测
 
-## 我的思考      留白，给人写
+> [!note]- 我的思考   留白，给人写（是折叠 callout，不是二级标题）
 ```
 
 `## 章节` 按相邻字幕段的**语义相似度骤降**切分（不是硬切 5 分钟），每组取最长的一段当代表句。
