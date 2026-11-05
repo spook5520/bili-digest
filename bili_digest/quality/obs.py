@@ -137,6 +137,14 @@ def log_query(con, question: str, *, mode: str = None, granularity: str = None,
             con.execute("ALTER TABLE query_log ADD COLUMN has_content TEXT")
         if "gap_types" not in cols:
             con.execute("ALTER TABLE query_log ADD COLUMN gap_types TEXT")
+        # `actor`（谁调的）—— 2026-11-06 加。
+        #
+        #   ⚠ 这一条漏过一次：当时只改了 INSERT 的列，没加这条 ALTER。
+        #   主库因为手工补过列所以没露，而**新库（测试建的临时库）INSERT 直接失败** ——
+        #   失败被下面的 `except Exception: return None` 吞掉，表现为「log_query 返回 None」，
+        #   两个测试因此红。**而这正是不该吞异常的那种场合：它掩盖了 schema 不同步。**
+        if "actor" not in cols:
+            con.execute("ALTER TABLE query_log ADD COLUMN actor TEXT")
         compact = None
         if hits:
             compact = json.dumps([
