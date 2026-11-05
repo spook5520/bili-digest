@@ -121,6 +121,6 @@ I'm not a scientist. I'm a PKM researcher who wanted to see how far one person w
 
 **Martijn Aslander** — independent thinker, builder of [ThetaOS](https://world.hey.com/martijnaslander/i-think-i-ve-built-a-mythical-machine-cac6597f), and PKM researcher.
 
-Built with [Claude](https://claude.ai) (Anthropic) as AI collaborator.
+Built with an AI assistant as collaborator.
 
 [Website](https://martijnaslander.github.io/luhmann-zettelkasten/) · [LinkedIn](https://www.linkedin.com/in/martijnaslander/) · [Blog](https://world.hey.com/martijnaslander)

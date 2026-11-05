@@ -105,7 +105,7 @@ def log_query(con, question: str, *, mode: str = None, granularity: str = None,
       于是 108 条 `hybrid` 记录的 actor 全是表的默认值 `unknown`，
       而「unknown」和「没人传」看起来一样。
 
-      后果很具体：我一度据「hybrid 246 次 vs ask 47 次」推断「实际用途是引用」，
+      后果很具体：曾据「hybrid 246 次 vs ask 47 次」推断「实际用途是引用」，
       而那条推断要成立，必须先分清那 246 次里多少是人敲的。
       **没有 actor，那条推断只能停在「调用次数」，不能升格成「用途」。**
     """

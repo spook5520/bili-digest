@@ -82,7 +82,7 @@ def purge_local(con, uids, vault, bvs, backup=True):
     #   删了 content_block 不清 vec_state，就会留下指向已删块的行 ——
     #   而那正是 test_no_orphan_vecstate_rows 那条 dbt relationships 测试在管的事。
     #
-    #   我第一次 purge 时漏了这步，测试报「15 条 vec_state 指向已删块」。
+    #   漏了这步会让测试报「15 条 vec_state 指向已删块」。
     #   index 命令的「回收孤立向量」只清 usearch 里的向量，不动这张记账表。
     try:
         blk = [r[0] for r in con.execute(

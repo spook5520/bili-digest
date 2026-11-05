@@ -123,14 +123,33 @@ def cmd_talkers(args):
 
 
 def cmd_reply(args):
+    # 文本走 stdin 而不是命令行。经过 cmd.exe /c 之后，含中文标点和引号的长文本会被
+    # 重新解析并拆坏（实测 argparse 报 usage，重试 5 次全失败）。--text - 表示从 stdin 读。
+    if args.text == "-":
+        # 直接读字节再按 UTF-8 解码：Windows 的 sys.stdin 会用 locale 编码（cp936）解，
+        # 于是 UTF-8 的中文变成 surrogate，随后写 stderr 时炸 UnicodeEncodeError。
+        args.text = sys.stdin.buffer.read().decode("utf-8", "replace")
     from bili_digest.ingest import bili_inbox as bi
     from bili_digest.ingest import bili_shelf as bs
     cred = _cred()
     th = bs.Throttle()
     con = bi.connect(bi.DB)
     try:
+        # 幂等的第二层。框架的 outbox 保证同一个 message.id 只入队一次，但那防不住
+        # 「发出去之后、记账之前进程崩了」——重启会重发。而私信不可撤回，所以这里
+        # 按 key 再查一次：发过就当成功，不再发。
+        if args.key and bi.already_done(con, args.key):
+            _emit({"sent": True, "id": args.id, "skipped": "already-sent"})
+            return 0
+        bi.ensure_table(con)
         message = {"msg_id": args.id, "kind": args.kind, "talker": args.talker, "text": args.text}
         sent = _quiet(bi._reply, con, cred, message, args.text, args.dry, th)
+        if sent and not args.dry:
+            # 记在 inbox 那张去重表里，key 是框架的消息 id 而不是 B站 msg_key：
+            # 一条出站消息可能在同一个会话里回复多次，而每次 reply 有不同的 id。
+            # 状态写 "ok" 而不是 "sent" —— DONE_STATUS 只认 ok/dry/no_bvid，
+            # 写别的值会构造一条 already_done 永远查不到的记录（静默失效）。
+            bi.record(con, args.key, args.kind, args.talker, "", "ok", args.text[:200])
     finally:
         con.close()
     _emit({"sent": bool(sent), "id": args.id, "dry": bool(args.dry)})
@@ -155,9 +174,10 @@ def main():
     r = sub.add_parser("reply", help="reply to one DM")
     r.add_argument("--id", required=True)
     r.add_argument("--talker", required=True)
-    r.add_argument("--text", required=True)
+    r.add_argument("--text", required=True, help="回复正文；传 - 则从 stdin 读（长文本/含引号时用这个）")
     r.add_argument("--kind", default="dm", choices=["dm", "at"])
     r.add_argument("--dry", action="store_true")
+    r.add_argument("--key", default="", help="幂等键（框架的消息 id）：同一个 key 只发一次")
     r.set_defaults(func=cmd_reply)
 
     a = ap.parse_args()
