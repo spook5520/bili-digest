@@ -266,15 +266,27 @@ def cmd_claims(args) -> int:
     #   今晚这两个数被交替叫过「税率」：0.139 是 unsupported 占比，0.588 是支持率 ——
     #   **同一组数、两个名字、方向相反。** 那是「一个名字指两个构念」的第三次
     #   （前两次是「引用」和「图谱」）。所以这里只写全名，不用「税率」。
-    print("  verbatim        %3d  逐字有              %s" % (vb, out["verbatim_ratio"]))
-    print("  paraphrase      %3d  同一件事、措辞不同    %s   <- 压缩" % (pp, out["paraphrase_ratio"]))
-    print("  unsupported     %3d  找不到对应           %s   <- 生成" % (un, out["unsupported_ratio"]))
-    print("  inconclusive    %3d  无法用「有没有」判     （否定式 / 推理步骤，不进分母）" % inc)
+    # ★ 报分数，不报小数（2026-11-05 最后一改）。
+    #
+    #   `0.576` 看起来像一个测量值，`19/33` 一眼就知道是样本。
+    #   而今晚每一个小数都缺样本量：0.139 / 0.783 / 0.222 —— 它们各自是 36 / 47 / 36 条，
+    #   而那些数在 N < 100 时**不该报区间**（CLT 与 Wilson 在这么小的样本上失效），
+    #   所以要报的只有分子分母。
+    #
+    #   分数形式本身携带样本量，而小数把它藏起来。
+    def frac(k: int, n: int) -> str:
+        return f"{k}/{n}" if n else "—"
+
+    print(f"  verbatim       {frac(vb, judgeable):>8}  逐字有")
+    print(f"  paraphrase     {frac(pp, judgeable):>8}  同一件事、措辞不同   <- 压缩")
+    print(f"  unsupported    {frac(un, judgeable):>8}  找不到对应          <- 生成")
+    print(f"  inconclusive   {inc:>3} 条    无法用「有没有」判  （否定式 / 推理步骤，不进分母）")
     print()
-    print("  ── 两个率，方向相反，别混用 ──")
-    print("     unsupported_rate  %s   （生成占可判的比例）" % out["unsupported_ratio"])
-    print("     support_rate      %s   （有据占可判的比例）" % (round((vb + pp) / judgeable, 3) if judgeable else None))
-    print("     分母是可判的 %d 条，不是全部 %d 条" % (judgeable, tot))
+    print("  ── 两个率，方向相反，别混用；而它们都只是分数，不是区间 ──")
+    print("     unsupported_rate  %s   （生成占可判的）" % frac(un, judgeable))
+    print("     support_rate      %s   （有据占可判的）" % frac(vb + pp, judgeable))
+    print("     可判 %d 条 / 全部 %d 条 —— N < 100 时不报区间：" % (judgeable, tot))
+    print("       小样本下 CLT 与 Wilson 都失效，报出来的区间是错误估计而不是保守估计。")
 
     if args.by_kind:
         print()
@@ -288,7 +300,7 @@ def cmd_claims(args) -> int:
             i = sum(r["inconclusive"] for r in rows_k)
             j = v + p + u
             print(f"  {k:<14} 论断 {sum(r['claims'] for r in rows_k):>3} · 可判 {j:>3} · "
-                  f"unsupported {u:>2} · support_rate {round((v + p) / j, 3) if j else None}"
+                  f"unsupported {u}/{j} · support {v + p}/{j}"
                   + (f" · inconclusive {i}" if i else ""))
     print()
     for r in results:
