@@ -165,12 +165,103 @@ def cmd_probe(args) -> int:
     return 0
 
 
+
+def silent_checks(con, min_runs: int = 5) -> list[dict]:
+    """哪些健康检查从来没报过坏 —— 二阶反馈的第一块。
+
+    ## 为什么这是二阶而不是一阶
+
+    一阶：偏差 -> 动作 -> 再测偏差          「我做的事对不对」
+    二阶：偏差【持续】超出范围时，换掉规则    「我的规则对不对」
+
+    今晚所有「health 说假话」都在一阶层 —— reported 置真、starting 卡住、
+    paused 混两种成因、3 行被当在用 —— **修法永远是「补一个检查」或「把条件写对」。**
+
+    而二阶的判据是这一句：
+
+      **一个检查如果从来没报过坏，它就是可疑的。**
+
+    因为三种情况在报表上长得一样：
+
+      ① 它真的永远健康（罕见）
+      ② 它的判据写宽了（永远判 OK）
+      ③ 它读的数据源本身坏了（读到空 -> 判 OK）
+
+    **②③ 是故障，而它们和 ① 的外观相同。** 所以沉默本身是一个信号。
+    """
+    rows = con.execute(
+        "SELECT step, status, COUNT(*) FROM job_log "
+        "WHERE step LIKE 'health:%' GROUP BY step, status").fetchall()
+    agg: dict[str, dict] = {}
+    for step, status, n in rows:
+        d = agg.setdefault(step, {"name": step.split(":", 1)[1], "runs": 0, "bad": 0, "states": {}})
+        d["runs"] += n
+        d["states"][status or "?"] = n
+        if (status or "").lower() not in ("ok", "pass", "✓"):
+            d["bad"] += n
+    out = []
+    for d in agg.values():
+        if d["runs"] < min_runs:
+            continue                    # 跑得太少，沉默不说明什么
+        # 三种「不带信息」，而它们要分开说：
+        #
+        #   silent     永远 OK    判据写宽了 / 读到空 / 真的永远健康
+        #   stuck      永远 WARN  判据永远为真（比如阈值设成了永远达不到的值）
+        #   live       两者都有   <- 只有这种检查在携带信息
+        if d["bad"] == 0:
+            kind = "silent"
+        elif d["bad"] == d["runs"]:
+            kind = "stuck"
+        else:
+            kind = "live"
+        out.append({"check": d["name"], "runs": d["runs"], "bad": d["bad"],
+                    "states": d["states"], "kind": kind})
+    order = {"stuck": 0, "silent": 1, "live": 2}
+    out.sort(key=lambda r: (order[r["kind"]], -r["runs"]))
+    return out
+
+
+def cmd_silent(args) -> int:
+    con = sqlite3.connect(str(DB))
+    try:
+        rows = silent_checks(con, args.min_runs)
+    finally:
+        con.close()
+    if args.json:
+        sys.stdout.buffer.write(json.dumps(rows, ensure_ascii=False).encode("utf-8"))
+        sys.stdout.buffer.write(b"\n")
+        return 0
+    silent = [r for r in rows if r["kind"] == "silent"]
+    stuck = [r for r in rows if r["kind"] == "stuck"]
+    live = [r for r in rows if r["kind"] == "live"]
+    print()
+    print(f"  跑过 >= {args.min_runs} 次的检查：{len(rows)} 项")
+    print(f"    永远 WARN（判据可能永远为真）  {len(stuck)} 项")
+    print(f"    永远 OK  （判据可能写宽/读不到）  {len(silent)} 项")
+    print(f"    两者都有（真的在携带信息）       {len(live)} 项")
+    print()
+    MARKS = {"stuck": "永远WARN", "silent": "永远OK ", "live": "有变化 "}
+    for r in rows:
+        mark = MARKS[r["kind"]]
+        states = " ".join(f"{k}:{v}" for k, v in sorted(r["states"].items()))
+        print(f"  [{mark}] {r['check']:<14} {r['runs']:>3} 次  bad {r['bad']:>2}   {states[:52]}")
+    print()
+    print("  ⚠ 永远 OK 和永远 WARN 是同一个问题的两面：**那一项不携带信息。**")
+    print("     永远 OK    判据写宽了 / 读到的数据源坏了 / 真的永远健康（罕见）")
+    print("     永远 WARN  判据永远为真（阈值设成了永远达不到的值）")
+    print("     两者在报表上都是「稳定」—— 而稳定不等于健康。")
+    print()
+    print("     判据：一项检查在 N 次里状态从不改变，那它就是【没在检查】。")
+    return 0
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="kb-probe")
     p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_probe)
+    p.add_argument("--silent", action="store_true", help="二阶信号：哪些健康检查从来没报过坏")
+    p.add_argument("--min-runs", type=int, default=5)
+    p.set_defaults(fn=None)
     a = p.parse_args(argv)
-    return a.fn(a)
+    return (cmd_silent if a.silent else cmd_probe)(a)
 
 
 if __name__ == "__main__":
