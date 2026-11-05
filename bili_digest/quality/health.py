@@ -191,11 +191,20 @@ def snapshot(full: bool = False) -> dict:
             rows["关键词基线"] = ("WARN", "未记录",
                                   "跑 python -m bili_digest.retrieve.keywords --build")
         else:
+            # 阈值：相对容差，不是绝对相等（2026-11-06 改）。
+            #
+            # 为什么：块一直在长（抓取/切段/重提炼都会加块），差几块是正常状态。
+            # 而「gap == 0」这个判据几乎永远亮黄灯 —— 22 次里 3 次 WARN，
+            # 那会训练人忽略它，然后它就失效了。docs-一阶判据扫描.md ② 早写过这条。
             gap = int(real) - int(base)
-            rows["关键词基线"] = ("OK" if gap == 0 else "WARN",
-                              "基线 %s / 实际 %d" % (base, real),
-                              "" if gap == 0 else
-                              "差 %d 块 · 跑 retrieve.keywords --build" % gap)
+            tol = max(50, int(real) * 0.002)      # 0.2% 或 50 块，取大
+            if abs(gap) <= tol:
+                rows["关键词基线"] = ("OK", "基线 %s / 实际 %d（差 %+d，容差 %d）"
+                                      % (base, real, gap, tol), "")
+            else:
+                rows["关键词基线"] = ("WARN", "基线 %s / 实际 %d" % (base, real),
+                                      "差 %+d 块 > 容差 %d · 跑 retrieve.keywords --build"
+                                      % (gap, tol))
     except Exception as e:
         rows["关键词基线"] = ("WARN", "-", str(e)[:50])
 
