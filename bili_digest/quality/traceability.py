@@ -125,14 +125,23 @@ CLAIM_PROMPT = """你在判断一段「提炼块」里的论断，有多少能�
 
 把提炼块拆成独立的论断（一句话一条），逐条判断它在上面原话里有没有【直接对应的内容】。
 
-每条论断判三档之一：
+每条论断判四档之一：
 
-  verbatim     原话里逐字有这句或几乎逐字有
-  paraphrase   原话讲了同一件事，但措辞不同（包括概括、合并、换个说法）
-  unsupported  原话里找不到对应 —— 包括「同一主题但没讲这件事」
+  verbatim      原话里逐字有这句或几乎逐字有
+  paraphrase    原话讲了同一件事，但措辞不同（包括概括、合并、换个说法）
+  unsupported   原话里找不到对应 —— 包括「同一主题但没讲这件事」
+  inconclusive  **这类论断无法用「原话里有没有」来判断** —— 见下
+
+判 inconclusive 的是这两类：
+
+  否定式论断    「库里没有讲 X 的内容」「没有提到 Y」
+                **它要的证据恰好是「不存在」，所以永远找不到 —— 而它可能是对的。**
+                （kb gaps / kb clues 的产出天生是否定式的）
+  推理步骤      「因此应该选 A」「两者相比 B 更快」
+                那是从多条原话推出来的，不落在任何单条上。
 
 只回答 JSON，不要别的话：
-{{"claims": [{{"text": "论断原文", "verdict": "verbatim"|"paraphrase"|"unsupported", "why": "一句话"}}]}}
+{{"claims": [{{"text": "论断原文", "verdict": "verbatim"|"paraphrase"|"unsupported"|"inconclusive", "why": "一句话"}}]}}
 
 **为什么三档不是两档**（2026-11-05）：
   原来只有 true/false，于是「同一件事换个说法」和「凭空生成」混在一个 0 里。
@@ -214,14 +223,15 @@ def cmd_claims(args) -> int:
             def _v(c):
                 # 兼容老形状（supported: true/false）——否则一次 prompt 改动会让历史不可比
                 v = c.get("verdict")
-                if v in ("verbatim", "paraphrase", "unsupported"):
+                if v in ("verbatim", "paraphrase", "unsupported", "inconclusive"):
                     return v
                 return "verbatim" if c.get("supported") else "unsupported"
-            tally = {"verbatim": 0, "paraphrase": 0, "unsupported": 0}
+            tally = {"verbatim": 0, "paraphrase": 0, "unsupported": 0, "inconclusive": 0}
             for c in claims:
                 tally[_v(c)] += 1
             results.append({"uid": r["item_uid"], "claims": len(claims), **tally,
-                            "unsupported_texts": [c.get("text") for c in claims if _v(c) == "unsupported"][:3]})
+                            "unsupported_texts": [c.get("text") for c in claims if _v(c) == "unsupported"][:3],
+                            "inconclusive_texts": [c.get("text") for c in claims if _v(c) == "inconclusive"][:3]})
     finally:
         con.close()
     if not results:
@@ -231,12 +241,16 @@ def cmd_claims(args) -> int:
     vb = sum(r["verbatim"] for r in results)
     pp = sum(r["paraphrase"] for r in results)
     un = sum(r["unsupported"] for r in results)
+    inc = sum(r["inconclusive"] for r in results)
+    # 分母是「可判的」—— inconclusive 不进分母，否则否定式论断会把税率稀释。
+    judgeable = vb + pp + un
     # 三个数一起报 —— 0.588 那样一个均值会把「改写」和「生成」平均掉。
     out = {"blocks": len(results), "claims_total": tot,
-           "verbatim": vb, "paraphrase": pp, "unsupported": un,
-           "verbatim_ratio": round(vb / tot, 3) if tot else None,
-           "paraphrase_ratio": round(pp / tot, 3) if tot else None,
-           "unsupported_ratio": round(un / tot, 3) if tot else None,
+           "verbatim": vb, "paraphrase": pp, "unsupported": un, "inconclusive": inc,
+           "judgeable": judgeable,
+           "verbatim_ratio": round(vb / judgeable, 3) if judgeable else None,
+           "paraphrase_ratio": round(pp / judgeable, 3) if judgeable else None,
+           "unsupported_ratio": round(un / judgeable, 3) if judgeable else None,
            "rows": results}
     if args.json:
         sys.stdout.buffer.write(_j.dumps(out, ensure_ascii=False).encode("utf-8"))
@@ -247,6 +261,8 @@ def cmd_claims(args) -> int:
     print("  verbatim    %3d  逐字有            %s" % (vb, out["verbatim_ratio"]))
     print("  paraphrase  %3d  同一件事、措辞不同  %s   <- 压缩，税的一种形式" % (pp, out["paraphrase_ratio"]))
     print("  unsupported %3d  找不到对应         %s   <- 生成" % (un, out["unsupported_ratio"]))
+    print("  inconclusive %2d  无法用「有没有」判   （否定式论断 / 推理步骤，不进分母）" % inc)
+    print("  ── 分母是可判的 %d 条，不是全部 %d 条 ──" % (judgeable, tot))
     print()
     for r in results:
         print("  %-26s 论断 %2d · 逐字 %2d · 改写 %2d · 无据 %2d" % (
