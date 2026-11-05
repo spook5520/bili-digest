@@ -167,8 +167,17 @@ def _verbatim_for(con, block_id: int, uid: str) -> str:
     而那正是要判的东西。这里要的是【这条论断所在视频的原话】，范围明确。
     """
     rows = con.execute(
-        "SELECT text FROM content_block WHERE item_uid = ? AND kind = 'subtitle_seg' "
-        "ORDER BY offset_sec, seq LIMIT 120", (uid,)
+        # ⚠ 原来是 `kind = 'subtitle_seg'`，而那让一块 0/8 的视频看起来像「凭空生成」。
+        #
+        #   实测 BV1FoXmBNE2E：它的 key_points 自己标着「（弹幕 05:27）」「（弹幕 05:48）」，
+        #   源文在 danmaku 里（「ykk 倒是有各种各样的拉链…磁吸拉链…」），而我只查了字幕。
+        #   **那不是税，也不是生成，是测量口径。** 而它的症状和生成一模一样。
+        #
+        #   所以取「所有可能承载原话的块」：字幕、弹幕、评论。
+        #   弹幕和评论是观众说的，不是视频说的 —— 但提炼时用了它们，就该按同一口径量。
+        "SELECT text FROM content_block WHERE item_uid = ? "
+        "AND kind IN ('subtitle_seg', 'danmaku', 'comment') "
+        "ORDER BY kind, offset_sec, seq LIMIT 400", (uid,)
     ).fetchall()
     return "\n".join((r[0] or "") for r in rows)[:8000]
 
