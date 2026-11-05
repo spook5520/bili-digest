@@ -597,10 +597,23 @@ def fetch_danmaku(meta: dict, ck: str, verbose: bool = False,
 
     if verbose:
         print(f"      （共 {segs} 段，{'并发' if segs > 4 else '串行'}拉取）")
-    # 同一秒内同文本去重（分段边界可能重叠）
+    # 去重：只处理【分段边界重叠】，不处理「同秒同话多人发」。
+    #
+    #   为什么 key 要带 uid（2026-11-06 TAOCP 审计）：
+    #
+    #     原 key = (t // 1000, text) —— 同一秒 + 同一文本就算重复。
+    #     而那会吃掉「同一秒里不同用户发了同一句话」：
+    #     「666」「前方高能」「这里笑了」这类，一秒内几十人是常态。
+    #
+    #     **而对弹幕来说，重复本身就是热度信号** —— 十条「666」说明那一刻
+    #     好看，一条说明不了。原写法把 10 条压成 1 条，于是
+    #     `highlights` / 弹幕密度 / 时间桶全部偏低。
+    #
+    #   而真正要治的是「分段边界重叠」：同一个 segment_index 因重试被取两次，
+    #   那时 uid 也相同 —— 带上 uid 仍能挡住，且不会误伤。
     seen, dedup = set(), []
     for d in all_dm:
-        key = (d["t"] // 1000, d["text"])
+        key = (d["t"] // 1000, d["text"], d.get("uid") or "")
         if key in seen:
             continue
         seen.add(key)
