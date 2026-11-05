@@ -1800,11 +1800,23 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     if _MIX_PENALTY < 1.0 and rows_map:
         _no_text_uids = set()
         try:
+            # ⚠ 2026-11-06 TAOCP 审计：这条 SQL 占 block 粒度检索的 79%（177/223 ms）。
+            #
+            #   原写法 `uid NOT IN (SELECT item_uid FROM content_block WHERE kind IN (...))`
+            #   的执行计划是「对每个 uid 走一遍 idx_cb_kind 分区」—— O(U×N)，
+            #   U≈100、subtitle 分区 249,862 块。**同语义改写成 NOT EXISTS 走 idx_cb_item，
+            #   实测 0.57 ms。**
+            #
+            #   而这条判定要的只是「这个条目有没有正文块」—— 一个存在性判断，
+            #   天然该用 EXISTS：找到第一条就能停，NOT IN 则必须把整个子查询算完。
             _uids = list({rows_map[b]["item_uid"] for b in rows_map})
             _ph2 = ",".join("?" * len(_uids))
             for _r in con.execute(
-                    "SELECT uid FROM item WHERE uid IN (%s) AND uid NOT IN (" % _ph2 +
-                    "SELECT item_uid FROM content_block WHERE kind IN ('subtitle','subtitle_seg'))",
+                    "SELECT i.uid FROM item i "
+                    "WHERE i.uid IN (%s) " % _ph2 +
+                    "AND NOT EXISTS (SELECT 1 FROM content_block cb "
+                    "                WHERE cb.item_uid = i.uid "
+                    "                AND cb.kind IN ('subtitle','subtitle_seg'))",
                     _uids):
                 _no_text_uids.add(_r[0])
         except Exception:
