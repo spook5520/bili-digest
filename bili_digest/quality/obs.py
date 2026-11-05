@@ -95,7 +95,20 @@ def _verdict_snapshot(con, question: str, hits) -> tuple:
 
 def log_query(con, question: str, *, mode: str = None, granularity: str = None,
               n_hits: int = 0, top_uid: str = None, ms: float = 0.0,
-              filt: dict = None, hits: list = None, commit: bool = True):
+              filt: dict = None, hits: list = None, commit: bool = True,
+              actor: str = 'unknown'):
+    """`actor` 是【谁调用的】—— CLI 传 `human`，MCP 传 `agent`。
+
+    为什么直到 2026-11-05 才加（而列一直在三年前就有）：
+
+      `query_log.actor` 是这张表建的时候就有的列，而**代码里从来没写过它** ——
+      于是 108 条 `hybrid` 记录的 actor 全是表的默认值 `unknown`，
+      而「unknown」和「没人传」看起来一样。
+
+      后果很具体：我一度据「hybrid 246 次 vs ask 47 次」推断「实际用途是引用」，
+      而那条推断要成立，必须先分清那 246 次里多少是人敲的。
+      **没有 actor，那条推断只能停在「调用次数」，不能升格成「用途」。**
+    """
     """记一次检索
 
     失败不抛异常 —— 观测不该成为主流程的失败点（这是观测的常见反模式：
@@ -142,10 +155,10 @@ def log_query(con, question: str, *, mode: str = None, granularity: str = None,
         _hc, _gap = _verdict_snapshot(con, question, hits)
         con.execute(
             "INSERT INTO query_log(ts,question,mode,granularity,n_hits,top_uid,ms,filt,"
-            "hits_json,has_content,gap_types) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "hits_json,has_content,gap_types,actor) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (now_sec(), question, mode, granularity, n_hits, top_uid,
              round(ms, 1), json.dumps(filt, ensure_ascii=False) if filt else None,
-             compact, _hc, _gap))
+             compact, _hc, _gap, actor))
         qid = con.execute("SELECT last_insert_rowid()").fetchone()[0]
         if commit:
             con.commit()

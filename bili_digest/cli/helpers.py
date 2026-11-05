@@ -63,6 +63,7 @@ def _log_search(con, a, hits, mode, gran, t0, top_uid=None):
             mode=mode, granularity=gran, n_hits=len(hits),
             top_uid=top_uid, ms=(_t.time() - t0) * 1000.0,
             hits=hits,          # 连命中一起存 —— `kb.py pick N` 要按用户看到的第 N 条记
+            actor="human",       # CLI 是人在敲（而脚本调它时也该显式改这个值）
             filt={"since": getattr(a, "since", None),
                   "until": getattr(a, "until", None),
                   "uid": getattr(a, "uid", None),

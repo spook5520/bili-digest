@@ -594,7 +594,7 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
         #   mode="ask" 是新值 —— 这样以后能把「问答」与「检索」分开看。
         try:
             from bili_digest.quality import obs as _obs
-            _obs.log_query(con, question, mode="ask", granularity="ask",
+            _obs.log_query(con, question, mode="ask", granularity="ask", actor="agent",
                            n_hits=len(hits or []),
                            top_uid=((hits or [{}])[0].get("item_uid")),
                            hits=hits)
