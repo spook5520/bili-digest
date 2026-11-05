@@ -375,6 +375,21 @@ def main() -> int:
                          "不现实 —— 那正是「预测主动」没闭环的地方：能给建议，不能给队列"))
     p.set_defaults(fn=cmd_clues)
 
+    p = sub.add_parser("purge",
+                       help="按 UP 或 BV 彻底清除条目（本地 + 可选 B站取消收藏，默认 dry）")
+    p.add_argument("--up", default="", help="按 UP 名精确匹配")
+    p.add_argument("--bv", default="", help="按单个 BV 号")
+    p.add_argument("--apply", action="store_true",
+                   help="真删本地（DB 6 张表 + 笔记文件）；不加只报数")
+    p.add_argument("--remote", action="store_true",
+                   help="同时取消 B站收藏（需 --apply 与 --media-id）")
+    p.add_argument("--media-id", default="",
+                   help="收藏夹 id；默认收藏夹通常是 3177807922")
+    from bili_digest.quality.purge import run as _purge_run
+    p.add_argument("--db", default="knowledge.db")
+    p.add_argument("--vault", default="_vault")
+    p.set_defaults(fn=_purge_run)
+
     p = sub.add_parser("gate",
                        help="认识论晋升门：validated / provisional / reject（默认只读）")
     p.add_argument("--tier", default="knowledge", help="看哪个档（默认 knowledge）")
