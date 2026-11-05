@@ -1,6 +1,19 @@
 # Mapping Luhmann's Brain
 
-**The first complete network map of Niklas Luhmann's 73,715-card Zettelkasten.**
+**The first complete network map of Niklas Luhmann's Zettelkasten.**
+
+> **口径**（下面每个数都带着它——否则半年后读到 18%，分不清那是「当时」的 18% 还是「这个库」的 18%）：
+>
+> | 数 | 口径 |
+> |:---|:---|
+> | 73,715 卡 | @2026-11-05 · Bielefeld 开放 API 全量拉取 |
+> | 18% 孤立（12,287） | 连接数 = 0 的卡 · 同上 |
+> | 0.25 引用/卡 | **出边**均值，不看入边 · 同上 |
+> | 2.7% 双向 | 双向边 / 所有边 · 同上 |
+>
+> 而这份材料在本项目里的用途只有一个：**「每个笔记都要互相关联」是神话** ——
+> 一个跑了 40 年、被人当作卡片盒典范的系统，交叉引用密度是 0.25/卡，
+> 而 18% 的卡完全孤立。本库现在的数是 1.55/卡、17.4% 孤立。
 
 ![Luhmann's Brain — Network Visualization](docs/og-image.png)
 
@@ -18,7 +31,7 @@ Niklas Luhmann (1927–1998) built the most famous knowledge system in history: 
 
 In 70 years of Luhmann scholarship, nobody analysed the cross-references as a network graph. This project does that:
 
-- **73,715 cards** downloaded via Bielefeld's open API
+- **73,715 cards** downloaded via Bielefeld's open API *(as of 2026-11-05)*
 - **18,289 creative cross-references** (Fernverweise) mapped
 - **504 bidirectional links** identified — where Luhmann talked back to his own system
 - **43,222 cards** with searchable text (2.4 million words)
@@ -28,7 +41,7 @@ In 70 years of Luhmann scholarship, nobody analysed the cross-references as a ne
 
 - The most-referenced card isn't about systems theory — it's about "Identifikation / Funktionalisierung"
 - 7 of the top 10 hubs are in ZK I (1950s). His early thinking is the foundation, not the late work
-- 18% of all cards (12,287) are completely isolated. Functionally dead
+- 18% of all cards (12,287) are completely isolated *(degree = 0, out-edges only)*. Functionally dead
 - Only 2.7% of cross-references are bidirectional. True dialogue is rare
 - "Geheimhaltung" (secrecy) is the most-indexed keyword — a hidden obsession
 
