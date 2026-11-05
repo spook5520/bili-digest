@@ -411,6 +411,26 @@ def select_evidence(con, uid: str, sub_samples: int = 12,
     # 判据：真正的「内容块」（非 meta）少于 3 条。宁可不出摘要，
     # 也不要为一条只有标题的条目花一次 LLM 调用、并写下一段编造的内容。
     n_content = sum(1 for _, k, _, _ in picked if k != "meta")
+
+    # ★ 字幕可疑时，按【字幕】而不是按「所有内容块」判充分性（2026-11-05）。
+    #
+    #   实测 BV1GzcqzLEnV：字幕是「手办开箱、69 元」（完全无关的错配字幕），
+    #   而 comment 有 43 条（mpu6050、轨迹球）。于是 n_content = 43+74+2 = 119，
+    #   **门禁通过了** —— 而那条视频的正确结果不是「提炼质量差」，是【没有提炼】。
+    #
+    #   模型手里有三份对不上的东西（错的字幕、对的标题、对的评论），
+    #   它选了凑：产出五条 key_points，其中两条是「新车被丈母娘请神婆做法」这种，
+    #   还给了不存在的编号 220173。**评论再多也补不出视频内容。**
+    #
+    #   所以：字幕可疑 + 自己的字幕块太少 → 不提炼。评论不是内容，是反应。
+    n_own_sub = sum(1 for _, k, _, _ in picked if k in ("subtitle_seg", "subtitle"))
+    if sus["suspect"] and n_own_sub < MIN_OWN_SUBTITLE:
+        return {"header": "\n".join(header_parts), "blocks": [],
+                "used_ids": [],
+                "insufficient": True,
+                "reason": (f"字幕可疑（{sus['reason']}）且自有字幕仅 {n_own_sub} 条 —— "
+                           f"评论/弹幕再多也补不出视频内容，不提炼")}
+
     if n_content < 3:
         return {"header": "\n".join(header_parts), "blocks": [],
                 "used_ids": [],
@@ -543,6 +563,9 @@ MIN_GROWTH_BLOCKS = 20
 #
 # 正确做法：让【素材自己说话】。
 #   prompt 不预设「这是知识」或「这是音乐」，只说明素材有三类及其性质，
+# 字幕可疑时，自己的字幕块少于这个数就不提炼。评论再多不等于视频讲了什么。
+MIN_OWN_SUBTITLE = 5
+
 #   由模型据实际内容决定该提什么 —— 教程素材里自然有要点步骤，
 #   音乐素材里自然有曲目/版本/风格，娱乐素材里自然有梗的来源。
 #   一份逻辑覆盖全部，加新内容类型不需要改代码。
