@@ -226,8 +226,9 @@ def main() -> int:
     say(f"③ 入库 {len(new)} 条")
     from bili_digest.schema import core_schema as cs
     from bili_digest.ingest import refine
-    from bili_digest.adapters.adapters import BilibiliAdapter
-    adapter = BilibiliAdapter()
+    from bili_digest.adapters.adapters import get_adapter
+    # 走注册表（同 ingest_chain / discover）—— 直构会绕过平台分派。
+    adapter = get_adapter("bilibili")
     ok = fail = 0
     for n, (bv, lv) in enumerate(new, 1):
         try:

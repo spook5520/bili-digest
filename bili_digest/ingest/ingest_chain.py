@@ -54,7 +54,10 @@ def ingest(bv_list: list, tag: str, tag_kind: str, cooldown: int,
     from bili_digest.adapters.adapters import BilibiliAdapter
     from bili_digest.schema.core_schema import connect
 
-    adapter = BilibiliAdapter()
+    # 走注册表而不是直构 —— 同文件 discover.py 已是正确写法，这里是遗漏。
+    # 直构 BilibiliAdapter 会绕过 get_adapter 的平台分派，将来接第二个平台时静默拿错。
+    from bili_digest.adapters.adapters import get_adapter
+    adapter = get_adapter("bilibili")
     con = connect(DB)
     con.row_factory = __import__("sqlite3").Row
     ok = fail = skipped = 0

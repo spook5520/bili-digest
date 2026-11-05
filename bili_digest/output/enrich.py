@@ -72,8 +72,8 @@ def ensure_meta(con, item_uid, timeout: float = 15.0) -> dict:
     if cur.get("cid") and cur.get("tname"):
         return cur
     try:
-        from bili_digest.adapters.adapters import BilibiliAdapter
-        ad = BilibiliAdapter()
+        from bili_digest.adapters.adapters import get_adapter
+        ad = get_adapter("bilibili")     # 走注册表，不直构（同 discover / pursue）
         meta = ad.fetch_item(row["item_id"]) or {}
         ex = meta.get("extras") or {}
         add = {k: ex[k] for k in ("aid", "cid", "tname", "tname_v2", "desc", "view")
