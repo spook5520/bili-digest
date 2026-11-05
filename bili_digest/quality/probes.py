@@ -46,11 +46,25 @@ def _has(con, table: str) -> bool:
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
 
 
-def _count(con, sql: str, args=()) -> int:
+def _count(con, sql: str, args=()):
+    """数行。**失败返回 None，不是 0。**
+
+    OneUptime 那篇讲 Prometheus 的文章有这一句，它正好打在这里：
+
+      > A numeric zero inserted by a query fallback does not supply that evidence.
+      > Define the state of the observation before displaying the business value.
+
+    而「健康零」需要两个证据：**② instrumentation 在跑（这张表真的能查），
+    ② 有足够的历史算速率。** 一个被 except 吞掉、返回 0 的查询，两样都不给 ——
+    而它在界面上看起来和「确实是零」一模一样。
+
+    所以失败返回 None，由调用方报 `unknown`：**观测失败本身就是一种状态。**
+    """
     try:
-        return con.execute(sql, args).fetchone()[0] or 0
+        row = con.execute(sql, args).fetchone()
+        return (row[0] or 0) if row else 0
     except Exception:
-        return 0
+        return None
 
 
 def _span(con, sql: str) -> float:
@@ -69,6 +83,12 @@ def probe(con) -> list[dict]:
     out = []
 
     def add(name, serves, n, span, state, note=""):
+        if n is None:
+            # 查询失败 —— 那不是零，是「不知道」
+            out.append({"mechanism": name, "serves": serves, "count": None,
+                        "span_days": None, "rate_per_day": None,
+                        "state": "unknown", "note": note or "查询失败 —— 观测不到，不是零"})
+            return
         rate = (n / span) if span else None
         out.append({"mechanism": name, "serves": serves, "count": n,
                     "span_days": round(span, 1), "rate_per_day": (round(rate, 3) if rate is not None else None),
@@ -127,14 +147,16 @@ def cmd_probe(args) -> int:
         sys.stdout.buffer.write(json.dumps(rows, ensure_ascii=False).encode("utf-8"))
         sys.stdout.buffer.write(b"\n")
         return 0
-    MARKS = {"live": "✓ 在用", "unused": "· 从未被使用", "not-yet": "○ 还没有", "absent": "? 未安装"}
+    MARKS = {"live": "✓ 在用", "unused": "· 从未被使用", "not-yet": "○ 还没有",
+             "absent": "? 未安装", "unknown": "⚠ 观测不到"}
     print()
     print("  ── 机制存活 ──────────────────────────────────────")
     print()
     for r in rows:
         rate = f"{r['rate_per_day']}/天" if r["rate_per_day"] is not None else "—"
         span = f"跨 {r['span_days']} 天" if r["span_days"] else "无跨度"
-        print(f"  [{MARKS[r['state']]:<12}] {r['mechanism']:<20} {r['count']:>5} 次 · {rate:>8} · {span}")
+        cnt = f"{r['count']:>5}" if r["count"] is not None else "    ?"
+        print(f"  [{MARKS[r['state']]:<12}] {r['mechanism']:<20} {cnt} 次 · {rate:>8} · {span}")
         if r["note"]:
             print(f"                  {r['note']}")
     print()
