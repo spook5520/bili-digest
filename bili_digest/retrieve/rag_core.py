@@ -1588,7 +1588,19 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
         #     n=80 fragment_derived。**这不是 Recall Trap** —— 那种是「一个升一个崩」
         #     （小类目直查那次 CP@10 从 0.9060 掉到 0.2599）。这次两个都升、方差还小，
         #     是真正的改进。设 KB_KIND_PRE_WEIGHT=0 可回到旧行为。
-        _pre_w = float(_os.environ.get("KB_KIND_PRE_WEIGHT", "1.0"))
+        # ⚠ 默认 0.0，不是 1.0（2026-11-06 TAOCP 审计：KIND_WEIGHT 被应用两次）。
+        #
+        #   这条路在融合【前】把 kind 权重插进 RRF 项，而 :1880 融合【后】
+        #   又乘了一次 `kw = KIND_WEIGHT.get(row["kind"], 1.0)`。
+        #   于是 weights.toml 写 comment=0.85，实际生效 0.7225（0.85²）；
+        #   danmaku=0.45 实际 0.2025（0.45²）—— 实测 26 个 comment 块的
+        #   分数比值中位正是 0.7225。
+        #
+        #   而下面 :1609 那句注释写的正是「避免叠成 0.85*0.85 把评论压死」——
+        #   那道防线在默认 1.0 下从未生效。改成 0.0 之后它才成立。
+        #
+        #   要复现旧行为（双乘）就把环境变量设回 1.0。
+        _pre_w = float(_os.environ.get("KB_KIND_PRE_WEIGHT", "0.0"))
         _kmap = {}
         if _pre_w > 0:
             _allb = list(set(list(vec_ids) + list(fts_ids)))
