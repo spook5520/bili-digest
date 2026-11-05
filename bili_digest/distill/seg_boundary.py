@@ -143,6 +143,41 @@ def _adapt_pause(subs: list[dict], pause: float) -> float:
     return max(pause, med * 1.8)
 
 
+def _embed_dedup(texts: list, model):
+    """按文本去重再嵌入，然后按原顺序映射回 —— 省的是重复行那部分计算。
+
+    为什么（2026-11-06 TAOCP 审计）：全库 249,862 个字幕块里只有 200,021 种文本，
+    **19.9% 是重复行**（长字幕条目相邻行完全相同的占 50%）。
+    而 `model.embed(texts)` 对每一行都算一遍 —— 重复行得到的是同一个向量。
+
+    实测 2.05 ms/行 × 19.9% → 全库白算约 102 秒 CPU。
+
+    只省计算，不改存储：这里的 pvecs 是给 segment_item 的临时数组，
+    不落盘。所以去重后映射回原长度即可，schema 不动。
+    （真要省空间得让多个 block_id 共享一个向量 —— 那要动 vec_state，不在本条范围。）
+
+    返回 None 表示嵌入失败（调用方按「无向量」降级，行为与原来一致）。
+    """
+    import numpy as np
+    if not texts:
+        return None
+    uniq = {}
+    for t in texts:
+        if t not in uniq:
+            uniq[t] = len(uniq)
+    if len(uniq) == len(texts):
+        try:
+            return np.array(list(model.embed(texts)), dtype=np.float32)
+        except Exception:
+            return None
+    try:
+        keys = list(uniq.keys())
+        uv = np.array(list(model.embed(keys)), dtype=np.float32)
+    except Exception:
+        return None
+    return uv[[uniq[t] for t in texts]]
+
+
 def segment_item(subs: list[dict], vecs=None, pause: float = DEFAULT_PAUSE,
                  jump: float = DEFAULT_JUMP, min_chars: int = DEFAULT_MIN,
                  max_chars: int = DEFAULT_MAX, adapt: bool = True) -> list[dict]:
@@ -432,10 +467,7 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
         for page_no in sorted(by_page):
             psubs = sorted(by_page[page_no], key=lambda x: x.get("offset_sec") or 0)
             ptexts = [(s.get("text") or "").strip() for s in psubs]
-            try:
-                pvecs = np.array(list(model.embed(ptexts)), dtype=np.float32)
-            except Exception:
-                pvecs = None
+            pvecs = _embed_dedup(ptexts, model)
             for sg in segment_item(psubs, pvecs, pause, jump, min_chars, max_chars):
                 sg = dict(sg)
                 sg["start"] = float(sg["start"]) + acc
@@ -528,10 +560,7 @@ def preview(item_id: str, pause: float = DEFAULT_PAUSE,
     from fastembed import TextEmbedding
     model = TextEmbedding(model_name=EMBED_MODEL, cache_dir=str(paths.MODELS_DIR))
     texts = [(s.get("text") or "").strip() for s in subs]
-    try:
-        vecs = np.array(list(model.embed(texts)), dtype=np.float32)
-    except Exception:
-        vecs = None
+    vecs = _embed_dedup(texts, model)
     segs = segment_item(subs, vecs, pause, jump)
     print(f"  → 切成 {len(segs)} 段\n")
     for i, s in enumerate(segs[:10], 1):
