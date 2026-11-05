@@ -544,6 +544,30 @@ def cmd_index(a) -> None:
         r = rc.index_chunks(con, vi, rebuild=True, verbose=True)
         print(f"  重建完成：库 {n_cb} 块 → 索引 {vi.size} 条"
               f"（回收孤儿 {max(0, n_cb - vi.size) if vi.size else '?'}）")
+
+        # ★ rebuild 同时清 FTS 里【出池】的行（2026-11-05 加）。
+        #
+        #   实测踩到：`--rebuild` 只重建向量，不动 block_fts ——
+        #   于是 rebuild 之后向量索引 237,113 而 FTS 还是 485,344，
+        #   差额正是 248,231 条 subtitle。check_index 因此永远报 ✗ 不一致。
+        #   而那会让「真的漏了」和「本来就该出池」看起来一样。
+        #
+        #   清理本身很便宜（删行，2.7 秒），和 28 分钟的全量编码比可以忽略。
+        try:
+            from bili_digest.retrieve import rag_core as _rg
+            _ex = sorted(set(getattr(_rg, "_EXCLUDED", set())) or {"subtitle"})
+            if _ex:
+                _ph = ",".join("?" * len(_ex))
+                _n = con.execute(
+                    "DELETE FROM block_fts WHERE rowid IN "
+                    "(SELECT id FROM content_block WHERE kind IN (%s))" % _ph,
+                    _ex).rowcount
+                con.commit()
+                _fts = con.execute("SELECT COUNT(*) FROM block_fts").fetchone()[0]
+                print(f"  FTS 同步清理出池行：删 {_n} 条（{'/'.join(_ex)}）"
+                      f"→ FTS {_fts} 条")
+        except Exception as _e:
+            print(f"  [!] FTS 清理跳过：{type(_e).__name__}: {_e}")
         con.close()
         return
     vi = rc.VectorIndex(a.vec, dtype=a.dtype)
