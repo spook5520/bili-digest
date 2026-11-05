@@ -481,7 +481,12 @@ python -m bili_digest.quality.kb_cov --library    # 覆盖率分级
 |:---|:---|:---|
 | **笔记之间真实的相似关系** | `-path:"_主题" -path:_全部标签` | 只含笔记-笔记边，2 跳很小（少了后一项会把那个超级节点放进来） |
 | **主题骨架** | `path:_主题` | 只含 MOC，边数 = 相关主题条数 |
-| 全局（默认） | 空 | **只当健康检查，不要拿它读结构** |
+| 全局 | 空 | **只当健康检查，不要拿它读结构** |
+
+> **`graph_config.py` 写的配置不一定是 vault 里正在用的。** 实测当前 `_vault/.obsidian/graph.json`
+> 的 `search` 是 `path:Bվ`（**「站」被写成了乱码**），`repelStrength=20`/`centerStrength=0`/`scale=0.020`，
+> 而 `graph_config.py` 会写三档筛选式。**所以上面那三个式子在这个 vault 里一个都没在用** ——
+> 要用就在 Graph 的 Search 框里手敲，或者重跑 `graph_config`。
 
 **导航用局部图谱**（命令面板 → `Open local graph`），不是全局图。
 全局图里有几个巨型 MOC 会把不相干的笔记连成一片 —— 2 跳指数扩张，
