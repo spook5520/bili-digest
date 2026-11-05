@@ -112,15 +112,125 @@ def cmd_measure(args) -> int:
     return 0
 
 
+
+# ── 论断级指标（下面的层） ────────────────────────────────
+
+CLAIM_PROMPT = """你在判断一段「提炼块」里的论断，有多少能在给定的「原话」里找到支持。
+
+原话（视频字幕原文，按时间顺序）：
+{verbatim}
+
+提炼块（从上面这些原话里提炼出来的）：
+{claim}
+
+把提炼块拆成独立的论断（一句话一条），逐条判断它在上面原话里有没有【直接对应的内容】。
+
+只回答 JSON，不要别的话：
+{{"claims": [{{"text": "论断原文", "supported": true|false, "why": "一句话"}}]}}
+
+判 supported 的标准很严：原话里必须有讲同一件事的内容。
+「同一主题但没说这件事」算 false —— 那是税，不是压缩。
+"""
+
+
+def _llm(prompt: str) -> dict:
+    """一次 LLM 调用，返回解析后的 JSON。失败返回空 dict（不抛 —— 观测不得成为失败点）。"""
+    import json as _j
+    try:
+        from bili_digest.distill.extract import _load_env_file
+        env = _load_env_file()
+        import os
+        base = os.environ.get("KB_LLM_BASE") or env.get("KB_LLM_BASE") or "https://api.deepseek.com/v1"
+        model = os.environ.get("KB_LLM_MODEL") or env.get("KB_LLM_MODEL") or "deepseek-chat"
+        apikey = os.environ.get("KB_LLM_KEY") or env.get("KB_LLM_KEY") or ""
+        if not apikey:
+            return {}
+        import urllib.request
+        body = _j.dumps({"model": model, "temperature": 0,
+                         "messages": [{"role": "user", "content": prompt}]}).encode()
+        req = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=body,
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": "Bearer " + apikey})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            data = _j.loads(r.read().decode("utf-8"))
+        text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+        start, end = text.find("{"), text.rfind("}")
+        return _j.loads(text[start:end + 1]) if start >= 0 and end > start else {}
+    except Exception:
+        return {}
+
+
+def _verbatim_for(con, block_id: int, uid: str) -> str:
+    """取同一 item 的原话段落 —— 直接查 subtitle_seg，不绕 kb expand。
+
+    为什么不用 kb expand：它的返回可能落到「同主题但不是这条论断的出处」的段落上，
+    而那正是要判的东西。这里要的是【这条论断所在视频的原话】，范围明确。
+    """
+    rows = con.execute(
+        "SELECT text FROM content_block WHERE item_uid = ? AND kind = 'subtitle_seg' "
+        "ORDER BY offset_sec, seq LIMIT 120", (uid,)
+    ).fetchall()
+    return "\n".join((r[0] or "") for r in rows)[:8000]
+
+
+def cmd_claims(args) -> int:
+    import json as _j
+    con = sqlite3.connect(str(DB))
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            "SELECT id, item_uid, text FROM content_block "
+            "WHERE kind IN ('summary', 'key_points', 'insights') "
+            "AND length(text) > 40 ORDER BY RANDOM() LIMIT ?", (args.n,)
+        ).fetchall()
+        results = []
+        for r in rows:
+            verbatim = _verbatim_for(con, r["id"], r["item_uid"])
+            if len(verbatim) < 200:
+                continue          # 没有原话可比 —— 那本身是个信号，但不是这里要测的
+            data = _llm(CLAIM_PROMPT.format(verbatim=verbatim, claim=(r["text"] or "")[:3000]))
+            claims = data.get("claims") or []
+            if not claims:
+                continue
+            supported = sum(1 for c in claims if c.get("supported"))
+            results.append({"uid": r["item_uid"], "claims": len(claims),
+                            "supported": supported, "unsupported": len(claims) - supported,
+                            "unsupported_texts": [c.get("text") for c in claims if not c.get("supported")][:3]})
+    finally:
+        con.close()
+    if not results:
+        print("  没有可测的提炼块（LLM 未配置，或没有足够原话的块）。", file=sys.stderr)
+        return 1
+    tot = sum(r["claims"] for r in results)
+    sup = sum(r["supported"] for r in results)
+    out = {"blocks": len(results), "claims_total": tot, "supported": sup,
+           "unsupported": tot - sup,
+           "claim_support_ratio": round(sup / tot, 3) if tot else None, "rows": results}
+    if args.json:
+        sys.stdout.buffer.write(_j.dumps(out, ensure_ascii=False).encode("utf-8"))
+        sys.stdout.buffer.write(b"\n")
+        return 0
+    print()
+    print("  提炼块 %d 个 · 论断 %d 条" % (len(results), tot))
+    print("  **论断级支持率** %s（%d/%d）" % (out["claim_support_ratio"], sup, tot))
+    print()
+    for r in results:
+        print("  %-28s 论断 %2d · 有据 %2d" % (r["uid"][:28], r["claims"], r["supported"]))
+        for t in r["unsupported_texts"]:
+            print("      无据: %s" % str(t)[:66])
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="kb-traceability")
     p.add_argument("--q", default="", help="单条问句；省略则从 query_log 抽")
     p.add_argument("--n", type=int, default=10)
     p.add_argument("--top-k", type=int, default=8)
     p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_measure)
+    p.add_argument("--claims", action="store_true", help="论断级：提炼块的每条论断能否在原话里找到支持")
+    p.set_defaults(fn=None)
     a = p.parse_args(argv)
-    return a.fn(a)
+    return (cmd_claims if a.claims else cmd_measure)(a)
 
 
 if __name__ == "__main__":
