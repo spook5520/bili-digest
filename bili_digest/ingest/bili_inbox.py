@@ -249,8 +249,16 @@ def fetch_dms(cred: dict, th, only_unread: bool = True) -> list:
         for m in (d2.get("data") or {}).get("messages") or []:
             if str(m.get("sender_uid")) == me:
                 continue                  # 自己发的不处理
+            # msg_type 1 is plain text; 7 is a share card (video, column, live), 2 an image. The share
+            # titles look like message text once flattened, so downstream filters need the raw type.
+            # ★ 带上 timestamp（B站给的是【秒】，统一成毫秒）。
+            #   不带的话，下游每条 Trigger 的 at 只能取「发现它的那一刻」——
+            #   面板排序、时序统计、Chain of Recall 全都建立在假时间上，
+            #   误差最大一个轮询周期（默认 120 秒）。
             out.append({"msg_id": str(m.get("msg_key")), "kind": "dm",
-                        "talker": str(talker), "text": dm_text(m)})
+                        "talker": str(talker), "text": dm_text(m),
+                        "msg_type": m.get("msg_type"),
+                        "ts": int(m.get("timestamp") or 0) * 1000})
     return out
 
 
@@ -281,6 +289,8 @@ def fetch_ats(cred: dict, th) -> list:
             "oid": str(item.get("subject_id") or ""),
             "rpid": rpid,
             "root": root or rpid,
+            # 与私信同一约定：毫秒。@ 通知的 at_time 是秒。
+            "ts": int(it.get("at_time") or 0) * 1000,
         })
     return out
 
