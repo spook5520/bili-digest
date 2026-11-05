@@ -798,6 +798,21 @@ def sync_seasons(cred: dict, con: sqlite3.Connection, mids: list[str],
                 con.commit()
                 if max_per_season and got >= max_per_season:
                     break
+                page += 1
+            # ★ 对账（2026-11-06 TAOCP 审计）：`total` 是接口自己报的条数，
+            #   而 `got` 是我们真拿到的。**两者不等就是丢了** —— 而在此之前
+            #   没有任何地方比过它们。
+            #
+            #   实测踩过两次：Technicu 合集 total=89 只拿到 20（正好一页），
+            #   默认收藏夹 1076 条只进 983（缺 93）。两次都被 `if not arch: break`
+            #   当成「没更多了」。
+            #
+            #   现在 `list_season_archives` 出错会抛（不会返回空），所以剩下的
+            #   可能只有「接口 total 与 archives 不一致」这一种 —— 而那种要让人看见。
+            if total and not max_per_season and got < total:
+                print(f"  [!] 合集 {meta.get('name') or sid}: total={total} 实际 {got} "
+                      f"—— 缺 {total - got} 条（可能撞风控或接口页数上限）",
+                      file=__import__("sys").stderr)
                 if len(arch) < 30:
                     break
                 page += 1
