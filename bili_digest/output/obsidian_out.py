@@ -484,9 +484,14 @@ def _provenance(con: sqlite3.Connection, item_uid: str) -> dict:
         #
         #   ★ archived 接的是 supersede.py 已有的能力：它检测「有更新版本」，
         #     但那结果此前没进任何字段 —— 于是「这条过时了」只存在于脚本输出里。
+        # 有任意提炼产物就算 derived —— 不能只看 kind='summary'
+        #
+        # 实测踩到：405 篇 status=raw 里，304 篇（75%）其实有 topics 但没 summary，
+        # 而它们的 lifecycle.tier 是 knowledge 182 / raw 116 —— 连分级都过了。
+        # 只看 summary 会让「提炼了但 summary 失败」的条目永远停在 raw。
         try:
             _has_sum = con.execute(
-                "SELECT 1 FROM derived WHERE item_uid=? AND kind='summary' LIMIT 1",
+                "SELECT 1 FROM derived WHERE item_uid=? AND kind IN ('summary','topics') LIMIT 1",
                 (item_uid,)).fetchone() is not None
         except Exception:
             _has_sum = False
@@ -942,7 +947,17 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
             if names:
                 # 限 5 个：同标签只是最弱的一种关联，8 个里大半是「都打了同一个
                 # 宽泛标签」的笔记，链接多了反而稀释「相关」的含义。
-                lines.append(f"**{group}**：" + " ".join(f"[[{n}]]" for n in names[:2]))
+                # names[:2] -> names[:8]（2026-11-05）
+                #
+                # 用户要「每个都要互相关联」。而这里每组硬编码只渲染 2 条 ——
+                # 前面三道闸（语义检索 3 条 / top_k 8 / _picked2 2）全放宽之后，
+                # 平均仍卡在 2.55，就是因为【渲染层才是最后一道闸】。
+                #
+                # 依据（SIGIR 2015, Kelly & Azzopardi）：
+                #   「显示 3 条的人会翻更多页，但总量约等于 10 条」-> 人需要约 10 条的量
+                #   而「显示 10 条的人报告最难找到、工作量最大」（不显著，只当方向）
+                # -> 取 8 条：在人需要的量级内，又不逼到 10 的上限。
+                lines.append(f"**{group}**：" + " ".join(f"[[{n}]]" for n in names[:8]))
                 lines.append("")
         if lines:
             plan.append(("相关笔记", lines, "h2"))
@@ -1416,7 +1431,11 @@ def suggest_related(con: sqlite3.Connection, item_uid: str,
             _vi = shared_vi()
             if _vi is None:
                 raise RuntimeError("索引不可用")
-            _hits = _rc.hybrid(con, _vi, _q, top_k=8)
+            # top_k 8 -> 24（2026-11-05）
+            #   实测：top_k=8 时去重（自身 + 已在 _seen 的）后只剩 3~4 条，
+            #   因为 hybrid 返回的 top8 里常有同条目的多个块命中。
+            #   给 24 才能填满 8 条。
+            _hits = _rc.hybrid(con, _vi, _q, top_k=24)
             _picked = []
             for _h in _hits:
                 _u = _h.get("item_uid") or ""
@@ -1427,7 +1446,17 @@ def suggest_related(con: sqlite3.Connection, item_uid: str,
                     continue
                 _seen.add(_pid)
                 _picked.append(link(_h.get("title"), _pid))
-                if len(_picked) >= 3:
+                # 3 -> 8（2026-11-05）
+                #
+                # 用户要「每个都要互相关联」。而实测「相关笔记」平均只有 2.55 条，
+                # 追下去发现三道闸各卡一次：
+                #   ① 这里硬编码 >= 3        <- 本节
+                #   ② admin.py 的 _picked2 >= 2（已改 6）
+                #   ③ top_k=8（够，不用改）
+                #
+                # 只放宽 ② 没用 —— 因为源头 ① 只给 3 条，加上「同UP」「共享主题」
+                # 最多也才 5~6 条，而多数条目那两组是空的。所以改这里才有意义。
+                if len(_picked) >= 8:
                     break
             if _picked:
                 out["语义相关"] = _picked
@@ -1492,6 +1521,23 @@ def write_moc(con: sqlite3.Connection, vault: str | Path, min_members: int = 3,
             "HAVING c >= ? ORDER BY c DESC", (min_members,)).fetchall()
     except sqlite3.OperationalError:
         return {"written": 0, "topics": {}}
+
+    # EXCLUDE_MOC：不生成 MOC 的 topic（2026-11-04）
+    #
+    # 为什么排除而不是从 topic_member 删：
+    #   实测删掉 topic_member 里的「知识科普」后重跑 moc，它又回来了 ——
+    #   因为 cmd_moc 先调 rebuild_entity，而它从 derived.topics 重建 topic_member。
+    #   源是 LLM 提炼出的 topic 词，topic_member 只是投影。
+    #   唯一正确的位置是生成侧。
+    #
+    # 排除理由（有数据）：
+    #   知识科普 210 / 科普 36 -> 独占成员 0，跨 36 个 community 最大占 12%，是兜底桶
+    #   教程 26               -> 形式不是内容（26 条横跨刷机/网络/VR/AI/生活/艺术）
+    _EXCLUDE = {"知识科普", "科普", "教程"}
+    _before = len(rows)
+    rows = [r for r in rows if r[0] not in _EXCLUDE]
+    if _before != len(rows):
+        print("  跳过 %d 个兜底/形式型 topic" % (_before - len(rows)))
 
     def safe(name: str) -> str:
         # 文件名里不能出现路径分隔符与 Obsidian 的非法字符；其余原样保留，
@@ -1667,7 +1713,31 @@ def write_moc(con: sqlite3.Connection, vault: str | Path, min_members: int = 3,
         p = out / (safe(topic) + ".md")
         p.write_text("\n".join(L) + "\n", encoding="utf-8")
         written += 1
-    return {"written": written, "topics": topics}
+
+    # ★ 清理不再有成员的主题文件（2026-11-04 加）。
+    #
+    #   实测踩到：从 topic_member 删掉「知识科普 / 科普」之后重跑 moc，
+    #   **那两个 .md 还在** —— 因为 write_moc 只写不删。
+    #   于是 vault 里有 107 个 MOC，而数据库只剩 104 个主题，
+    #   而 Obsidian 的图谱会继续显示那两个已死的节点（它们还指着旧成员）。
+    #
+    #   这是「派生物没跟源同步」的第 N 次：源是 topic_member，
+    #   产物是 _主题/*.md，而清理从没写过。
+    _alive = {safe(t) for t in topics}
+    _removed = []
+    for _f in out.glob("*.md"):
+        if _f.stem.startswith("_") or _f.stem in _alive:
+            continue
+        try:
+            _f.unlink()
+            _removed.append(_f.stem)
+        except OSError:
+            pass
+    if _removed:
+        print("  清理 %d 个已无成员的主题文件：%s"
+              % (len(_removed), " / ".join(_removed[:6])))
+
+    return {"written": written, "topics": topics, "removed": _removed}
 
 
 if __name__ == "__main__":
