@@ -37,6 +37,7 @@ import json
 import re
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -580,6 +581,23 @@ def _load_api_key() -> tuple[str, str]:
 
 
 def call_llm(prompt: str, timeout: int = 120) -> str:
+    """一次 LLM 调用 —— 带重试，因为它是全流程里最贵也最易失败的一步。
+
+    为什么加重试（2026-11-06 TAOCP 审计）：
+
+      在此之前它是一次裸 `urlopen`。而 `extract_item` 里另外**六个**外部依赖
+      （classify / prompt_hint / sync_derived / index_item / cite_hash / cite_edges）
+      **全部**包了 `try` —— 唯独最贵、最易失败的这个没包。
+      异常直接穿透到 `extract_many` 的 `except Exception: fail += 1`：
+      **一次网络抖动 = 该条目本轮永久失败，且失败原因不可区分。**
+
+    重试策略分三类：
+
+      HTTP 429          限流，必须退避重试（LLM 服务最常见）
+      HTTP 5xx / 连接类  可重试
+      HTTP 4xx（非 429）  立刻抛 —— key 错 / 模型名错，重试无意义
+      Retry-After 头     有就照它等，没有再用指数退避
+    """
     key, info = _load_api_key()
     base, model = info.split("|", 1)
     body = json.dumps({
@@ -592,9 +610,42 @@ def call_llm(prompt: str, timeout: int = 120) -> str:
     req = urllib.request.Request(f"{base}/chat/completions", data=body)
     req.add_header("Content-Type", "application/json")
     req.add_header("Authorization", f"Bearer {key}")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = json.loads(r.read().decode("utf-8"))
-    return data["choices"][0]["message"]["content"]
+
+    _BACKOFF = (2.0, 6.0, 15.0)        # 三次，总最坏等 23 秒（LLM 慢，退避要比 HTTP 长）
+    last_exc = None
+    for _i, _wait in enumerate(_BACKOFF + (None,)):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            try:
+                return data["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError) as e:
+                # 服务回了 200 但结构不对 —— 那是接口变更，重试不会变好
+                raise RuntimeError(
+                    "LLM 响应结构异常（%s）：%s" %
+                    (type(e).__name__, json.dumps(data, ensure_ascii=False)[:200]))
+        except urllib.error.HTTPError as e:
+            last_exc = e
+            retryable = (e.code == 429 or 500 <= e.code < 600)
+            if not retryable or _wait is None:
+                raise
+            # 服务给了 Retry-After 就照它等 —— 比猜的退避准
+            _ra = e.headers.get("Retry-After") if e.headers else None
+            _sleep = float(_ra) if (_ra or "").strip().replace(".", "").isdigit() else _wait
+            if _sleep > 60:            # 太长就别等了，让调用方看见
+                raise
+            time.sleep(_sleep)
+            continue
+        except Exception as e:
+            last_exc = e
+            retryable = isinstance(e, (urllib.error.URLError, TimeoutError, OSError))
+            import socket as _sock
+            if isinstance(getattr(e, "reason", None), _sock.gaierror):
+                retryable = False       # DNS 失败是永久的
+            if not retryable or _wait is None:
+                raise
+            time.sleep(_wait)
+    raise last_exc if last_exc else RuntimeError("call_llm: 不可达")
 
 
 SCORE_KEYS = ("informativeness", "coherence", "credibility", "depth", "usefulness")
