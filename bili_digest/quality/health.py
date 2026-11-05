@@ -498,6 +498,40 @@ def snapshot(full: bool = False) -> dict:
     except Exception as _e:
         rows["表示一致性"] = ("WARN", "-", str(_e)[:40])
 
+    # ★ 检查存活（2026-11-06）—— 二阶信号：一项检查在 N 次里状态从不改变，那它就是【没在检查】。
+    #
+    #   一阶：偏差 -> 动作 -> 再测偏差          「我做的事对不对」
+    #   二阶：偏差【持续】超出范围时，换掉规则    「我的规则对不对」
+    #
+    #   今晚所有「health 说假话」都停在一阶层 —— reported 置真、starting 卡住、
+    #   paused 混两种成因、3 行被当在用 —— 修法永远是「补一个检查」或「把条件写对」。
+    #
+    #   而按 138.4 的规矩：**不重写判据**。这里直接读 job_log 的 GROUP BY，
+    #   不另算一套 —— 这个项目已经五次栽在「同一件事两处各判各的」上。
+    try:
+        _hrows = con.execute(
+            "SELECT step, status, COUNT(*) FROM job_log "
+            "WHERE step LIKE 'health:%' GROUP BY step, status").fetchall()
+        _agg = {}
+        for _step, _status, _n in _hrows:
+            _d = _agg.setdefault(_step, {"runs": 0, "bad": 0})
+            _d["runs"] += _n
+            if (_status or "").lower() not in ("ok", "pass", "✓"):
+                _d["bad"] += _n
+        _silent = [k.split(":", 1)[1] for k, d in _agg.items() if d["runs"] >= 5 and d["bad"] == 0]
+        _stuck = [k.split(":", 1)[1] for k, d in _agg.items() if d["runs"] >= 5 and d["bad"] == d["runs"]]
+        _live = len([k for k, d in _agg.items() if d["runs"] >= 5]) - len(_silent) - len(_stuck)
+        _detail = "永远OK %d · 永远WARN %d · 有变化 %d" % (len(_silent), len(_stuck), _live)
+        if _silent:
+            _detail += "（永远OK: %s）" % "、".join(_silent[:3])
+        if _stuck:
+            _detail += "（永远WARN: %s）" % "、".join(_stuck[:2])
+        # 永远不变的那几项不携带信息 —— 无论红还是绿。
+        rows["检查存活"] = ("OK" if not (_silent or _stuck) else "WARN", _detail,
+                          "永远OK 可能是判据写宽或读不到；永远WARN 可能是判据永远为真")
+    except Exception as _e:
+        rows["检查存活"] = ("WARN", "-", "%s: %s" % (type(_e).__name__, str(_e)[:36]))
+
     con.close()
 
     if full:
