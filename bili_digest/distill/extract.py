@@ -108,7 +108,7 @@ def _remember_cite_hashes(con, uid: str, cites) -> int:
     con.commit()
     return n
 
-def _remember_cite_edges(con, claim_block_id: int, cites, idx2ref) -> int:
+def _remember_cite_edges(con, claim_block_id: int, claim_idx: int | None, cites) -> int:
     """记下「这条例断块引用了哪些证据块」—— 有向边，多对多。
 
     为什么是表而不是 cite_hash 上多一列：
@@ -134,17 +134,22 @@ def _remember_cite_edges(con, claim_block_id: int, cites, idx2ref) -> int:
             ids.append(i)
     if not ids or not claim_block_id:
         return 0
+    # claim_idx 是「块内的第几条」—— key_points 是一个块（220219），正文里有多条论断。
+    # 有了它，边回答「第 3 条要点出自哪些块」，而**检索粒度一个字不动**。
+    #
+    # 拆块也能达到同样目的，但那是改检索的物理形状，为了回答一个索引问题 —— 不值得。
     con.execute("CREATE TABLE IF NOT EXISTS cite_edge ("
                 "claim_block_id INTEGER NOT NULL, "
+                "claim_idx INTEGER, "
                 "evidence_block_id INTEGER NOT NULL, "
                 "created_at INTEGER, "
-                "PRIMARY KEY (claim_block_id, evidence_block_id))")
+                "PRIMARY KEY (claim_block_id, claim_idx, evidence_block_id))")
     from bili_digest.schema.core_schema import now_sec
     n = 0
-    for order, eid in enumerate(ids):
+    for eid in ids:
         try:
-            con.execute("INSERT OR IGNORE INTO cite_edge VALUES(?,?,?)",
-                        (claim_block_id, eid, now_sec()))
+            con.execute("INSERT OR IGNORE INTO cite_edge VALUES(?,?,?,?)",
+                        (claim_block_id, claim_idx, eid, now_sec()))
             n += 1
         except Exception:
             pass
@@ -1209,7 +1214,9 @@ def extract_item(con, uid: str, force: bool = False,
             "SELECT id FROM content_block WHERE item_uid=? AND kind='key_points' "
             "ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
         if _kp:
-            _remember_cite_edges(con, _kp[0], [c for it in insights for c in it.get("cites", [])], None)
+            # 每条 insight 一个 claim_idx —— 它对应块内第几条论断，从 1 起。
+            for _i, _it in enumerate(insights or [], 1):
+                _remember_cite_edges(con, _kp[0], _i, _it.get("cites", []))
     except Exception:
         pass          # 边是增强，不是产出的一部分 —— 记不上不影响这条提炼
 

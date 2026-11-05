@@ -201,21 +201,36 @@ def _show_cite_edges(con, claim_block_id: int) -> None:
       有了 cite_edge，入口变成 claim 的 block_id：伪造还在正文里，
       **但它不再是有用的入口。** 那才是「让它无害」的完整形态。
     """
-    try:
-        rows = con.execute(
-            "SELECT e.evidence_block_id, b.kind, b.offset_sec, substr(b.text, 1, 110) "
-            "FROM cite_edge e LEFT JOIN content_block b ON b.id = e.evidence_block_id "
-            "WHERE e.claim_block_id = ? ORDER BY e.evidence_block_id", (claim_block_id,)).fetchall()
-    except Exception as e:
-        print(f"  cite_edge 不可用：{type(e).__name__} —— 这张表由 derive 写入")
+    # ⚠ 两件事必须分开报，否则它们长得一样：
+    #
+    #   表不存在    OperationalError   —— DDL 从没在这个库上跑过，是 bug
+    #   表存在、零行  空结果 + 说明     —— 旧条目，是预期
+    #
+    #   实测踩过：第一次跑这条命令，我把 OperationalError 说成「旧数据没有边」，
+    #   而那把一个迁移缺口伪装成了历史遗留。**「空」和「坏」不能长得一样。**
+    exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cite_edge'").fetchone()
+    if not exists:
+        print("  [!] cite_edge 表不存在 —— 迁移没跑过（不是「旧数据没有边」）。")
+        print("      这张表由 derive 在写边时 CREATE；跑一次任意条目的 derive 就会建出来。")
+        print(f"      在那之前，用块级入口：kb expand {claim_block_id}")
         return
+    rows = con.execute(
+        "SELECT e.claim_idx, e.evidence_block_id, b.kind, b.offset_sec, substr(b.text, 1, 110) "
+        "FROM cite_edge e LEFT JOIN content_block b ON b.id = e.evidence_block_id "
+        "WHERE e.claim_block_id = ? ORDER BY e.claim_idx IS NULL, e.claim_idx, e.evidence_block_id",
+        (claim_block_id,)).fetchall()
     if not rows:
-        print(f"  块 #{claim_block_id} 没有记录引用边。")
-        print("  （只有 derive 产出的 key_points/insights 块才有；且这功能是 2026-11-05 才加的，")
-        print("   之前的提炼没有边 —— 要补得重跑 derive。）")
+        print(f"  块 #{claim_block_id} 没有引用边 —— 这条提炼在 cite_edge 之前（2026-11-05）。")
+        print("  那不是故障：旧条目没有边，而下次它被重新提炼时会自然长出来。")
+        print(f"  在那之前，用块级入口：kb expand {claim_block_id}")
         return
     print(f"  块 #{claim_block_id} 引用了 {len(rows)} 个证据块：")
-    for bid, kind, off, text in rows:
+    last_idx = object()
+    for cidx, bid, kind, off, text in rows:
+        if cidx != last_idx:
+            last_idx = cidx
+            print(f"  ── 要点 #{cidx if cidx is not None else '?'} ──")
         where = ""
         if off is not None:
             where = "  %d:%02d" % (int(off) // 60, int(off) % 60)
