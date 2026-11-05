@@ -125,6 +125,7 @@ python -m bili_digest.quality.doctor    # 自检，会告诉你还缺什么
 | `.[review]` | 间隔重复排期（fsrs） |
 | `.[tokenizer]` | 换切词引擎，省约 1.1 秒启动（cppjieba） |
 | `.[mcp]` | MCP server（官方 SDK） |
+| `.[asr]` | 本地转写（faster-whisper + yt-dlp）—— 没有字幕的视频靠它 |
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
@@ -154,11 +155,13 @@ python -m bili_digest search "你的问题"
 $ kb search "<你的查询词>"
 
   混合检索 命中 <N> 条（top-k=<K>）
-  语义贴近度 <0.xx> · 其中 <M>/<N> 条来自同一门课 / 同一 UP
+  ↓ 第 <K> 条之后有断层（比值 0.35）        ← 或「· 结果分数齐平（最小相邻比值 0.93）」
 
-  [1] [视频原话 <分:秒>] <命中片段的首句>
+  [1] [视频原话 12:34] <命中片段的首句>
       <下一句，用来判断上下文够不够>
-  [2] [视频原话 <分:秒>] …
+  [2] [观众评论 👍128 某用户] <评论原文>
+      …
+  [3] [AI 摘要] …
       …
 ```
 
