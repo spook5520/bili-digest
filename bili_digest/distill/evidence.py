@@ -124,9 +124,23 @@ def gather(con: sqlite3.Connection, uid: str) -> dict:
     # 改一处就会漂移。现在两边都调 sample_blocks。
     # sample_blocks 的实现要点与实测数据见 core_schema 里的注释。
     if ev["n_danmaku"]:
+        # ★ 带 offset_sec（2026-11-05）。
+        #
+        #   之前只给了 text，于是模型写出的「（弹幕 05:27）」是它自己编的 ——
+        #   实测 BV1FoXmBNE2E：key_points 第一条标「（弹幕 05:27）」，
+        #   而含那个内容的弹幕在 751.7s（12:31）。第二条标「（弹幕 05:48）」
+        #   倒是对上了（348.8s），**而两条的外观完全一样** —— 编号、时间戳、括号都齐。
+        #
+        #   那不是税，也不是口径，是**伪造来源**：
+        #   它会直接摧毁 kb expand 的追回路径 —— 照着 05:27 去找，找不到，
+        #   然后你会以为是弹幕抓取漏了。
+        #
+        #   给了时间戳之后，模型不必猜；而就算它仍写错，那个错也有据可查。
         rows = sample_blocks(con, uid, "danmaku", DANMAKU_SAMPLE,
-                             columns="text")
-        ev["danmaku_text"] = " ".join((r["text"] or "") for r in rows)
+                             columns="text, offset_sec")
+        ev["danmaku_text"] = " ".join(
+            ("[%d:%02d] %s" % ((r["offset_sec"] or 0) // 60, (r["offset_sec"] or 0) % 60, r["text"] or ""))
+            for r in rows)
 
     # 评论样本：高赞优先 —— 这是【不同的策略】（top-N 而非均匀取样），
     # 因为高赞评论更能代表共识。所以不走 sample_blocks。
