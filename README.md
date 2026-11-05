@@ -123,7 +123,7 @@ python -m bili_digest.quality.doctor    # 自检，会告诉你还缺什么
 |:---|:---|
 | `.[login]` | 扫码登录（qrcode） |
 | `.[review]` | 间隔重复排期（fsrs） |
-| `.[tokenizer]` | 换切词引擎，省约 1.1 秒启动（cppjieba） |
+| `.[tokenizer]` | 换切词引擎（cppjieba）：0.28 ms/条 vs jieba 4.6 ms。**不装会退到字符级** —— jieba 0.42.1 在 Python 3.12 上部分崩（`xrange`） |
 | `.[mcp]` | MCP server（官方 SDK） |
 | `.[asr]` | 本地转写（faster-whisper + yt-dlp）—— 没有字幕的视频靠它 |
 

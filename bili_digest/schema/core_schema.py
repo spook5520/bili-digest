@@ -354,8 +354,40 @@ def _tokenizer():
         import cppjieba_py_dat as _m
         return _m
     except ImportError:
+        pass
+    # ★ 回退到 jieba 之前先【实测它能不能用】（2026-11-06）。
+    #
+    #   实测：jieba 0.42.1（2020-01-20 最后一版）在 Python 3.12 上【部分崩】——
+    #   普通中文能切，而含某些字符时走到 `finalseg/__init__.py:43` 的 viterbi，
+    #   那里用了 Python 2 的 `xrange`：
+    #
+    #     NameError: name 'xrange' is not defined
+    #
+    #   而 `requires-python = ">=3.10"` —— 在 3.12 上「未装 [tokenizer] 组」时，
+    #   回退路径就是坏的。**而它从没被发现**，因为本机装了 cppjieba，回退从没执行过。
+    #   这和 _DEFAULT_EXCLUDED / min_sim / actor 列同型：写着一个承诺，没有路径跑到它。
+    #
+    #   所以：先用一个【已知会触发 finalseg】的输入探一下，崩了就退到字符级。
+    #   字符级分词的功能损失是「词粒度变粗」，而 FTS 仍能用（unicode61 会按字切）；
+    #   比整个检索链崩掉好。
+    try:
         import jieba as _m
+        _m.cut("测试")                      # 触发词典加载
+        list(_m.cut("\u4e00\u5fae\u4e0d\u80fd\u5206"))  # 触发 finalseg 路径
         return _m
+    except Exception:
+        class _CharLevel:
+            """兜底：按字切。词粒度变粗，但不会崩。"""
+            @staticmethod
+            def cut(s):
+                for ch in str(s or ""):
+                    if ch.strip():
+                        yield ch
+
+            @staticmethod
+            def lcut(s):
+                return list(_CharLevel.cut(s))
+        return _CharLevel()
 
 
 def has_jieba() -> bool:
