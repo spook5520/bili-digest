@@ -54,8 +54,13 @@ import urllib.request
 from pathlib import Path
 from bili_digest.paths import SHELF_DB as DB_PATH
 
+# 在 import 时改全局输出流是副作用，而且不所有流都有 reconfigure ——
+# 被 redirect_stdout 换成 StringIO（测试）或接进管道时，这里会直接抛。
 if sys.platform == "win32":
-    sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
     try:
         sys.stderr.reconfigure(encoding="utf-8")
     except Exception:

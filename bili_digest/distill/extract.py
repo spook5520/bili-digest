@@ -158,6 +158,22 @@ def _remember_cite_edges(con, claim_block_id: int, claim_idx: int | None, cites)
     return n
 
 
+# 正文里的定位信息：括号内的时刻（05:12）或长编号（220173）。
+# 只认括号内的，因为正文里的数字（「210 条」）是内容本身，不能动。
+_LOCATOR = re.compile(r"[（(][^）)]{0,10}?(?:\d{1,2}:\d{2}|\d{6,}|第\s*\d+\s*[条段]|见\s*第?\s*\d+)[^）)]{0,10}?[）)]")
+
+
+def strip_locators(text) -> str:
+    """去掉 claim/point 正文里手写的定位信息。
+
+    时间和块编号都有唯一的持有者：这块素材的 offset_sec，和 content_block 的 id。
+    模型手写一份，就多出一份会和真值分叉的副本 —— 实测它写过「（证据 220173）」，
+    而 220173 在 content_block 里不存在。所以判据不是「提示词里说清楚」，
+    而是在落库前把这类片段剥掉；提示词也同时改了，两条各自都不完全可靠。
+    """
+    return _LOCATOR.sub("", text or "").strip()
+
+
 def _cites_from(items, idx2ref) -> list:
     """把 LLM 给的 cites 解析成 [{"id":…, "quote":…}]
 
@@ -720,6 +736,9 @@ PROMPT = """你在为一个视频建立可检索的条目。
 要求：
 1. 只依据上面片段，不要编造片段里没有的信息
 2. insights 与 key_points 的每一条都要给 cites：一组 {{"i": 编号, "q": 原文片段}}。
+   **正文（claim）里不要写任何定位信息**——不写「弹幕 05:12」「第 3 条」「证据 220173」这类。
+   时间轴与块编号由渲染层从 cites 拼出；你手写一份，就多出一份会和真值分叉的副本。
+   实测：模型写过「（证据 220173）」，而那个 id 在 content_block 里根本不存在。
    q 必须是【支撑这条结论的那句话本身】，照抄原文、20~60 字 —— 不要写「见第 N 段」
    之类的指路话，也不要整段照搬。依据若在片段的中后部，就抄中后部那句。
    没有依据就不要写这一条。
@@ -1169,7 +1188,7 @@ def extract_item(con, uid: str, force: bool = False,
         if not isinstance(it, dict):
             continue
         cites = _cites_from(it.get("cites"), idx2ref)
-        insights.append({"claim": it.get("claim", ""), "cites": cites})
+        insights.append({"claim": strip_locators(it.get("claim", "")), "cites": cites})
 
     # key_points 同样回查原文。旧数据是字符串数组，这里两种都收 ——
     # 字符串形式的 cite 为空（历史数据无法补，但至少不破坏读取）。
@@ -1177,7 +1196,7 @@ def extract_item(con, uid: str, force: bool = False,
     for kp in (j.get("key_points") or []):
         if isinstance(kp, dict):
             cites = _cites_from(kp.get("cites"), idx2ref)
-            key_points.append({"point": kp.get("point", ""), "cites": cites})
+            key_points.append({"point": strip_locators(kp.get("point", "")), "cites": cites})
         else:
             key_points.append({"point": str(kp), "cites": []})
 

@@ -166,3 +166,12 @@ _*.md
 
 # Obsidian 运行时产物（bookmarks/workspace 等，随使用变化）
 _vault/.obsidian/
+
+# 开发分析文档（不入库、不上传）
+_dev-docs/
+
+# 本机专属：依赖本地装的 superagent（bili-inbox.cmd 调它），不发布
+bili_digest/ingest/inbox_cli.py
+
+test_strip_locators.py
+test_inbox_commands.py
