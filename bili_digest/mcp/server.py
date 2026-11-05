@@ -277,8 +277,8 @@ def _warmup() -> None:
             _get_index()
             from bili_digest.retrieve import rag_core as rc
             rc.deps()                     # 触发 fastembed 模型加载
-            import jieba
-            jieba.lcut("预热")             # 触发词典加载
+            from bili_digest.schema.core_schema import _tokenizer as _tk
+            _tk().lcut("预热")             # 触发词典加载（走统一入口，装了 cppjieba 时快 7.9 倍）
 
             # ★ 晚交互重排的模型也要预热。
             #

@@ -66,8 +66,8 @@ def entities(text: str) -> set:
     # 换成 jieba.cut + 长度 ≥ 2 + 停用词过滤，收回的词对「覆盖比例」这种统计口径
     # 影响有限，而工具从「跑不完」变成「9 秒」。
     try:
-        import jieba
-        for w in jieba.cut(s):
+        from bili_digest.schema.core_schema import _tokenizer as _tk
+        for w in _tk().cut(s):
             w = w.strip()
             # ★ 纯数字要单独挡住：换成 jieba.cut 后，11 位用户 ID / 弹幕 ID
             #   也会被当「词」吐出来（原来的 pseg 词性过滤顺手挡掉了）。

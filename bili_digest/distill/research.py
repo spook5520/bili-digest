@@ -112,8 +112,6 @@ def research(con, topic: str, target: int = DEFAULT_TARGET,
     """
     from bili_digest.distill import synthesize as sy
 
-    import jieba
-
     hits = local_hits(con, topic)
     # ── 「库里到底有没有」的判据 ──
     #

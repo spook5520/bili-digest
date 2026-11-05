@@ -54,12 +54,10 @@ ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
 from bili_digest import paths  # noqa: E402,F401
 
 import json as _json
-import jieba as _jieba
-
-
 def _terms(s):
+    from bili_digest.schema.core_schema import _tokenizer as _tk
     from bili_digest.retrieve import rag_core as rc
-    return set(t for t in _jieba.lcut(str(s or ""))
+    return set(t for t in _tk().lcut(str(s or ""))
                if t.strip() and t not in rc.STOPWORDS and len(t) > 1)
 
 

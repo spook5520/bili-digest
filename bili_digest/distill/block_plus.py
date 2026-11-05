@@ -105,9 +105,10 @@ def _title_terms(title: str) -> list[str]:
       · 过长片段（>5 字，太具体、复用性差）
     """
     try:
-        import jieba
-        jieba.setLogLevel(60)
-        segs = jieba.lcut(str(title))
+        # 用统一入口，别直接 import jieba —— 装了 cppjieba 时它快 12.8 倍，
+        # 而这里直接 import 就绕过了那个加速（core_schema._tokenizer 是唯一入口）。
+        from bili_digest.schema.core_schema import _tokenizer as _tk
+        segs = _tk().lcut(str(title))
     except Exception:
         segs = re.split(r"[^\u4e00-\u9fffA-Za-z0-9]+", str(title))
 

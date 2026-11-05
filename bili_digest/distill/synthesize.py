@@ -130,8 +130,8 @@ def gather(con, tier: str = "knowledge", topic: str = None,
         # 改成：分词后【任一词命中】即算相关（比原来宽，但那是应有的宽度 ——
         # 语义检索能召回的东西，关键词筛选不该把它全部滤掉）。
         try:
-            import jieba
-            toks = [w.strip() for w in jieba.cut(topic) if len(w.strip()) >= 2]
+            from bili_digest.schema.core_schema import _tokenizer as _tk
+            toks = [w.strip() for w in _tk().cut(topic) if len(w.strip()) >= 2]
         except Exception:
             toks = [w for w in topic.split() if len(w) >= 2]
         low_topic = topic.lower()

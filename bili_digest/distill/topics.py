@@ -396,9 +396,8 @@ def _split_for_coherence(term, docs, max_parts: int = 3) -> list:
     """把复合概念拆成语料里确实存在的词（整词命中则原样返回）"""
     if term in docs:
         return [term]
-    import jieba as _jb
-    _jb.setLogLevel(60)
-    parts = [str(w).strip().lower() for w in _jb.cut(str(term))]
+    from bili_digest.schema.core_schema import _tokenizer as _tk
+    parts = [str(w).strip().lower() for w in _tk().cut(str(term))]
     return [w for w in parts if len(w) >= 2 and w in docs][:max_parts]
 
 
