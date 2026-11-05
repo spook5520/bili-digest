@@ -124,8 +124,15 @@ def snapshot(full: bool = False) -> dict:
         rows["金丝雀"] = ("WARN", "-", "%s: %s" % (type(e).__name__, str(e)[:40]))
 
     # ① 索引一致性（复用 check_index 的判断，不重写）
+    #
+    #   ⚠ 结果存起来给 ② 复用（2026-11-06 TAOCP 审计）：
+    #   `ci.check()` 实测 6,009 ms，而 ② 陈旧向量又调了**同一函数**一次 ——
+    #   于是 health 12,493 ms 里 ~12 秒是**同一个 6 秒跑了两遍**。
+    #   而那两次要的字段（consistent / stale）在同一次返回里都有。
+    _ci_r = None
     try:
-        r = ci.check(verbose=False)
+        _ci_r = ci.check(verbose=False)
+        r = _ci_r
         rows["索引一致性"] = (
             "OK" if r["consistent"] else "FAIL",
             "库 %d / 向量 %d / FTS %s" % (r["blocks"], r["vec"], r["fts"]),
@@ -202,7 +209,8 @@ def snapshot(full: bool = False) -> dict:
 
     # ② 陈旧向量（Domino 点名的第一号退化源）
     try:
-        n_stale = len(ci.check(verbose=False).get("stale") or [])
+        # 复用 ① 的结果；① 挂了才自己再跑一次（那时是故障路径，慢也没关系）
+        n_stale = len((_ci_r if _ci_r is not None else ci.check(verbose=False)).get("stale") or [])
         rows["陈旧向量"] = ("OK" if not n_stale else "FAIL",
                         "%d 条文本已变未重编" % n_stale, "")
     except Exception:
