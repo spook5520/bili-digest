@@ -76,6 +76,23 @@ def purge_local(con, uids, vault, bvs, backup=True):
             print("  备份 -> %s" % bak)
     qm = ",".join("?" * len(uids))
     out = {}
+    # ★ 先清 vec_state（2026-11-05）
+    #
+    #   vec_state 是「块 id → 索引记账」的表，而 content_block 是「块」本身。
+    #   删了 content_block 不清 vec_state，就会留下指向已删块的行 ——
+    #   而那正是 test_no_orphan_vecstate_rows 那条 dbt relationships 测试在管的事。
+    #
+    #   我第一次 purge 时漏了这步，测试报「15 条 vec_state 指向已删块」。
+    #   index 命令的「回收孤立向量」只清 usearch 里的向量，不动这张记账表。
+    try:
+        blk = [r[0] for r in con.execute(
+            "SELECT id FROM content_block WHERE item_uid IN (%s)" % qm, uids)]
+        if blk:
+            out["vec_state"] = con.execute(
+                "DELETE FROM vec_state WHERE block_id IN (%s)"
+                % ",".join("?" * len(blk)), blk).rowcount
+    except sqlite3.Error:
+        pass
     for t in _TABLES:
         out[t] = con.execute("DELETE FROM %s WHERE item_uid IN (%s)" % (t, qm), uids).rowcount
     out["item"] = con.execute("DELETE FROM item WHERE uid IN (%s)" % qm, uids).rowcount

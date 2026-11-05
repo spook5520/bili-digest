@@ -537,7 +537,20 @@ kb question --from-log                     # 从查询记录里发现「我反�
 kb harvest                                 # 从已有产出的结构反推：还缺什么
 kb clues                                   # 从内容里提到的 BV 反推：你从没收藏但反复被指向的
 kb selfheal                                # 体检发现的问题 → 生成动作 → 执行 → 复验
+kb purge --up "某个UP名"                    # 按 UP 彻底清除：本地 6 张表 + 笔记 + vec_state 记账
+kb purge --up "某个UP名" --apply            # 真删（先备份 DB）
+kb purge --bv BV1xx --apply --remote --media-id 3177807922   # 连 B站收藏一起取消
 ```
+
+`kb purge` 默认 dry，只报数：会用**「就删这些行」**的形式列出 item / content_block /
+block_fts / vec_state / collection_member / lifecycle / community 各多少行，以及按 BV 号
+匹配到的笔记文件数。**按 BV 匹配文件名而不是按标题**——文件名格式是「标题 (BV号)」，
+拿标题去比永远匹配不到（这个坑踩过一次）。
+
+`--remote` 取消 B站收藏要三段：`bvid` → `x/web-interface/view` 拿 `aid` →
+`x/v3/fav/resource/deal` 传 `rid=aid` + `del_media_ids=<收藏夹 id>`。
+**`rid` 必须是数字 aid，传 BV 返回 `-400 请求错误`**（看起来像「B站不让操作」，
+其实是参数类型错）。
 
 登记的问题会影响抓取顺序（`batch_refine --order value` 优先抓与问题相关的那批），
 抓完再自动对照一遍，告诉你这批里有没有在回答你的问题。
