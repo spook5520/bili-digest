@@ -31,20 +31,21 @@ python -m bili_digest search "我收藏里有哪些视频讲过某个主题"
 
 ## 📖 目录
 
-- [每条摘要都标着它建立在什么之上](#-每条摘要都标着它建立在什么之上)
-- [它解决什么问题](#-它解决什么问题)
-- [安装](#-安装)
-- [快速开始](#-快速开始)
-- [配置](#-配置)
-- [用法](#-用法)
-- [它是怎么工作的](#-它是怎么工作的)
-- [闭环：产出反过来决定抓什么](#-闭环产出反过来决定抓什么)
-- [作为 MCP 服务](#-作为-MCP-服务)
-- [数据来源](#-数据来源)
-- [许可与隐私](#-许可与隐私)
+- [每条摘要都标着它建立在什么之上](#basis)
+- [它解决什么问题](#problem)
+- [安装](#install)
+- [快速开始](#quickstart)
+- [配置](#config)
+- [用法](#usage)
+- [它是怎么工作的](#how)
+- [闭环：产出反过来决定抓什么](#loop)
+- [作为 MCP 服务](#mcp)
+- [数据来源](#sources)
+- [许可与隐私](#license)
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
+<a id="basis"></a>
 ## 🔍 每条摘要都标着它建立在什么之上
 
 这是这个库最该先看的一个字段。同样的 200 字摘要，从**视频原话**提炼的和从**观众评论**
@@ -76,22 +77,23 @@ python -m bili_digest stats --evidence
 <details>
 <summary><b>目录</b></summary>
 
-- [每条摘要都标着它建立在什么之上](#-每条摘要都标着它建立在什么之上)
-- [它解决什么问题](#-它解决什么问题)
-- [安装](#-安装)
-- [快速开始](#-快速开始)
-- [配置](#-配置)
+- [每条摘要都标着它建立在什么之上](#basis)
+- [它解决什么问题](#problem)
+- [安装](#install)
+- [快速开始](#quickstart)
+- [配置](#config)
 - [用法](#-用法) — [检索](#检索) · [抓取](#抓取) · [先重扫 B站 AI 字幕](#先重扫-b站-ai-字幕再考虑-asr) · [提炼](#提炼) · [维护](#维护) · [图谱与浏览](#图谱与浏览) · [导出](#导出)
-- [它是怎么工作的](#-它是怎么工作的)
+- [它是怎么工作的](#how)
 - [闭环](#-闭环产出反过来决定抓什么)
-- [作为 MCP 服务](#作为-mcp-服务)
-- [数据来源](#-数据来源)
-- [许可与隐私](#-许可与隐私)
+- [作为 MCP 服务](#mcp)
+- [数据来源](#sources)
+- [许可与隐私](#license)
 
 </details>
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
+<a id="problem"></a>
 ## 🎯 它解决什么问题
 
 | | 原生收藏夹 | 本工具 |
@@ -105,6 +107,7 @@ python -m bili_digest stats --evidence
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
+<a id="install"></a>
 ## 📦 安装
 
 ```bash
@@ -125,6 +128,7 @@ python -m bili_digest.quality.doctor    # 自检，会告诉你还缺什么
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
+<a id="quickstart"></a>
 ## 🚀 快速开始
 
 ```bash
@@ -188,6 +192,7 @@ $ kb search "<你的查询词>"
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
+<a id="config"></a>
 ## ⚙️ 配置
 
 两项凭据，写进 `.env` 或设为环境变量。
@@ -227,6 +232,7 @@ KB_LLM_KEY=<key>
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
+<a id="usage"></a>
 ## 🔧 用法
 
 ### 命令总览（42 个，按用途分组）
@@ -576,6 +582,7 @@ topic 看的是词，社区看的是「谁和谁共享足够多的边」。
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
+<a id="how"></a>
 ## 🔬 它是怎么工作的
 
 ```
@@ -614,6 +621,7 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
+<a id="loop"></a>
 ## 🔄 闭环：产出反过来决定抓什么
 
 大部分工具是单向的：抓 → 提炼 → 存，存下来的不会再说话。这一层是反过来的那半。
@@ -653,6 +661,7 @@ UP 主动引用的、和观众评论里顺口一提的混在一起 —— 混在
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
+<a id="mcp"></a>
 ## 🔌 作为 MCP 服务
 
 `python -m bili_digest.mcp.server` 让 AI 助手直接查这个库，不用你自己复制粘贴。
@@ -691,6 +700,7 @@ agent 可以先 `kb_search` 找、`kb_expand` 展开前后文、`kb_item` 取整
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
+<a id="sources"></a>
 ## 📊 数据来源
 
 四种 B站来源，统一写进 `shelf.db`，再由 `import_collections` 带进知识库：
@@ -708,6 +718,7 @@ python -m bili_digest.ingest.import_collections               # 以上四种 →
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
+<a id="license"></a>
 ## ⚖️ 许可与隐私
 
 MIT，见 [LICENSE](./LICENSE)。
