@@ -180,10 +180,48 @@ def cmd_expand(a) -> None:
     from bili_digest.retrieve import expand as _expand
     con = db_of(a)
     try:
+        if getattr(a, "claim", False):
+            _show_cite_edges(con, a.block_id)
+            return
         for line in _expand.render(_expand.around(con, a.block_id, a.n)):
             print(line)
     finally:
         con.close()
+
+
+def _show_cite_edges(con, claim_block_id: int) -> None:
+    """列出一条论断块引用了哪些证据块 —— `expand --claim`。
+
+    为什么要这个入口（2026-11-05）：
+
+      `kb_ask` 的答案里看到「mpu6050 传感器」，想知道它出自哪条评论。
+      此前只能靠正文里那个「（弹幕 05:12）」去猜 —— **而时间戳正是可伪造的那个载体**
+      （模型写过不存在的 05:27，也写过不存在的编号 220173）。
+
+      有了 cite_edge，入口变成 claim 的 block_id：伪造还在正文里，
+      **但它不再是有用的入口。** 那才是「让它无害」的完整形态。
+    """
+    try:
+        rows = con.execute(
+            "SELECT e.evidence_block_id, b.kind, b.offset_sec, substr(b.text, 1, 110) "
+            "FROM cite_edge e LEFT JOIN content_block b ON b.id = e.evidence_block_id "
+            "WHERE e.claim_block_id = ? ORDER BY e.evidence_block_id", (claim_block_id,)).fetchall()
+    except Exception as e:
+        print(f"  cite_edge 不可用：{type(e).__name__} —— 这张表由 derive 写入")
+        return
+    if not rows:
+        print(f"  块 #{claim_block_id} 没有记录引用边。")
+        print("  （只有 derive 产出的 key_points/insights 块才有；且这功能是 2026-11-05 才加的，")
+        print("   之前的提炼没有边 —— 要补得重跑 derive。）")
+        return
+    print(f"  块 #{claim_block_id} 引用了 {len(rows)} 个证据块：")
+    for bid, kind, off, text in rows:
+        where = ""
+        if off is not None:
+            where = "  %d:%02d" % (int(off) // 60, int(off) % 60)
+        print(f"    #{bid}  {kind or '?'}{where}")
+        if text:
+            print(f"        {text}")
 
 
 def cmd_browse(a) -> None:

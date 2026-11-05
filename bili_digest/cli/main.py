@@ -190,6 +190,7 @@ def main() -> int:
     p = sub.add_parser("expand", help="展开一个块的上下文（粗索引→细证据）")
     p.add_argument("block_id", type=int, help="content_block.id（见 search --show-id）")
     p.add_argument("--n", type=int, default=2, help="前后各取几块（默认 2）")
+    p.add_argument("--claim", action="store_true", help="不展开上下文，改为列出这条论断引用了哪些证据块（走 cite_edge，不走正文里的时间戳）")
     p.set_defaults(fn=cmd_expand)
     p = sub.add_parser("browse", help="按主题浏览：匹配「收藏」的组织轴，而非提问")
     p.add_argument("--topic", default=None, help="主题名（可模糊）")

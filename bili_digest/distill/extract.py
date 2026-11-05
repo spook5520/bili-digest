@@ -108,6 +108,49 @@ def _remember_cite_hashes(con, uid: str, cites) -> int:
     con.commit()
     return n
 
+def _remember_cite_edges(con, claim_block_id: int, cites, idx2ref) -> int:
+    """记下「这条例断块引用了哪些证据块」—— 有向边，多对多。
+
+    为什么是表而不是 cite_hash 上多一列：
+
+      一条 key_points 引用多个块是常态（实测 BV1GzcqzLEnV 引了 220188 + 223206）。
+      加一列只能存一个。而 cite_edge(claim, evidence) 天然多对多，
+      而且两边都是 block —— 和 cite_hash 同一个主语，不引入新概念。
+
+    和 cite_hash 的分工：
+
+      cite_hash   这个证据块的【内容】是什么（hash）—— 管「重建后还认得出来吗」
+      cite_edge   这条例断【引用了】哪些证据块     —— 管「从论断能不能跳到出处」
+
+    ⚠ 已知限制：claim_block_id 是【块】级，不是论断级 ——
+      `key_points` 是一个块（id 220219），正文里有多条论断。
+      所以这条边回答「这组要点出自哪些块」，不回答「第 3 条要点出自哪个块」。
+      要做到论断级，得把 key_points 拆成一条一块 —— 那是另一个改动。
+    """
+    ids = []
+    for c in (cites or []):
+        i = c.get("id") if isinstance(c, dict) else c
+        if isinstance(i, int):
+            ids.append(i)
+    if not ids or not claim_block_id:
+        return 0
+    con.execute("CREATE TABLE IF NOT EXISTS cite_edge ("
+                "claim_block_id INTEGER NOT NULL, "
+                "evidence_block_id INTEGER NOT NULL, "
+                "created_at INTEGER, "
+                "PRIMARY KEY (claim_block_id, evidence_block_id))")
+    from bili_digest.schema.core_schema import now_sec
+    n = 0
+    for order, eid in enumerate(ids):
+        try:
+            con.execute("INSERT OR IGNORE INTO cite_edge VALUES(?,?,?)",
+                        (claim_block_id, eid, now_sec()))
+            n += 1
+        except Exception:
+            pass
+    con.commit()
+    return n
+
 
 def _cites_from(items, idx2ref) -> list:
     """把 LLM 给的 cites 解析成 [{"id":…, "quote":…}]
@@ -1152,6 +1195,23 @@ def extract_item(con, uid: str, force: bool = False,
     except Exception as e:
         if verbose:
             print(f"    [!] 派生物入检索失败：{type(e).__name__}: {str(e)[:50]}")
+
+    # ★ 记引用边：论断块 -> 证据块（2026-11-05）。
+    #
+    #   必须在 sync_derived 之后 —— claim_block_id 是那条派生块的 id，
+    #   而它在 sync_derived 之前不存在。
+    #
+    #   为什么需要：kb_ask 的答案里看到「mpu6050 传感器」，想跳到它出自哪条评论，
+    #   现在只能靠正文里那个「（弹幕 05:12）」—— 而时间戳正是可伪造的那个载体。
+    #   有了这条边，入口变成 claim 的 block_id，**伪造还在正文里，但它不再是有用的入口。**
+    try:
+        _kp = con.execute(
+            "SELECT id FROM content_block WHERE item_uid=? AND kind='key_points' "
+            "ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+        if _kp:
+            _remember_cite_edges(con, _kp[0], [c for it in insights for c in it.get("cites", [])], None)
+    except Exception:
+        pass          # 边是增强，不是产出的一部分 —— 记不上不影响这条提炼
 
     j["scores"] = scores
     return j
