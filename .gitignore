@@ -151,3 +151,9 @@ _f*.pdf
 
 # 双向配对缓存（related_bidirectional 生成，可按 DB mtime 重建）
 related_bidir.json
+
+# 临时产物
+node_modules/
+package-lock.json
+unlinked_dry.json
+_lz.md
