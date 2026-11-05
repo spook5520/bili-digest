@@ -125,11 +125,20 @@ CLAIM_PROMPT = """你在判断一段「提炼块」里的论断，有多少能�
 
 把提炼块拆成独立的论断（一句话一条），逐条判断它在上面原话里有没有【直接对应的内容】。
 
-只回答 JSON，不要别的话：
-{{"claims": [{{"text": "论断原文", "supported": true|false, "why": "一句话"}}]}}
+每条论断判三档之一：
 
-判 supported 的标准很严：原话里必须有讲同一件事的内容。
-「同一主题但没说这件事」算 false —— 那是税，不是压缩。
+  verbatim     原话里逐字有这句或几乎逐字有
+  paraphrase   原话讲了同一件事，但措辞不同（包括概括、合并、换个说法）
+  unsupported  原话里找不到对应 —— 包括「同一主题但没讲这件事」
+
+只回答 JSON，不要别的话：
+{{"claims": [{{"text": "论断原文", "verdict": "verbatim"|"paraphrase"|"unsupported", "why": "一句话"}}]}}
+
+**为什么三档不是两档**（2026-11-05）：
+  原来只有 true/false，于是「同一件事换个说法」和「凭空生成」混在一个 0 里。
+  而它们的性质完全不同：paraphrase 是**压缩**（税的一种形式），unsupported 是**生成**。
+  三档分开报，那个比例本身才是信号 —— paraphrase 高说明提炼在改写，
+  unsupported 高才说明它在编。
 """
 
 
@@ -176,7 +185,8 @@ def _verbatim_for(con, block_id: int, uid: str) -> str:
         #   所以取「所有可能承载原话的块」：字幕、弹幕、评论。
         #   弹幕和评论是观众说的，不是视频说的 —— 但提炼时用了它们，就该按同一口径量。
         "SELECT text FROM content_block WHERE item_uid = ? "
-        "AND kind IN ('subtitle_seg', 'danmaku', 'comment') "
+        # 含 meta：简介、标题、UP 名都在那一块里，而提炼确实会用到它
+        "AND kind IN ('subtitle_seg', 'danmaku', 'comment', 'meta') "
         "ORDER BY kind, offset_sec, seq LIMIT 400", (uid,)
     ).fetchall()
     return "\n".join((r[0] or "") for r in rows)[:8000]
@@ -201,30 +211,46 @@ def cmd_claims(args) -> int:
             claims = data.get("claims") or []
             if not claims:
                 continue
-            supported = sum(1 for c in claims if c.get("supported"))
-            results.append({"uid": r["item_uid"], "claims": len(claims),
-                            "supported": supported, "unsupported": len(claims) - supported,
-                            "unsupported_texts": [c.get("text") for c in claims if not c.get("supported")][:3]})
+            def _v(c):
+                # 兼容老形状（supported: true/false）——否则一次 prompt 改动会让历史不可比
+                v = c.get("verdict")
+                if v in ("verbatim", "paraphrase", "unsupported"):
+                    return v
+                return "verbatim" if c.get("supported") else "unsupported"
+            tally = {"verbatim": 0, "paraphrase": 0, "unsupported": 0}
+            for c in claims:
+                tally[_v(c)] += 1
+            results.append({"uid": r["item_uid"], "claims": len(claims), **tally,
+                            "unsupported_texts": [c.get("text") for c in claims if _v(c) == "unsupported"][:3]})
     finally:
         con.close()
     if not results:
         print("  没有可测的提炼块（LLM 未配置，或没有足够原话的块）。", file=sys.stderr)
         return 1
     tot = sum(r["claims"] for r in results)
-    sup = sum(r["supported"] for r in results)
-    out = {"blocks": len(results), "claims_total": tot, "supported": sup,
-           "unsupported": tot - sup,
-           "claim_support_ratio": round(sup / tot, 3) if tot else None, "rows": results}
+    vb = sum(r["verbatim"] for r in results)
+    pp = sum(r["paraphrase"] for r in results)
+    un = sum(r["unsupported"] for r in results)
+    # 三个数一起报 —— 0.588 那样一个均值会把「改写」和「生成」平均掉。
+    out = {"blocks": len(results), "claims_total": tot,
+           "verbatim": vb, "paraphrase": pp, "unsupported": un,
+           "verbatim_ratio": round(vb / tot, 3) if tot else None,
+           "paraphrase_ratio": round(pp / tot, 3) if tot else None,
+           "unsupported_ratio": round(un / tot, 3) if tot else None,
+           "rows": results}
     if args.json:
         sys.stdout.buffer.write(_j.dumps(out, ensure_ascii=False).encode("utf-8"))
         sys.stdout.buffer.write(b"\n")
         return 0
     print()
     print("  提炼块 %d 个 · 论断 %d 条" % (len(results), tot))
-    print("  **论断级支持率** %s（%d/%d）" % (out["claim_support_ratio"], sup, tot))
+    print("  verbatim    %3d  逐字有            %s" % (vb, out["verbatim_ratio"]))
+    print("  paraphrase  %3d  同一件事、措辞不同  %s   <- 压缩，税的一种形式" % (pp, out["paraphrase_ratio"]))
+    print("  unsupported %3d  找不到对应         %s   <- 生成" % (un, out["unsupported_ratio"]))
     print()
     for r in results:
-        print("  %-28s 论断 %2d · 有据 %2d" % (r["uid"][:28], r["claims"], r["supported"]))
+        print("  %-26s 论断 %2d · 逐字 %2d · 改写 %2d · 无据 %2d" % (
+            r["uid"][:26], r["claims"], r["verbatim"], r["paraphrase"], r["unsupported"]))
         for t in r["unsupported_texts"]:
             print("      无据: %s" % str(t)[:66])
     return 0
