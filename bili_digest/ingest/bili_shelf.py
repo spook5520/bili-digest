@@ -933,10 +933,29 @@ def do_add(cred: dict, folder_id: int, bvids: list[str]) -> None:
     th = Throttle()
     ok, fail = 0, []
     for i, bv in enumerate(bvids, 1):
+        # rid 必须是【数字 aid】，传 BV 会返回 -400 请求错误（2026-11-05 实测：
+        # 取消收藏时 7 条全部 -400，换成 aid 后 7/7 成功）。
+        # 而这里原来传的就是 bv —— 所以这条收藏路径此前是坏的，
+        # 只是没人跑过（或跑了也只看到「B站不让收藏」）。
+        rid = bv
+        try:
+            _m = request_json(
+                "https://api.bilibili.com/x/web-interface/view?bvid=%s" % bv,
+                cred, throttle=th)
+            if _m.get("code") == 0:
+                rid = _m["data"]["aid"]
+            else:
+                print(f"  [{i}/{len(bvids)}] ✗ {bv}  取 aid 失败 {_m.get('code')}")
+                fail.append((bv, _m.get("code"), "取 aid 失败"))
+                continue
+        except Exception as e:
+            print(f"  [{i}/{len(bvids)}] ✗ {bv}  取 aid 异常 {type(e).__name__}")
+            fail.append((bv, "exc", str(e)[:40]))
+            continue
         d = request_json(
             "https://api.bilibili.com/x/v3/fav/resource/deal",
             cred, method="POST", throttle=th,
-            data={"rid": bv, "type": 2, "add_media_ids": str(folder_id),
+            data={"rid": rid, "type": 2, "add_media_ids": str(folder_id),
                   "del_media_ids": "", "csrf": cred["bili_jct"]})
         if d.get("code") == 0:
             ok += 1
