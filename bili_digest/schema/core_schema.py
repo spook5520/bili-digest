@@ -372,22 +372,23 @@ def _tokenizer():
     #   比整个检索链崩掉好。
     try:
         import jieba as _m
-        _m.cut("测试")                      # 触发词典加载
-        list(_m.cut("\u4e00\u5fae\u4e0d\u80fd\u5206"))  # 触发 finalseg 路径
+        _m.cut("\u6d4b\u8bd5")                              # 触发词典加载
+        list(_m.cut("\u4e00\u5fae\u4e0d\u80fd\u5206"))          # 触发 finalseg 路径
         return _m
-    except Exception:
-        class _CharLevel:
-            """兜底：按字切。词粒度变粗，但不会崩。"""
-            @staticmethod
-            def cut(s):
-                for ch in str(s or ""):
-                    if ch.strip():
-                        yield ch
-
-            @staticmethod
-            def lcut(s):
-                return list(_CharLevel.cut(s))
-        return _CharLevel()
+    except Exception as e:
+        # ★ 不降级，直接失败（2026-11-06 定）。
+        #
+        #   一开始写的是「退到字符级兜底」，而那是错的 —— 字符级切词让 FTS 仍能用
+        #   （unicode61 会按字切），**检索不报错，只是命中率悄悄变差**。
+        #   那正是本文件另一处写过的判据：「沉默的默认值是一种隐藏的第二来源」。
+        #   静默降级比崩更糟 —— 崩了会知道，降级不会。
+        raise SystemExit(
+            "缺少可用的切词引擎。装 cppjieba：\n"
+            "  pip install -i https://mirrors.aliyun.com/pypi/simple/ "
+            "--trusted-host mirrors.aliyun.com cppjieba-py-dat\n"
+            "（jieba 0.42.1 在 Python 3.12 上会崩：finalseg 用了 Python 2 的 xrange —— %s）"
+            % type(e).__name__
+        )
 
 
 def has_jieba() -> bool:
