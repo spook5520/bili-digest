@@ -299,6 +299,101 @@ def cmd_claims(args) -> int:
     return 0
 
 
+
+def recheck(con, n: int, top_k_blocks: int = 6) -> dict:
+    """同一批论断，换一个【顺序】再判一次 —— 量判官自己的稳定度。
+
+    为什么前四层都修完了还要这一层：
+
+      口径       unsupported 0.139        已修三次
+      构念       verbatim vs 支持率        已分开
+      论断类型   inconclusive / insights   已分档
+      判官       四档由谁判？              **从未测**
+
+    而前四层都在修「测什么」，这一层是「用的尺子本身准不准」。
+
+    已知的两种 LLM 判官偏差：
+
+      leniency bias            倾向把「相关」判成「同一件事」-> paraphrase 可能虚高
+      score-comparison 不一致   同一批换顺序结论会翻 -> unsupported 可能是顺序依赖的数
+
+    这里只测第二种（position bias），因为它一次就能测：
+    **同一批论断、同一批原话，只把原话的顺序倒过来，再判一次。**
+
+    而它的成本是零重跑 —— 论断已经在库里，不碰 derive。
+    """
+    import random
+    rows = con.execute(
+        "SELECT id, item_uid, kind, text FROM content_block "
+        "WHERE kind IN ('summary', 'key_points', 'insights') "
+        "AND length(text) > 40 ORDER BY RANDOM() LIMIT ?", (n,)).fetchall()
+    diffs, pairs = [], []
+    for r in rows:
+        # 取同一 item 的原话，然后在两次判定之间【把顺序倒过来】
+        vrows = con.execute(
+            "SELECT text FROM content_block WHERE item_uid = ? "
+            "AND kind IN ('subtitle_seg', 'danmaku', 'comment', 'meta') "
+            "ORDER BY kind, offset_sec, seq LIMIT ?", (r["item_uid"], top_k_blocks)).fetchall()
+        parts = [x[0] or "" for x in vrows]
+        if len(parts) < 3:
+            continue
+        a = _llm(CLAIM_PROMPT.format(verbatim="\n".join(parts), claim=(r["text"] or "")[:3000]))
+        b = _llm(CLAIM_PROMPT.format(verbatim="\n".join(reversed(parts)), claim=(r["text"] or "")[:3000]))
+        ca, cb = (a.get("claims") or []), (b.get("claims") or [])
+        if not ca or not cb or len(ca) != len(cb):
+            continue
+        # 按位置配对 —— 同一批论断，批注顺序理论上是同一条
+        for x, y in zip(ca, cb):
+            va, vb = x.get("verdict"), y.get("verdict")
+            if va and vb:
+                pairs.append((va, vb));
+                if va != vb:
+                    diffs.append({"text": (x.get("text") or "")[:50], "forward": va, "reversed": vb})
+    same = len(pairs) - len(diffs)
+    # ⚠ 这个测试只测【上下文顺序】，而 position bias 指的是【选项顺序】。
+    #
+    #   实测第一次跑：31 条全一致，一致率 1.0。
+    #   而那**不代表判官稳定** —— 它代表「四档分类」这个任务本身没有位置：
+    #   模型不需要在 A/B 之间选，它给每条论断贴一个标签。
+    #   **没有位置的地方不会有位置偏差。**
+    #
+    #   而真正该测的两种偏差是：
+    #     leniency bias      倾向把「相关」判成「同一件事」 -> paraphrase 虚高
+    #     重复判定一致率      同一输入判两次，标签会不会变（temperature=0 应该不变）
+    #   前者要「人工标一小批当基准」，后者要「同输入跑两次」。
+    #   而这两件都不在这个函数里 —— 所以 `agreement 1.0` 读作「上下文顺序无影响」，
+    #   **不能读作「判官准」。**
+    return {"pairs": len(pairs), "same": same, "differ": len(diffs),
+            "agreement": round(same / len(pairs), 3) if pairs else None,
+            "differences": diffs[:8]}
+
+
+def cmd_recheck(args) -> int:
+    con = sqlite3.connect(str(DB))
+    con.row_factory = sqlite3.Row
+    try:
+        out = recheck(con, args.n, args.blocks)
+    finally:
+        con.close()
+    if args.json:
+        sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
+        sys.stdout.buffer.write(b"\n")
+        return 0
+    print()
+    print(f"  同一批论断判两次（第二次把原话顺序倒过来）")
+    print(f"    可比论断  {out['pairs']} 条")
+    print(f"    判定一致  {out['same']} 条")
+    print(f"    判定翻转  {out['differ']} 条")
+    print(f"    **一致率 {out['agreement']}**")
+    print()
+    if out["differ"]:
+        print("  翻转的例子（那说明 0.139 这类数不是稳定的，是顺序依赖的）：")
+        for d in out["differences"]:
+            print(f"    顺 {d['forward']:<12} 倒 {d['reversed']:<12} {d['text']}")
+    else:
+        print("  这一批没有翻转 —— 但它只说明这一批，不说明判官稳定。")
+    return 0
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="kb-traceability")
     p.add_argument("--q", default="", help="单条问句；省略则从 query_log 抽")
@@ -307,8 +402,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true")
     p.add_argument("--claims", action="store_true", help="论断级：提炼块的每条论断能否在原话里找到支持")
     p.add_argument("--by-kind", action="store_true", help="按块类型分开报（key_points 是事实，insights 是推理）")
+    p.add_argument("--recheck", action="store_true", help="测判官自己：同一批论断换顺序再判一次，看一致率")
+    p.add_argument("--blocks", type=int, default=6, help="recheck 时每条论断给多少原话块")
     p.set_defaults(fn=None)
     a = p.parse_args(argv)
+    if a.recheck:
+        return cmd_recheck(a)
     return (cmd_claims if a.claims else cmd_measure)(a)
 
 
