@@ -464,8 +464,16 @@ def check(verbose: bool = True) -> dict:
     keys = _vec_keys(con)
 
     # ① 总体
-    missing = sorted(set(by_id) - keys)          # 库里有、索引没有
-    orphan = sorted(keys - set(by_id))           # 索引有、库里没有
+    #
+    # 「漏索引」的基准必须是【该索引的块】—— 不是「全部块」。
+    # 否则 subtitle（出池）永远算「缺」，而它本来就不该进索引：
+    # 实测 248,231 条 subtitle 让整条报告永远显示 ✗ 不一致，
+    # 而那会把「真的漏了」和「本来就该出池」混成同一个信号。
+    from bili_digest.retrieve import rag_core as _rg
+    _ex_now = set(getattr(_rg, "_EXCLUDED", set())) or {"subtitle"}
+    _want = {bid for bid, (k, _h, _t) in by_id.items() if k not in _ex_now}
+    missing = sorted(_want - keys)               # 库里该索引、索引没有
+    orphan = sorted(keys - _want)                # 索引有、但库里已删或不该索引
 
     # ② 按 kind 统计缺失
     miss_by_kind = {}
@@ -567,7 +575,15 @@ def check(verbose: bool = True) -> dict:
 
     if verbose:
         print(f"  content_block   {report['blocks']}")
+        # 只列「该索引的」kind —— subtitle 这类出池的不参与核对。
+        # 否则会打出「subtitle 248231 ✗ 缺 248231」，而它本来就不该进索引。
+        # 那是我修 rebuild 之后踩到的：向量索引与库对齐了，
+        # 而这行输出还说「缺 248231」，看起来像重建没生效。
+        _ex_now = set(getattr(rc, "_EXCLUDED", set())) or {"subtitle"}
         for k, n in sorted(kinds.items(), key=lambda x: -x[1]):
+            if k in _ex_now:
+                print(f"    {k:<16} {n:>6}  — 出池（不参与核对）")
+                continue
             m = miss_by_kind.get(k, 0)
             flag = f"  ✗ 缺 {m}" if m else "  ✓"
             print(f"    {k:<16} {n:>6}{flag}")
@@ -580,7 +596,9 @@ def check(verbose: bool = True) -> dict:
         if stale:
             print(f"    ✗ 文本已变但向量未更新：{len(stale)}")
         if fts_n is not None:
-            flag = "✓" if fts_n == report["blocks"] else "✗"
+            # 基准是 report["vec"]（该索引的块数），不是 report["blocks"]（全部块）。
+            # 拿全部块比会永远 ✗ —— 因为出池的行本来就不该在 FTS 里。
+            flag = "✓" if fts_n == report["vec"] else "✗"
             extra = ""
             if fts_works is False:
                 extra = "  ★ 但实际查不到任何结果（fts_search 失效）"
