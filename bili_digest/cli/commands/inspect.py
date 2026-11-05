@@ -170,6 +170,33 @@ def cmd_stats(a) -> None:
     con.close()
 
 
+
+def _log_usage(con, block_id: int, kind: str) -> None:
+    """记一次「这个块被用过了」—— 隐式反馈，不需要人多做任何动作。
+
+    为什么需要（2026-11-05）：
+
+      `pick_log` 只有 3 行，而边有 7,569 条。那是「显式反馈这条路暂时不通」的证据 ——
+      一张卡看完、觉得这条关联有用、还要专门跑一条命令记下来；
+      **没有人会为了一件回本很慢的事中断阅读。**
+
+    而真正会长的反馈是隐式的：哪些块被 expand 过、哪些进了答案、
+      哪些被复制走、哪些 kb_ask 返回之后又问了同一主题。
+      **那些不需要人做额外动作，而它们和 pick 说的是同一件事 ——「这条边被走过」。**
+
+    这张表只追加，不可查询失败影响任何东西 —— 观测不得成为失败点。
+    """
+    try:
+        from bili_digest.schema.core_schema import now_sec
+        con.execute("CREATE TABLE IF NOT EXISTS usage_log ("
+                    "block_id INTEGER NOT NULL, kind TEXT NOT NULL, "
+                    "at INTEGER NOT NULL)")
+        con.execute("INSERT INTO usage_log VALUES(?,?,?)", (block_id, kind, now_sec()))
+        con.commit()
+    except Exception:
+        pass
+
+
 def cmd_expand(a) -> None:
     """展开一个块的上下文（expand.py）—— 粗索引定位后回到细证据
 
@@ -183,6 +210,8 @@ def cmd_expand(a) -> None:
         if getattr(a, "claim", False):
             _show_cite_edges(con, a.block_id)
             return
+        # 隐式反馈：这次展开本身说明「这个块被用到了」—— 不要求人多做任何动作。
+        _log_usage(con, a.block_id, "expand")
         for line in _expand.render(_expand.around(con, a.block_id, a.n)):
             print(line)
     finally:

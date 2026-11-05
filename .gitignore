@@ -157,3 +157,6 @@ node_modules/
 package-lock.json
 unlinked_dry.json
 _lz.md
+
+# 隐式反馈的原始日志（可重建）
+usage_log.json
