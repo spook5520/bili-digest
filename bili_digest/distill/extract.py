@@ -460,7 +460,18 @@ def _load_env_file() -> dict:
     只做最小解析 —— 不值得为读 5 行配置引入依赖。
     """
     out = {}
-    for p in (Path(__file__).parent / ".env", _DATA_DIR / ".env"):
+    # 搜索顺序（先命中先用）：用户配置目录 -> 包内 -> 数据目录。
+    #
+    # 为什么加用户配置目录：项目根那个 .env 会被执行器读到 ——
+    # 实测 worker 的 cwd 是 D:/prompts/.dsh/superagent/work/<name>，
+    # 而 ../../bili-digest/.env 相对路径与绝对路径都通（同一个 OS 用户 + danger-full-access）。
+    # 里面是 KB_BILI_SESSDATA —— 能读收藏、发私信、改资料。
+    #
+    # 移到 ~/.config/bili-digest/.env 之后，「顺手 cat .env」和「相对路径可达」这两条路消失。
+    # ⚠ 但那挡不住 find / -name .env —— 真正能挡住的是专用 OS 账号，
+    #   见文档 Permissions and isolation（默认没做）。
+    for p in (Path.home() / ".config" / "bili-digest" / ".env",
+              Path(__file__).parent / ".env", _DATA_DIR / ".env"):
         if not p.exists():
             continue
         try:
