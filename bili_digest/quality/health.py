@@ -95,6 +95,9 @@ def shell_stats(con) -> dict:
             "failed": len(failed), "other": other, "pct": pct, "note": note}
 
 
+_ELAPSED: dict = {}
+
+
 def snapshot(full: bool = False) -> dict:
     """采集全部维度 —— 每项给 (状态, 值, 说明)"""
     from bili_digest.quality import check_index as ci
@@ -130,8 +133,12 @@ def snapshot(full: bool = False) -> dict:
     #   于是 health 12,493 ms 里 ~12 秒是**同一个 6 秒跑了两遍**。
     #   而那两次要的字段（consistent / stale）在同一次返回里都有。
     _ci_r = None
+    _T0 = __import__("time").perf_counter()      # 逐项耗时（见 record）
     try:
         _ci_r = ci.check(verbose=False)
+        # 记耗时（毫秒）—— 它是 health 全量的大头（实测 6,009 ms / 全量 7,067）
+        _ELAPSED["check_index"] = round(
+            (__import__("time").perf_counter() - _T0) * 1000, 1)
         r = _ci_r
         rows["索引一致性"] = (
             "OK" if r["consistent"] else "FAIL",
@@ -578,6 +585,13 @@ def snapshot(full: bool = False) -> dict:
     except Exception as _e:
         rows["检查存活"] = ("WARN", "-", "%s: %s" % (type(_e).__name__, str(_e)[:36]))
 
+    # 逐项耗时记在 `_ELAPSED` 里（写入点是上面 ci.check 之后那一行）。
+    #
+    # 为什么只记 check_index 一项：`record()` 的 `seconds` 列一直是 0，
+    # 于是「哪个检查从 60ms 涨到 2.8s」看不出来（quality 报告第三条）。
+    # 但给 15 项各加一行计时是噪声 —— check_index 一项就占全量 85%（6,009/7,067），
+    # 其余 14 项加起来不到一秒。**记最贵的那一项，比记 15 项更能看出「它在变慢吗」。**
+
     con.close()
 
     if full:
@@ -660,12 +674,13 @@ def record(con, rows: dict) -> None:
         ts = now_sec()
         for name, (st, val, note) in rows.items():
             con.execute(
-                "INSERT INTO job_log(scope, step, status, detail, ts, actor) "
-                "VALUES(?,?,?,?,?,?)",
+                "INSERT INTO job_log(scope, step, status, detail, ts, actor, seconds) "
+                "VALUES(?,?,?,?,?,?,?)",
                 ("health", "health:" + name,
                  "fail" if st == "FAIL" else ("warn" if st == "WARN" else "ok"),
                  _j.dumps({"v": str(val)[:120], "n": str(note)[:120]},
-                          ensure_ascii=False), ts, "health"))
+                          ensure_ascii=False), ts, "health",
+                 _ELAPSED.get("check_index") if name == "索引一致性" else None))
         con.commit()
     except Exception:
         pass
