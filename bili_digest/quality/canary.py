@@ -68,9 +68,10 @@ def ensure(con) -> bool:
         from bili_digest.schema.core_schema import block_hash, index_block
         cur = con.execute(
             "INSERT INTO content_block(item_uid,kind,offset_sec,text,author,weight,"
-            "hash,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "hash,created_at,info_len) VALUES(?,?,?,?,?,?,?,?,?)",
             (CANARY_UID, "subtitle_seg", 0.0, CANARY_TEXT, None, None,
-             block_hash("subtitle_seg", CANARY_TEXT, 0.0), now))
+             block_hash("subtitle_seg", CANARY_TEXT, 0.0), now,
+             __import__("bili_digest.schema.core_schema", fromlist=["x"]).info_len(CANARY_TEXT)))
         # 写完必须同时进 FTS —— 这正是今晚第 ⑥ 层那个 bug 的形状
         try:
             index_block(con, cur.lastrowid, CANARY_TEXT, CANARY_UID, "subtitle_seg")

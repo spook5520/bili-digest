@@ -174,9 +174,10 @@ def run(limit: int = 20, write: bool = False) -> dict:
         if write:
             con.execute(
                 "INSERT INTO content_block(item_uid,kind,text,hash,origin,"
-                "producer,created_at) VALUES(?,?,?,?,?,?,?)",
+                "producer,created_at,info_len) VALUES(?,?,?,?,?,?,?,?)",
                 (uid, "seg_summary", text, block_hash("seg_summary", text),
-                 "derived", "seg_summary", now_sec()))
+                 "derived", "seg_summary", now_sec(),
+                 __import__("bili_digest.schema.core_schema", fromlist=["x"]).info_len(text)))
             con.commit()
         ok += 1
 

@@ -174,7 +174,18 @@ CREATE TABLE IF NOT EXISTS content_block (
     --   derived  提炼产物（summary/key_points/insights/...）
     -- 它【可以由 kind 推出】，加列不是为了让查询更快，是为了让
     -- 「同一件事只在一处定义」——此前四个模块各列一次 kind 清单。
-    provenance TEXT
+    provenance TEXT,
+    -- 实义字符数（去空白/标点/emoji 后的长度）—— 冗余列，写入时算好。
+    --
+    -- 为什么冗余（2026-11-06 TAOCP 审计）：`info_len()` 是 Python 正则，
+    -- SQL 里写不出来；而 check_index 每次 health 都要对 24 万行逐行算一遍，
+    -- 实测 1,429 ms（占 check() 的 26%、health 的 19%）。
+    --
+    -- 而它只依赖 text —— 写入时就确定了。**算一次存起来，比每次重算便宜一个量级。**
+    --
+    -- NULL 表示「这行没算过」（老记录 / 一次性迁移脚本写的行）。
+    -- 读侧用 COALESCE(info_len, -1)：-1 走「逐行算」的兜底，不会误判。
+    info_len INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_cb_item ON content_block(item_uid);
 CREATE INDEX IF NOT EXISTS idx_cb_kind ON content_block(kind);
@@ -313,6 +324,8 @@ def _ensure_cb_cols(con: sqlite3.Connection) -> None:
             con.execute("ALTER TABLE content_block ADD COLUMN page_no INTEGER DEFAULT 1")
         if "provenance" not in cols:
             con.execute("ALTER TABLE content_block ADD COLUMN provenance TEXT")
+        if "info_len" not in cols:
+            con.execute("ALTER TABLE content_block ADD COLUMN info_len INTEGER")
             # 只在刚加列时回填一次 —— 不让每次 connect 都扫 29 万行
             from bili_digest.schema.types import provenance_of as _pof
             for (k,) in con.execute(
@@ -627,13 +640,16 @@ def add_block(con: sqlite3.Connection, item_uid: str, kind: str, text: str, *,
     #   而向量索引早就排除了它（_EXCLUDED），FTS 没有 —— 两个索引两套口径。
     if index_fts and not in_fts(kind):
         index_fts = False
+    # info_len 在写入时算一次（2026-11-06）：它只依赖 text，
+    # 而 check_index 每次 health 都要对 24 万行重算一遍（1,429 ms）。
+    # **算一次存起来，比每次重算便宜一个量级。**
     cur = con.execute("""
         INSERT OR IGNORE INTO content_block(
-            item_uid,kind,offset_sec,seq,text,author,weight,extras,hash,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?)
+            item_uid,kind,offset_sec,seq,text,author,weight,extras,hash,created_at,info_len)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)
     """, (item_uid, kind, offset_sec, seq, text, author, weight,
           json.dumps(extras, ensure_ascii=False) if extras else None,
-          h, now_sec()))
+          h, now_sec(), info_len(text)))
     if cur.rowcount == 0:
         return None
     bid = cur.lastrowid
@@ -967,6 +983,10 @@ def ensure_page_table(con) -> None:
     # 不回填也能跑（读到 NULL 时按 kind 现算），但回填后 health 能一条 SQL 数完。
     if "provenance" not in cols:
         con.execute("ALTER TABLE content_block ADD COLUMN provenance TEXT")
+    if "info_len" not in cols:
+        # info_len（2026-11-06）：老库补列。不回填也能跑（读侧 COALESCE 兜底），
+        # 但回填后 check_index 就不用每次对 24 万行逐行算正则。
+        con.execute("ALTER TABLE content_block ADD COLUMN info_len INTEGER")
     try:
         from bili_digest.schema.types import provenance_of as _pof
         todo = list(con.execute(

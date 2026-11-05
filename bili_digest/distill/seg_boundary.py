@@ -489,9 +489,11 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
             h = block_hash("subtitle_seg", sg["text"], sg["start"])
             cur = con.execute(
                 "INSERT INTO content_block(item_uid,kind,offset_sec,text,"
-                "author,weight,hash,created_at,extras) VALUES(?,?,?,?,?,?,?,?,?)",
+                "author,weight,hash,created_at,extras,info_len) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (uid, "subtitle_seg", sg["start"], sg["text"], None, None, h, ts,
-                 json.dumps({"page": sg.get("page")}, ensure_ascii=False)))
+                 json.dumps({"page": sg.get("page")}, ensure_ascii=False),
+                 __import__("bili_digest.schema.core_schema", fromlist=["x"]).info_len(sg["text"])))
             # ★ 必须同时写 FTS —— 这条 INSERT 是绕过 add_block 直接写的，
             #   所以不会自动进 FTS。实测代价：1716 个 subtitle_seg 不在 block_fts 里
             #   （占当时全部 seg 的 34%），它们只能走向量路，字面搜索完全命中不到。

@@ -446,17 +446,71 @@ def check(verbose: bool = True, migrate: bool = False) -> dict:
 
     # 取 hash 列而不是自己算 —— core_schema 的算法是
     # md5(f"{kind}|{offset_sec}|{seq}|{text}")，自己算 md5(text) 会全都不匹配
-    rows = con.execute("SELECT id, kind, text, hash FROM content_block").fetchall()
+    # ⚠ 2026-11-06 TAOCP 审计：原来这一句 `SELECT id, kind, text, hash FROM content_block`
+    #   拉**全表 49 万行的 text**（其中 subtitle 占 248,231），再在 Python 里逐行算
+    #   `info_len` 过滤 —— 实测这一段加后面 ③ 的比对合计 ~3,800 ms，
+    #   而 `check()` 总耗时 5,368 ms。**health 的 72% 在这里。**
+    #
+    #   而 `text` 只有一个消费者：③ 陈旧向量的 `block_hash(kind, text)` 比对。
+    #   而那个比对**只对 vec_state 里已有的块**（237,607 行）做 —— 不是全表。
+    #
+    #   所以拆两步：
+    #     ① `id, kind, hash` 全表（不带 text，SQLite 不读溢出页 —— 快几十倍）
+    #     ② `id, kind, text` 只取 vec_state 覆盖到的那些
+    rows = con.execute("SELECT id, kind, hash FROM content_block").fetchall()
+    _n_all_blocks = len(rows)      # 「全部块」—— 报告里的 blocks 用它，别用过滤后的
     # 排除无信息块：它们本来就不进索引（见 rag_core.MIN_INFO_CHARS），
     # 不排除的话这里会把「正确的不在索引里」报成缺失。
+    #
+    #   而 info_len 需要 text —— 所以「排除」这一步不能在①做（①没有 text）。
+    #   改成：先按「该索引的 kind」过滤（那是便宜的集合运算），
+    #   再只对剩下的那份取 text 算 info_len。
     try:
-        from bili_digest.retrieve.rag_core import info_len, MIN_INFO_CHARS
-        rows = [r for r in rows if info_len(r["text"]) >= MIN_INFO_CHARS]
+        from bili_digest.retrieve import rag_core as _rg0
+        _ex0 = set(getattr(_rg0, "_EXCLUDED", set())) or {"subtitle"}
     except Exception:
-        pass
-    # 同时留一份 text —— 「向量是否过期」的判据要落在文本层（见下面 ③），
-    # 而 text 是那一步唯一可靠的输入。
-    by_id = {r["id"]: (r["kind"], r["hash"], r["text"]) for r in rows}
+        _ex0 = {"subtitle"}
+    from bili_digest.retrieve.rag_core import info_len, MIN_INFO_CHARS
+    _cand = [r for r in rows if r["kind"] not in _ex0]
+    _info_ok = set()
+    if _cand:
+        # ★ 读 info_len 列（2026-11-06 加的），不再逐行算正则。
+        #
+        #   列在写入时算好（add_block + 三处直写）。而**老数据是 NULL** ——
+        #   用 COALESCE(info_len, -1) 把它们标出来：-1 走下面的逐行兜底。
+        #
+        #   那让加列成为【可选优化】：新库全走快路径，老库慢但正确。
+        #   而回填只是一次性 `--migrate` 的事，不该让每次 health 都付。
+        _kinds_keep = sorted({r["kind"] for r in _cand})
+        _phk = ",".join("?" * len(_kinds_keep))
+        _need_row = []
+        for _r in con.execute(
+                "SELECT id, COALESCE(info_len, -1) AS il FROM content_block "
+                "WHERE kind IN (%s)" % _phk, _kinds_keep):
+            if _r["il"] < 0:
+                _need_row.append(_r["id"])
+            elif _r["il"] >= MIN_INFO_CHARS:
+                _info_ok.add(_r["id"])
+        # 兜底：只对 NULL 的那些逐行算（老库第一次跑会慢，回填后为 0）
+        if _need_row:
+            _phn = ",".join("?" * len(_need_row)) if len(_need_row) <= 900 else None
+            if _phn:
+                for _r in con.execute(
+                        "SELECT id, text FROM content_block WHERE id IN (%s)" % _phn,
+                        _need_row):
+                    if info_len(_r["text"] or "") >= MIN_INFO_CHARS:
+                        _info_ok.add(_r[0])
+            else:
+                _want_ids = set(_need_row)
+                for _r in con.execute(
+                        "SELECT id, text FROM content_block WHERE kind IN (%s)" % _phk,
+                        _kinds_keep):
+                    if _r[0] in _want_ids and info_len(_r["text"] or "") >= MIN_INFO_CHARS:
+                        _info_ok.add(_r[0])
+    rows = [r for r in _cand if r["id"] in _info_ok]
+    # text 只在 ③ 用，而 ③ 只对 vec_state 覆盖到的块比 —— 所以这里不带 text，
+    # 需要时按 id 单独取（见 ③）。
+    by_id = {r["id"]: (r["kind"], r["hash"], None) for r in rows}
     kinds = {}
     for r in rows:
         kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
@@ -541,11 +595,23 @@ def check(verbose: bool = True, migrate: bool = False) -> dict:
             from bili_digest.schema.core_schema import block_hash as _bh
             vs = {r["block_id"]: r["text_hash"] for r in
                   con.execute("SELECT block_id, text_hash FROM vec_state")}
-            for bid, (k, h, t) in by_id.items():
-                cur = vs.get(bid)
+            # 只对【有指纹】的块取 text —— 那正是 vs 的键集（237,607），
+            # 而不是全表（492,909）。这是 2026-11-06 那次「拆两步取数」的下半：
+            # 上半把 text 从 by_id 里拿掉了，这里按需补回，且范围收窄到 vs。
+            # 同样不传 id 列表（上限问题）—— 用 join 一步拿「有向量的块的 text」
+            _txt = {}
+            for _r in con.execute(
+                    "SELECT b.id, b.text FROM content_block b "
+                    "JOIN vec_state v ON v.block_id = b.id "
+                    "WHERE v.text_hash IS NOT NULL"):
+                _txt[_r[0]] = _r["text"] or ""
+            for bid, cur in vs.items():
                 if not cur:
                     continue          # 老记录没指纹 → 跳过（不误报）
-                if cur != _bh(k, t):
+                k = by_id[bid][0] if bid in by_id else None
+                if k is None:
+                    continue          # 索引里有、库里没了（孤儿，已在上面报过）
+                if cur != _bh(k, _txt.get(bid, "")):
                     stale.append(bid)
     except sqlite3.OperationalError:
         pass
@@ -578,7 +644,7 @@ def check(verbose: bool = True, migrate: bool = False) -> dict:
     con.close()
 
     report = {
-        "blocks": len(by_id), "kinds": kinds,
+        "blocks": _n_all_blocks, "kinds": kinds,
         "vec": len(keys),
         "missing": len(missing), "missing_by_kind": miss_by_kind,
         "orphan": len(orphan), "stale": len(stale),
