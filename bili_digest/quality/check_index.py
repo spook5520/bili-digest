@@ -440,7 +440,7 @@ def check_decision_consistency(verbose: bool = True, sample: int = 100000) -> di
     return r
 
 
-def check(verbose: bool = True) -> dict:
+def check(verbose: bool = True, migrate: bool = False) -> dict:
     con = sqlite3.connect(str(DB))
     con.row_factory = sqlite3.Row
 
@@ -493,14 +493,28 @@ def check(verbose: bool = True) -> dict:
         #   所以比较的是「文本指纹」：block_hash(kind, text)（不带 offset/seq）。
         #   若 vec_state 里没有这一列（老记录），则不据它判断（保守跳过，
         #   宁可漏报也不误报 —— 误报会让人去跑不必要的全量重建）。
+        # ⚠ 只读约定（2026-11-06 TAOCP 审计）：
+        #
+        #   `check()` 是**审计**函数，被 `kb health` 和 MCP 都会调。
+        #   而它此前在这里 `ALTER TABLE`、在下面 `executemany UPDATE` + `commit()` ——
+        #   **审计动作产生写**。那违反「只读命令不改变状态」这条不变量，
+        #   而它的后果很具体：一次 health 会把 14 万行 vec_state 全改一遍。
+        #
+        #   现在：迁移只在 `migrate=True` 时做（CLI 的显式 `--migrate` 才传），
+        #   默认路径只【报告】列缺失并给出该跑什么命令。
         cols = [r[1] for r in con.execute("PRAGMA table_info(vec_state)")]
-        if "text_hash" not in cols:
+        if "text_hash" not in cols and migrate:
             try:
                 con.execute("ALTER TABLE vec_state ADD COLUMN text_hash TEXT")
                 con.commit()
                 cols.append("text_hash")
             except sqlite3.OperationalError:
                 pass
+        elif "text_hash" not in cols:
+            # 只读模式下不迁移，但要让人知道这一项现在是瞎的
+            return {"ok": False, "state": "WARN",
+                    "detail": "vec_state.text_hash 列缺失 —— 陈旧向量检查不生效",
+                    "hint": "跑 python -m bili_digest.quality.check_index --migrate"}
 
         # 回填 text_hash。
         #
@@ -510,7 +524,7 @@ def check(verbose: bool = True) -> dict:
         # 这个检查从未生效过。
         #
         # 回填不需要重新嵌入：text_hash 就是 block_hash(kind, text)，纯 MD5。
-        if "text_hash" in cols:
+        if "text_hash" in cols and migrate:
             from bili_digest.schema.core_schema import block_hash as _bh
             _miss = con.execute(
                 "SELECT COUNT(*) FROM vec_state WHERE text_hash IS NULL").fetchone()[0]
