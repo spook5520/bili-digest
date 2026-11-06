@@ -593,7 +593,22 @@ def _load_api_key() -> tuple[str, str]:
             "  1) export KB_LLM_KEY=<你的 key>\n"
             f"  2) 在 {Path(__file__).parent / '.env'} 里写 KB_LLM_KEY=<你的 key>\n"
             "配置项详见 .env.example；不想出网就把 KB_LLM_BASE 指向本地推理服务。")
-    return key, f"{_p.LLM_BASE}|{_p.LLM_MODEL}"
+    # ★ base / model 也要能从 .env 读（2026-11-06 修）。
+    #
+    #   此前这里直接返回 paths.LLM_BASE，而 paths 只读【环境变量】：
+    #     LLM_BASE = os.environ.get("KB_LLM_BASE") or "https://api.deepseek.com/v1"
+    #   于是 .env 里写了 KB_LLM_BASE 也不生效 —— 实测换端点时：
+    #     key 走 _load_env_file() 读到了新的，base 却还是默认的 deepseek →
+    #     **HTTP 401（拿 agnes 的 key 打 deepseek 的域名）**
+    #   而报错只说「Authorization Required」，看不出是 base 没换。
+    #
+    #   两条读取路径（paths 读环境变量、_load_env_file 读 .env）指向同一份配置，
+    #   却各读各的键 —— 那正是这个项目反复出现的形状。现在把 .env 也接上：
+    #   环境变量优先（容器/CI 的惯例），其次是 .env，最后才是 paths 的默认值。
+    _env = _load_env_file()
+    _base = os.environ.get("KB_LLM_BASE") or _env.get("KB_LLM_BASE") or _p.LLM_BASE
+    _model = os.environ.get("KB_LLM_MODEL") or _env.get("KB_LLM_MODEL") or _p.LLM_MODEL
+    return key, f"{_base}|{_model}"
 
 
 def call_llm(prompt: str, timeout: int = 120) -> str:
