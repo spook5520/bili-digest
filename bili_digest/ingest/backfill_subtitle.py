@@ -52,6 +52,7 @@ def backfill(con, rows: list, verbose: bool = True) -> dict:
     ap = ad.get_adapter("bilibili")
     ck = fetcher.cookie_header(fetcher.load_credential())
     wrote = skipped = dead = err = 0
+    mismatch = 0        # 字幕时长与视频不符（错配轨道）—— 丢弃，不写入
     blocks = 0
     t0 = time.time()
     for i, (uid, bv) in enumerate(rows, 1):
@@ -74,6 +75,32 @@ def backfill(con, rows: list, verbose: bool = True) -> dict:
                     lines.extend(box.get("lines") or [])
             if not lines:
                 skipped += 1
+                continue
+            # ★ 字幕时长一致性校验（2026-11-06 加）。
+            #
+            #   B站会给某些视频挂【完全无关的 ai-zh 轨道】——实测一条：
+            #     视频 130 秒 / 标题《开心高兴歌》
+            #     而字幕 223 条、时间戳到 639.4 秒，内容讲的是「空镜头 / 三脚架 / 长焦镜头」
+            #   **183/223 条超出视频时长（82%）**，而接口不报错。
+            #
+            #   而 `check_data_completeness` 早就在报这个（157 条「字幕超出视频时长」）——
+            #   **它只在事后报告，写入时没有拒绝。** 那又是一次「检测存在、执行没有」。
+            #
+            #   判据用 1.2 倍容差：正常字幕的最后一两句可能略微超出（片尾留白），
+            #   而错配字幕是 4~5 倍长，两者差得很开，不需要精细阈值。
+            _dur = con.execute("SELECT duration_sec FROM item WHERE uid=?", (uid,)).fetchone()
+            _dur = (_dur[0] if _dur else 0) or 0
+            _max_off = 0.0
+            for _ln2 in lines:
+                if isinstance(_ln2, dict):
+                    try:
+                        _max_off = max(_max_off, float(_ln2.get("from") or 0))
+                    except (TypeError, ValueError):
+                        pass
+            if _dur and _max_off > _dur * 1.2:
+                mismatch += 1
+                if verbose and mismatch <= 5:
+                    print("  ✗ %s 字幕错配：字幕到 %.0fs，视频只有 %ds —— 丢弃" % (bv, _max_off, _dur), flush=True)
                 continue
             # add_block 是单条写入（同 (item,kind,hash) 已存在则跳过，可重复跑）
             n = 0
@@ -123,8 +150,12 @@ def main() -> int:
         return 0
     r = backfill(con, rows)
     print()
-    print("补入 %d 条 / %d 块字幕 · 跳过 %d · 稿件失效 %d · 出错 %d · %.0fs" %
-          (r["wrote"], r["blocks"], r["skipped"], r["dead"], r["err"], r["seconds"]))
+    print("补入 %d 条 / %d 块 · 跳过 %d · 字幕错配 %d · 失效 %d · 出错 %d · %.0fs"
+          % (r["wrote"], r["blocks"], r["skipped"], r["mismatch"],
+             r["dead"], r["err"], r["seconds"]))
+    if r["mismatch"]:
+        print("  ★ 字幕错配 = B站给这个视频挂了别的轨道（字幕比视频长得多），整条已丢弃。")
+        print("    这些条目没有章节是对的 —— 总比用错素材写出一堆错的要点好。")
     if r["blocks"]:
         print("下一步：python -m bili_digest.distill.seg_boundary --build --incremental")
     con.close()
