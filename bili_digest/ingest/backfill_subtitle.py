@@ -129,6 +129,7 @@ def backfill(con, rows: list, verbose: bool = True) -> dict:
                   (i, len(rows), wrote, blocks, time.time() - t0), flush=True)
     return {"total": len(rows), "wrote": wrote, "skipped": skipped,
             "dead": dead, "err": err, "blocks": blocks,
+            "mismatch": mismatch,
             "seconds": round(time.time() - t0, 1)}
 
 
