@@ -114,8 +114,21 @@ def _table_exists(con: sqlite3.Connection) -> bool:
 def stuck_by_stage(con: sqlite3.Connection, only_empty: bool = True) -> dict:
     """按「最后停在哪个阶段」给条目分桶 —— analytics 反推的核心查询。
 
-    only_empty=True 时只统计「当前仍是空壳」（没有任何内容块）的条目 ——
-    那正是要回答的问题：722 个空壳各自卡在哪一步。
+    only_empty=True 时只统计「当前仍是空壳」的条目。
+
+    口径（2026-11-10 实测，全库 1296 条共五种，别混用）：
+
+        完全无块                     92
+        无 subtitle/comment/danmaku 104   ← 本函数用的这个
+        无任何 derived              428   （「待提炼」，不是空壳）
+        无 summary                  428
+        无 subtitle                 261
+
+    「722 空壳」是 rot.py 注释里的历史数（当时库 1269 条），已过期 ——
+    那个数出自另一次统计上下文，按现在的库复现不出来，不该再引用。
+
+    为什么取 104 而不是 92：只有 meta 块（标题/时长/封面）的条目，
+    读者点开同样拿不到任何内容，和「完全无块」一样是空壳。
 
     返回 {"<stage>/<type>": [item_uid, ...]}，外加 "no_event" 一档
     （从未被记录过任何阶段事件的条目）与 "in_library"（已有块、不算空壳）。
