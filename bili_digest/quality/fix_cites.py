@@ -226,7 +226,16 @@ def _resolve_longest(blocks, q):
         t = (b.get("text") or "").strip()
         if len(t) < MIN_QUOTE:
             continue
-        if q in t or t in q:
+        # ★ 只认 q in t（2026-11-09 修）。
+        #
+        #   原来写的是 q in t or t in q —— 后一支让「比引文短的碎块」也进候选。
+        #   而 audit 的判定是「引文在该块里」（q in t），两边口径不一致，
+        #   于是最长者若是个比引文短的 seg，写进去后立刻被判成 wrong：
+        #     实测 apply 修 2906 处 → ok 只涨 2414，wrong 涨 378
+        #     第二次 apply 改 0 条（id 没变 → changed=0），但 audit 仍报「可修 492」
+        #     —— 幂等与「可修」同时成立，正是两边判据不同的特征。
+        #   去掉后一支：候选必须真的完整包含引文，写进去才可能被判 ok。
+        if q in t:
             cands.append(b)
     if not cands:
         return None
