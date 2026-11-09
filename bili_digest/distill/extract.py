@@ -69,6 +69,15 @@ CREATE INDEX IF NOT EXISTS idx_derived_item ON derived(item_uid);
 
 # 引文片段长度：要够在库里重新定位这个块，不必覆盖全块
 QUOTE_LEN = 80
+# 引文前后各取多少字：多命中时靠上下文唯一定位（W3C TextQuoteSelector 口径）
+CTX_LEN = 40
+# 引文太短则上下文也没意义（修复端也用同值）
+CTX_MIN = 6
+
+
+def _norm(s) -> str:
+    """折叠空白 —— 生成端与修复端共用同一归一化，prefix/suffix 与 quote 才能对得上。"""
+    return " ".join((s or "").split())
 
 
 def _quote_of(text) -> str:
@@ -77,7 +86,29 @@ def _quote_of(text) -> str:
     依据 CAMS (arXiv 2606.23989)：attribution 该是生成的构造性质，
     用 verbatim quote 解析到 span，于是块重建也不失效。
     """
-    return " ".join(str(text or "").split())[:QUOTE_LEN]
+    return _norm(text)[:QUOTE_LEN]
+
+
+def _ctx_of(text, quote) -> tuple:
+    """取引文在原文块里的【前 CTX_LEN 字 / 后 CTX_LEN 字】上下文。
+
+    为什么进 cites JSON 而不是另存表：prefix/suffix 是【引用自身的锚点】，恰恰因为
+    block_id 不可靠才需要它；若按 block_id 存表，查到的会是失效 id 对应的上下文，
+    反而把错指固化。所以它和 quote 一起进 cite，自描述。
+
+    找不到引文（模型改写过 / 引文太短）就返回空串 —— 那一条退回纯 quote 回查，
+    不影响别的，也绝不编造上下文。
+    """
+    nt = _norm(text)
+    nq = _norm(quote)
+    if len(nq) < CTX_MIN:
+        return ("", "")
+    pos = nt.find(nq)
+    if pos < 0:
+        return ("", "")
+    pre = nt[max(0, pos - CTX_LEN):pos]
+    suf = nt[pos + len(nq):pos + len(nq) + CTX_LEN]
+    return (pre, suf)
 
 
 
@@ -175,7 +206,7 @@ def strip_locators(text) -> str:
 
 
 def _cites_from(items, idx2ref) -> list:
-    """把 LLM 给的 cites 解析成 [{"id":…, "quote":…}]
+    """把 LLM 给的 cites 解析成 [{"id":…, "quote":…, "prefix":…, "suffix":…}]
 
     兼容：
       {"i": 1, "q": "依据原文"}   ← 新（LAQuer 式，定位到片段）
@@ -183,6 +214,10 @@ def _cites_from(items, idx2ref) -> list:
 
     q 缺失时回落到该块开头 —— 聊胜于无，但那只是「块的开头」不是「依据」，
     所以提示词明确要求模型必须给 q（见 PROMPT 第 2 条）。
+
+    prefix/suffix：引文在原文块里的【前/后 CTX_LEN 字】，多命中时让修复端能唯一定位。
+    idx2ref 元素兼容 (bid, head) 旧式与 (bid, head, text) 新式；旧式没有原文，
+    就给不出上下文（退回纯 quote 回查）。见 _ctx_of 的注释：为什么进 cite 而不是另存表。
     """
     out = []
     for c in (items or []):
@@ -191,10 +226,18 @@ def _cites_from(items, idx2ref) -> list:
             q = str(c.get("q") or c.get("quote") or "").strip()
         else:
             i, q = c, ""
-        if i not in idx2ref:
+        ref = idx2ref.get(i)
+        if not ref:
             continue
-        bid, head = idx2ref[i]
-        out.append({"id": bid, "quote": q if q else head})
+        if len(ref) >= 3:
+            bid, head, text = ref[0], ref[1], ref[2]
+        else:
+            bid, head, text = ref[0], ref[1], ""
+        pre, suf = ("", "")
+        if q and text:
+            pre, suf = _ctx_of(text, q)
+        out.append({"id": bid, "quote": q if q else head,
+                    "prefix": pre, "suffix": suf})
     return out
 
 
@@ -1061,14 +1104,18 @@ def extract_incremental(con, uid: str, verbose: bool = True) -> dict | None:
         # 增量路径同样带引文：used_ids 只有 id，从这里回查文本。
         # 与主路径同源（都是「id + 引文」），免得两条路产出两种格式。
         _qmap = {}
+        _tmap = {}
         if used_ids:
             _ph = ",".join("?" * len(used_ids))
-            _qmap = {r[0]: _quote_of(r[1]) for r in con.execute(
-                f"SELECT id, text FROM content_block WHERE id IN ({_ph})",
-                list(used_ids))}
+            for _r in con.execute(
+                    f"SELECT id, text FROM content_block WHERE id IN ({_ph})",
+                    list(used_ids)):
+                _qmap[_r[0]] = _quote_of(_r[1])
+                _tmap[_r[0]] = _r[1]
         it["block_ids"] = _cites_from(
             it.pop("cites", None),
-            {i: (bid, _qmap.get(bid, "")) for i, bid in idx2id.items()})
+            {i: (bid, _qmap.get(bid, ""), _tmap.get(bid, ""))
+             for i, bid in idx2id.items()})
 
     ensure_table(con)
     # 写入 growth。derived 表有 UNIQUE(item_uid, kind)，所以这里是
@@ -1197,7 +1244,7 @@ def extract_item(con, uid: str, force: bool = False,
     #   只要引文还在库里，就能重新定位。
     #   这里顺带把引文存下来：块的文本本来就在手上（p[3]），零额外成本、
     #   也不用改提示词让 LLM 多输出什么。
-    idx2ref = {i: (p[0], _quote_of(p[3])) for i, p in enumerate(sel["blocks"], 1)}
+    idx2ref = {i: (p[0], _quote_of(p[3]), p[3]) for i, p in enumerate(sel["blocks"], 1)}
     insights = []
     for it in (j.get("insights") or []):
         if not isinstance(it, dict):

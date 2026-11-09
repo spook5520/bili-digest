@@ -17,11 +17,16 @@ fix_cites —— 把 derived.cites 里的块指针修回正确的块
     dangling   id 已不存在
     unverified 旧格式（只有 id，没有 quote），无从验证也无从修复
 
-修复的两条证据（2026-11-09，按强度排序）
+修复的三条证据（2026-11-09，按强度排序）
     1. cite_hash 的内容哈希 —— 引用写下去时顺手记过原块的 text hash。
        块重建后 id 变了，但内容没变的话 hash 不变，于是能在同一 item 里
        把原块找回来。它比引文强：不依赖「这句话在别的块里没出现过」。
     2. 引文文本回查 —— 老办法，仅在【唯一命中】时才敢写。
+    3. prefix/suffix 上下文（2026-11-09 落地）—— 生成侧 extract._cites_from
+       已把引文前后各 40 字写进 cite（W3C TextQuoteSelector 口径），
+       于是引文多命中时也能靠上下文唯一定位。只在【恰好一个】块的上下文
+       完全吻合时才修，否则仍不猜；块被编辑过（id rot）上下文对不上就退回不修，
+       和 TextFold 标 lost 同理。旧格式 cites（无 prefix/suffix）不受影响，继续走 1/2。
 
     为什么必须把 1 接进来：obsidian_out._cite_state() 渲染时早就在按
     cite_hash 自愈，但那是【临时找块显示】，不回写 derived；repair() 却
@@ -32,9 +37,9 @@ fix_cites —— 把 derived.cites 里的块指针修回正确的块
     注意别把「指针本来就没坏」算成战果：id 还在且内容 hash 一致时，hash
     没带来新信息，这类仍归 unverified / wrong，不进可修数。
 
-    剩下 3002 条引文多命中，hash 没覆盖到，一律不猜。它们要靠
-    TextFold 那种 prefix/suffix 上下文重定位才有解，而本项目 cites 目前
-    只存 {id, quote}：生成侧补存引文前后各 40 字，才谈得上修这一档。
+    剩下 3002 条引文多命中，hash 没覆盖到，旧格式 cites 一律不猜。其中的【新】
+    cites（带 prefix/suffix）已由证据 3 消歧；存量 3002 条要等重提炼补上上下文
+    才有解 —— 不编造、不回退到猜。
 
 不做什么
     · 不重提炼、不调 LLM
@@ -137,6 +142,52 @@ def _match(blocks: list, quote: str):
     return hits[0][2], len(hits)
 
 
+def _ctx_match(block_norm_text: str, qn: str, pn: str, sn: str) -> bool:
+    """块归一化文本里，quote 的位置其前后是否恰好是存储的 prefix/suffix。
+
+    严格匹配：prefix 要作为块前文的后缀、suffix 要作为块后文的前缀才认。
+    块被编辑过（id rot）就匹配不上 —— 那正是该【不修】的情况，和 TextFold 标 lost 同理。
+    """
+    pos = block_norm_text.find(qn)
+    if pos < 0:
+        return False
+    if pn:
+        bp = block_norm_text[max(0, pos - len(pn)):pos]
+        if not bp.endswith(pn):
+            return False
+    if sn:
+        bs = block_norm_text[pos + len(qn):pos + len(qn) + len(sn)]
+        if not bs.startswith(sn):
+            return False
+    return True
+
+
+def _resolve_by_context(blocks, q, prefix, suffix):
+    """引文多命中（quote 落在多个块里）时，靠 prefix/suffix 上下文唯一定位回块。
+
+    这是 TextFold 用 prefix/suffix 打分重定位的精简版：本项目 cites 现在自带
+    引文前后各 40 字（见 extract._ctx_of），于是多命中也能定唯一位置。
+
+    只在【恰好一个】块的上下文与存储值完全吻合时返回它；0 个或 >1 个吻合都返回
+    None —— 不猜。两者都为空（旧格式 cites）时也返回 None，退回纯 quote / 指纹回查。
+    """
+    qn = _norm(q)
+    pn = _norm(prefix)
+    sn = _norm(suffix)
+    if not (pn or sn):
+        return None
+    cands = []
+    for b in blocks:
+        if b.get("kind") not in SRC_KINDS:
+            continue
+        t = _norm(b.get("text") or "")
+        if len(t) < MIN_QUOTE:
+            continue
+        if qn and qn in t and _ctx_match(t, qn, pn, sn):
+            cands.append(b)
+    return cands[0] if len(cands) == 1 else None
+
+
 def _quote_of(c) -> str:
     if isinstance(c, dict):
         return str(c.get("q") or c.get("quote") or "").strip()
@@ -149,6 +200,23 @@ def _id_of(c):
     return c
 
 
+def _pfx_of(c) -> str:
+    if isinstance(c, dict):
+        return str(c.get("prefix") or "").strip()
+    return ""
+
+
+def _sfx_of(c) -> str:
+    if isinstance(c, dict):
+        return str(c.get("suffix") or "").strip()
+    return ""
+
+
+def _norm(s) -> str:
+    """折叠空白 —— 与 extract._norm 同一实现，保证 prefix/suffix 与 quote 在同一归一化下比对。"""
+    return " ".join((s or "").split())
+
+
 def audit(con) -> dict:
     """只读对账：每条引用的指针状态
 
@@ -157,7 +225,7 @@ def audit(con) -> dict:
     """
     st = {"total": 0, "ok": 0, "wrong": 0, "dangling": 0, "unverified": 0,
           "fixable": 0, "fixable_unique": 0, "ambiguous": 0, "unrecoverable": 0,
-          "hash_healable": 0, "hash_conflict": 0}
+          "hash_healable": 0, "hash_conflict": 0, "ctx_healable": 0}
     per_item = {"items": 0, "all_ok": 0, "part_bad": 0, "all_bad": 0}
     detail = []
     hash_map = _hash_map(con)
@@ -184,6 +252,7 @@ def audit(con) -> dict:
                 st["total"] += 1
                 tot += 1
                 cid, q = _id_of(c), _quote_of(c)
+                pf, sf = _pfx_of(c), _sfx_of(c)
                 b = by_id.get(cid)
                 if b is not None and q and q in (b["text"] or ""):
                     st["ok"] += 1
@@ -223,7 +292,13 @@ def audit(con) -> dict:
                     if n == 1:
                         st["fixable_unique"] += 1
                     else:
-                        st["ambiguous"] += 1
+                        # 多命中：尝试靠 prefix/suffix 上下文唯一定位
+                        cb = _resolve_by_context(blocks, q, pf, sf)
+                        if cb is not None:
+                            st["fixable_unique"] += 1
+                            st["ctx_healable"] += 1
+                        else:
+                            st["ambiguous"] += 1
                 else:
                     st["unrecoverable"] += 1
                 detail.append((uid, r["kind"], idx, verdict))
@@ -247,7 +322,7 @@ def repair(con, dry_run: bool = False, verbose: bool = False) -> dict:
     """
     st = {"items_scanned": 0, "items_changed": 0, "cites_fixed": 0,
           "ambiguous": 0, "unrecoverable": 0, "hash_fixed": 0,
-          "hash_conflict": 0, "dry_run": dry_run}
+          "hash_conflict": 0, "ctx_fixed": 0, "dry_run": dry_run}
     hash_map = _hash_map(con)
     rows = con.execute("SELECT rowid AS rid,item_uid,kind,content FROM derived "
                        "WHERE kind IN ('key_points','insights')").fetchall()
@@ -270,6 +345,7 @@ def repair(con, dry_run: bool = False, verbose: bool = False) -> dict:
                 continue
             for c in cites:
                 cid, q = _id_of(c), _quote_of(c)
+                pf, sf = _pfx_of(c), _sfx_of(c)
                 b = by_id.get(cid)
                 if b is not None and q and q in (b["text"] or ""):
                     continue
@@ -294,12 +370,18 @@ def repair(con, dry_run: bool = False, verbose: bool = False) -> dict:
                 if nb is None:
                     st["unrecoverable"] += 1
                     continue
-                if n != 1:
-                    st["ambiguous"] += 1
-                    continue
-                if nb["id"] != cid:
+                if n == 1:
+                    tgt = nb
+                else:
+                    # 多命中：靠 prefix/suffix 上下文唯一定位；定位不到就不猜
+                    tgt = _resolve_by_context(blocks, q, pf, sf)
+                    if tgt is None:
+                        st["ambiguous"] += 1
+                        continue
+                    st["ctx_fixed"] += 1
+                if tgt["id"] != cid:
                     if isinstance(c, dict):
-                        c["id"] = nb["id"]
+                        c["id"] = tgt["id"]
                     changed += 1
         if changed:
             st["items_changed"] += 1
@@ -340,13 +422,14 @@ def main() -> int:
         print("    可回查修复 %d  （唯一命中 %d / 多命中 %d）" % (
             s["fixable"], s["fixable_unique"], s["ambiguous"]))
         print("      其中靠 cite_hash 内容指纹定位 %d 条（含无引文的旧格式）" % s["hash_healable"])
+        print("      其中靠 prefix/suffix 上下文定位 %d 条（多命中消歧）" % s["ctx_healable"])
         print("    指纹找回但引文对不上（跳过）%d" % s["hash_conflict"])
         print("    无法恢复   %d" % s["unrecoverable"])
         print("  按条目 %s" % r["items"])
     else:
         r = repair(con, dry_run=False, verbose=a.verbose)
-        print("  扫描 %d 条 derived，改动 %d 条，修复 %d 处引用（其中靠指纹 %d）" % (
-            r["items_scanned"], r["items_changed"], r["cites_fixed"], r["hash_fixed"]))
+        print("  扫描 %d 条 derived，改动 %d 条，修复 %d 处引用（指纹 %d / 上下文 %d）" % (
+            r["items_scanned"], r["items_changed"], r["cites_fixed"], r["hash_fixed"], r["ctx_fixed"]))
         print("  多命中跳过 %d，指纹冲突跳过 %d，无法回查 %d" % (
             r["ambiguous"], r["hash_conflict"], r["unrecoverable"]))
     con.close()
