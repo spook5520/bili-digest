@@ -196,13 +196,29 @@ def run(batch: int, cooldown: int, max_total: int = 0,
         #   现在只把一个 chunk 里【真的进了库】的条目记为 done；其余记进 failed，
         #   failed 是「下轮还要再试」的意思，不是「永不再试」。
         imported_bvs = set(st.get("imported_bvs") or [])
+
+        # ★ 逐条记阶段事件（2026-11-10）。state["done"] 只说明「这趟跑过」，
+        #   回答不了「某条停在哪一步、为什么没进库」—— 而那是空壳问题的核心。
+        #   这里给每条落一行 fetch/completed 或 fetch/failed；detail 记产出块数，
+        #   于是「done 403 而库没少空壳」这种矛盾在 task_event 里一眼可见：
+        #   要么根本没事件（没跑过），要么 failed（跑了没成）。
+        def _ev(_uid, _typ, _detail=None):
+            try:
+                from bili_digest.quality import task_event as _te
+                _te.record(con, _uid, "fetch", _typ, _detail, commit=False)
+            except Exception:
+                pass   # 记事件不该让抓取失败
+
         if imported_bvs:
             for bv, _t in chunk:
+                _u = "bilibili:" + bv
                 if bv in imported_bvs:
                     state["done"].append(bv)
-                    batch_uids.append("bilibili:" + bv)
+                    batch_uids.append(_u)
+                    _ev(_u, "completed", "chunk 产出 %d 条" % got)
                 else:
                     state.setdefault("failed", []).append(bv)
+                    _ev(_u, "failed", "chunk 产出 %d 条但本条未进库" % got)
         elif got > 0:
             # 退回粗判：拿不到逐条明细时，got>0 至少说明这批有产出，
             # 但无法判断是哪几条 —— 仍然整批记 done（保守，避免无限重试）。
