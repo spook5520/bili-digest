@@ -172,7 +172,7 @@ def audit(con) -> dict:
             continue
         uid = r["item_uid"]
         blocks = _blocks(con, uid)
-        by_id = {b["id"]: b for b in blocks}
+        by_id, by_hash = _block_index(blocks)
         bad = tot = 0
         for idx, it in enumerate(arr):
             if not isinstance(it, dict):
@@ -190,7 +190,7 @@ def audit(con) -> dict:
                     continue
 
                 # 先验内容哈希，再退到引文回查。旧格式（无 quote）也能靠它救回。
-                hb, hv = _hash_candidate(blocks, by_id, hash_map, cid, q)
+                hb, hv = _hash_candidate(by_hash, by_id, hash_map, cid, q)
                 if hv == "unique":
                     st["hash_healable"] += 1
                     st["fixable"] += 1
@@ -260,7 +260,7 @@ def repair(con, dry_run: bool = False, verbose: bool = False) -> dict:
             continue
         st["items_scanned"] += 1
         blocks = _blocks(con, r["item_uid"])
-        by_id = {b["id"]: b for b in blocks}
+        by_id, by_hash = _block_index(blocks)
         changed = 0
         for it in arr:
             if not isinstance(it, dict):
@@ -275,7 +275,7 @@ def repair(con, dry_run: bool = False, verbose: bool = False) -> dict:
                     continue
 
                 # 第一优先：cite_hash 的内容指纹。旧格式没有 quote 也能修。
-                nb, hv = _hash_candidate(blocks, by_id, hash_map, cid, q)
+                nb, hv = _hash_candidate(by_hash, by_id, hash_map, cid, q)
                 if hv == "conflict":
                     st["hash_conflict"] += 1
                     continue
