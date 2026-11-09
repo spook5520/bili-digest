@@ -122,9 +122,15 @@ def _hash_candidate(by_hash, by_id, hash_map, cid, q):
 def _match(blocks: list, quote: str):
     """按引文文本回查块 → (块, 命中数)
 
-    先试「块文本包含引文」（引文是原文片段，正常情况），再试反方向
-    （块比引文短，说明引文跨块拼接过）。取重合最长的那个作为首选，
-    命中数用于决定能不能安全回写。
+    只认「块文本包含整句引文」（q in t）。命中数用于决定能不能安全回写：
+    唯一命中 → 直接回写；多命中 → 交给上下文/最长包含块兜底。
+
+    注意：这里【不】试反方向（t in q，块比引文短）。引文跨块拼接过的情况
+    没有单个正确块，硬指一个较短的重叠块写进去，audit 的 q in t 判定仍会把它
+    判成 wrong——即「幂等写 + 仍不可修」同时成立，正是 write / audit 判据分裂
+    的特征。所以跨块引文一律视作 unrecoverable，保持诚实，不猜。该口径与
+    _resolve_longest / audit.ok 判定完全一致（2026-11-09 修：dd1a13f 只修了
+    _resolve_longest 的 t in q，这里补全第二个同源 bug）。
     """
     q = (quote or "").strip()
     if len(q) < MIN_QUOTE:
@@ -140,9 +146,6 @@ def _match(blocks: list, quote: str):
             # 同样包含整句引文时，取【最短】的那个块：段落块常 1~5 分钟，
             # 取最长块会把时间戳退回到段首，几十秒到几分钟的偏差
             hits.append((len(q), len(t), b))
-        elif t in q:
-            # 块比引文短（引文跨块拼接过），块越长覆盖越接近原文
-            hits.append((len(t), -len(t), b))
     if not hits:
         return None, 0
     hits.sort(key=lambda x: (-x[0], x[1]))
