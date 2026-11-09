@@ -1086,7 +1086,7 @@ def _render_note(ctx: dict, budget: dict, provided: dict,
     # 块锚点用法：一行说明，放在页脚。读者看到行尾 ^b221306 需要知道它能跳。
     if any(" ^b" in x for x in L):
         _q2 = chr(96)
-        L.append("*行尾的 %s^b<id>%s 是块锚点：用 %s[[本笔记名#^b<id>]]%s 可从别处跳回这一行；"
+        L.append("*行尾的 %s^b<id>%s 是块锚点：用 %s本笔记名#^b<id>%s 可从别处跳回这一行；"
                  "它与检索返回的 block id 是同一个地址。*" % (_q2, _q2, _q2, _q2))
         L.append("")
     # ★ 覆盖度声明挪到文末（2026-11-04）。它原来是紧跟标题的第一屏内容：
@@ -1536,7 +1536,15 @@ def write_moc(con: sqlite3.Connection, vault: str | Path, min_members: int = 3,
     # 排除理由（有数据）：
     #   知识科普 210 / 科普 36 -> 独占成员 0，跨 36 个 community 最大占 12%，是兜底桶
     #   教程 26               -> 形式不是内容（26 条横跨刷机/网络/VR/AI/生活/艺术）
-    _EXCLUDE = {"知识科普", "科普", "教程"}
+    # ★ 形式词一并排除（2026-11-09）。判据是「它描述的是形态，不是话题」：
+    #   知识科普 210 / 科普 36 -> 独占成员 0，是兜底桶
+    #   教程 26               -> 形式不是内容（横跨刷机/网络/VR/AI/生活/艺术）
+    #   B站短视频 143         -> 说的是「这是短视频」，不是「讲了什么」
+    #   B站弹幕文化 123       -> 同上，且与「B站弹幕文化」重叠的条目
+    #                            大多已挂着具体主题
+    #   后两个是 2026-11-09 补的：它们和「教程」同属形式词，留着就多两个
+    #   百人级大桶，而桶里每个成员在别处都有更具体的归属。
+    _EXCLUDE = {"知识科普", "科普", "教程", "B站短视频", "B站弹幕文化"}
     _before = len(rows)
     rows = [r for r in rows if r[0] not in _EXCLUDE]
     if _before != len(rows):
@@ -1777,3 +1785,58 @@ if __name__ == "__main__":
     else:
         print("用法：--budget UID 查预算；--uid UID --vault PATH 输出笔记")
     c.close()
+
+
+def write_tag_index(con, vault, outname: str = "_全部标签.md") -> dict:
+    """写 _全部标签.md —— 从 topic_member 现算，不再是一份手工快照
+
+    为什么必须有生成器（2026-11-09）：
+
+      这个文件此前是一次性产物，全项目没有任何代码写它。于是它停在
+      topics: 1701，而库里已经是 1784 —— 而且 1701 个 [[X]] 里 1598 个
+      指向不存在的笔记，全库悬空链接几乎全来自这一个文件。
+
+    判据沿用视频笔记那套（本文件 593 行的 ctx["moc_topics"]）：
+      有 MOC 的主题   -> [[X]] ★ · N     双链到真实存在的主题页
+      没有 MOC 的主题 -> #X · N         hashtag，不产生悬空链接
+
+    为什么不是干脆只列有 MOC 的：单例主题不是噪声，是「这张标签只描述了
+    这一个视频」。过滤掉它，那条视频在主题维度上就消失了 —— 而 hashtag
+    在 Obsidian 里仍可点、仍进标签面板，只是不进 Graph View。
+    """
+    vault = Path(vault)
+    try:
+        rows = con.execute(
+            "SELECT topic, COUNT(*) c FROM topic_member "
+            "GROUP BY topic ORDER BY c DESC, topic").fetchall()
+    except sqlite3.OperationalError:
+        return {"written": 0, "topics": 0, "linked": 0}
+    if not rows:
+        return {"written": 0, "topics": 0, "linked": 0}
+    # ★ 与 write_moc 的口径必须完全一致（2026-11-09）：
+    #   只判 c >= 3 是不够的 —— write_moc 还有 _EXCLUDE（形式词不建 MOC），
+    #   于是「知识科普 210」会被这里当成「有 MOC」写成 [[知识科普]]，
+    #   而那个文件根本不存在，仍然悬空。实测第一版有 4 个漏网。
+    _FORM_WORDS = {"知识科普", "科普", "教程", "B站短视频", "B站弹幕文化"}
+    has_moc = {t for t, c in rows if c >= 3 and t not in _FORM_WORDS}
+    groups = {}
+    for t, c in rows:
+        ch = (t or "?")[0].upper()
+        key = ch if (ch.isascii() and ch.isalpha()) else "其他"
+        groups.setdefault(key, []).append((t, c))
+    L = ["---", "type: tag-index", "topics: %d" % len(rows), "---", ""]
+    L.append("# 全部标签（%d）" % len(rows))
+    L.append("")
+    L.append("> 有主题页的标 ★（可直接点开）；没有的写成 hashtag —— "
+             "它仍能在标签面板里搜到，但不会在 Graph View 里留下孤立小点。")
+    linked = 0
+    for key in sorted(groups, key=lambda k: (k == "其他", k)):
+        L += ["", "## %s" % key, ""]
+        for t, c in groups[key]:
+            if t in has_moc:
+                L.append("- [[%s]] ★ · %d" % (t, c))
+                linked += 1
+            else:
+                L.append("- #%s · %d" % (t.replace(" ", "-"), c))
+    (vault / outname).write_text(chr(10).join(L) + chr(10), encoding="utf-8")
+    return {"written": 1, "topics": len(rows), "linked": linked}
