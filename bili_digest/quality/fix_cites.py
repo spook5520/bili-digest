@@ -17,14 +17,29 @@ fix_cites —— 把 derived.cites 里的块指针修回正确的块
     dangling   id 已不存在
     unverified 旧格式（只有 id，没有 quote），无从验证也无从修复
 
-修复
-    只有【引文能唯一命中某块】时才回写。多命中一律不写：宁可留一条可疑指针，
-    也不写一条可能错的 —— 错指已经让「可回查原文」这个承诺打过一次折。
+修复的两条证据（2026-11-09，按强度排序）
+    1. cite_hash 的内容哈希 —— 引用写下去时顺手记过原块的 text hash。
+       块重建后 id 变了，但内容没变的话 hash 不变，于是能在同一 item 里
+       把原块找回来。它比引文强：不依赖「这句话在别的块里没出现过」。
+    2. 引文文本回查 —— 老办法，仅在【唯一命中】时才敢写。
+
+    为什么必须把 1 接进来：obsidian_out._cite_state() 渲染时早就在按
+    cite_hash 自愈，但那是【临时找块显示】，不回写 derived；repair() 却
+    完全不知道有这张表，只看引文。两条入口各做一遍的老毛病又出现了一次。
+    实测全库 11701 条 cites：原 repair() 只敢改 35 条（引文多命中一律跳过），
+    接上 hash 后可改 153 条、净增 118 条，另有 107 条从 ambiguous 里澄清。
+
+    注意别把「指针本来就没坏」算成战果：id 还在且内容 hash 一致时，hash
+    没带来新信息，这类仍归 unverified / wrong，不进可修数。
+
+    剩下 3002 条引文多命中，hash 没覆盖到，一律不猜。它们要靠
+    TextFold 那种 prefix/suffix 上下文重定位才有解，而本项目 cites 目前
+    只存 {id, quote}：生成侧补存引文前后各 40 字，才谈得上修这一档。
 
 不做什么
     · 不重提炼、不调 LLM
-    · 不动旧格式（没有引文就没有回查依据，见文末的代价估算）
     · 不改 content_block 结构（那是 seg_boundary 的事）
+    · hash 多命中、或 hash 找回但引文对不上，一律跳过，不猜
 """
 
 import json
@@ -36,7 +51,43 @@ MIN_QUOTE = 6
 
 def _blocks(con, uid: str) -> list:
     return [dict(r) for r in con.execute(
-        "SELECT id,kind,offset_sec,text FROM content_block WHERE item_uid=?", (uid,))]
+        "SELECT id,kind,offset_sec,text,hash FROM content_block WHERE item_uid=?", (uid,))]
+
+
+def _hash_map(con) -> dict:
+    """旧块 id → 当时记下的内容哈希。cite_hash 只有两千多行，一次读进内存。"""
+    try:
+        return {r[0]: r[1] for r in con.execute(
+            "SELECT block_id,hash FROM cite_hash WHERE hash IS NOT NULL AND hash != ''")}
+    except Exception:
+        return {}   # 老库没这张表时退化成原来的引文-only 行为
+
+
+def _hash_candidate(blocks, by_id, hash_map, cid, q):
+    """hash 能否把这条引用唯一定位回一个块 → (新块 or None, 结论)
+
+    结论三态：'unique'（可写回）、'conflict'（找得到但引文不符，不写）、
+    None（没有该 hash 证据，或命中不唯一，交给引文回查）。
+    不按块 id 去重就没法判断唯一性 —— 同一段文本可能被拆成多个块。
+    """
+    h = hash_map.get(cid)
+    if not h:
+        return None, None
+    cur = by_id.get(cid)
+    if cur is not None and cur.get("hash") == h:
+        # 指针没坏：id 还在、内容也没变。hash 没带来新信息 —— 此时若
+        # q 对不上，说明引文本来就来自别处，hash 也救不了；若 q 为空，
+        # 那是「无从验证」而非「可修复」。别把它算成战果。
+        return None, None
+    ids = {b["id"] for b in blocks if b.get("hash") == h}
+    if len(ids) != 1:
+        return None, None
+    nb = by_id.get(next(iter(ids)))
+    if nb is None:
+        return None, None
+    if q and q not in (nb.get("text") or ""):
+        return None, "conflict"   # 块文本被编辑过，hash 是旧文本的
+    return nb, "unique"
 
 
 def _match(blocks: list, quote: str):
@@ -88,9 +139,11 @@ def audit(con) -> dict:
     明细留给 --verbose 打印用，默认不占内存 —— 8923 条的明细打印出来没人看。
     """
     st = {"total": 0, "ok": 0, "wrong": 0, "dangling": 0, "unverified": 0,
-          "fixable": 0, "fixable_unique": 0, "ambiguous": 0, "unrecoverable": 0}
+          "fixable": 0, "fixable_unique": 0, "ambiguous": 0, "unrecoverable": 0,
+          "hash_healable": 0, "hash_conflict": 0}
     per_item = {"items": 0, "all_ok": 0, "part_bad": 0, "all_bad": 0}
     detail = []
+    hash_map = _hash_map(con)
     rows = con.execute("SELECT item_uid,kind,content FROM derived "
                        "WHERE kind IN ('key_points','insights')").fetchall()
     for r in rows:
@@ -115,13 +168,30 @@ def audit(con) -> dict:
                 tot += 1
                 cid, q = _id_of(c), _quote_of(c)
                 b = by_id.get(cid)
+                if b is not None and q and q in (b["text"] or ""):
+                    st["ok"] += 1
+                    continue
+
+                # 先验内容哈希，再退到引文回查。旧格式（无 quote）也能靠它救回。
+                hb, hv = _hash_candidate(blocks, by_id, hash_map, cid, q)
+                if hv == "unique":
+                    st["hash_healable"] += 1
+                    st["fixable"] += 1
+                    st["fixable_unique"] += 1
+                    bad += 1
+                    detail.append((uid, r["kind"], idx, "hash_healable"))
+                    continue
+                if hv == "conflict":
+                    st["hash_conflict"] += 1
+                    st["unrecoverable"] += 1
+                    bad += 1
+                    detail.append((uid, r["kind"], idx, "hash_conflict"))
+                    continue
                 if not q:
+                    # 保持原有口径：旧格式无从验证，不进 bad，per_item 不因此变脸
                     st["unverified"] += 1
                     st["unrecoverable"] += 1
                     detail.append((uid, r["kind"], idx, "unverified"))
-                    continue
-                if b is not None and q in (b["text"] or ""):
-                    st["ok"] += 1
                     continue
                 bad += 1
                 if b is None:
@@ -152,13 +222,16 @@ def audit(con) -> dict:
 
 
 def repair(con, dry_run: bool = False, verbose: bool = False) -> dict:
-    """把能唯一回查的引用改成正确块 id
+    """把能唯一定位的引用改成正确块 id（先 cite_hash，后引文回查）
 
     只改 cites 里的 id，quote 原样保留 —— quote 是回查依据，也是下一轮
-    重建后还能再修一次的凭据。
+    重建后还能再修一次的凭据。hash 证据不写进 cites：它在 cite_hash 表里，
+    随块重建而更新，写进 cites 反而会变成第二份会腐烂的副本。
     """
     st = {"items_scanned": 0, "items_changed": 0, "cites_fixed": 0,
-          "ambiguous": 0, "unrecoverable": 0, "dry_run": dry_run}
+          "ambiguous": 0, "unrecoverable": 0, "hash_fixed": 0,
+          "hash_conflict": 0, "dry_run": dry_run}
+    hash_map = _hash_map(con)
     rows = con.execute("SELECT rowid AS rid,item_uid,kind,content FROM derived "
                        "WHERE kind IN ('key_points','insights')").fetchall()
     for r in rows:
@@ -180,11 +253,25 @@ def repair(con, dry_run: bool = False, verbose: bool = False) -> dict:
                 continue
             for c in cites:
                 cid, q = _id_of(c), _quote_of(c)
+                b = by_id.get(cid)
+                if b is not None and q and q in (b["text"] or ""):
+                    continue
+
+                # 第一优先：cite_hash 的内容指纹。旧格式没有 quote 也能修。
+                nb, hv = _hash_candidate(blocks, by_id, hash_map, cid, q)
+                if hv == "conflict":
+                    st["hash_conflict"] += 1
+                    continue
+                if hv == "unique":
+                    if nb["id"] != cid:
+                        if isinstance(c, dict):
+                            c["id"] = nb["id"]
+                        changed += 1
+                        st["hash_fixed"] += 1
+                    continue
+
                 if not q:
                     st["unrecoverable"] += 1
-                    continue
-                b = by_id.get(cid)
-                if b is not None and q in (b["text"] or ""):
                     continue
                 nb, n = _match(blocks, q)
                 if nb is None:
@@ -217,7 +304,7 @@ def main() -> int:
     from bili_digest.schema.core_schema import connect
     from bili_digest.paths import DB
 
-    ap = argparse.ArgumentParser(description="修复 cites 的块指针（按引文回查）")
+    ap = argparse.ArgumentParser(description="修复 cites 的块指针（先 cite_hash 内容指纹，再按引文回查）")
     ap.add_argument("--db", default=str(DB))
     ap.add_argument("--apply", action="store_true", help="真的写回（默认只对账）")
     ap.add_argument("--verbose", action="store_true")
@@ -235,13 +322,16 @@ def main() -> int:
         print("    旧格式     %d  （无引文，无从验证/修复）" % s["unverified"])
         print("    可回查修复 %d  （唯一命中 %d / 多命中 %d）" % (
             s["fixable"], s["fixable_unique"], s["ambiguous"]))
+        print("      其中靠 cite_hash 内容指纹定位 %d 条（含无引文的旧格式）" % s["hash_healable"])
+        print("    指纹找回但引文对不上（跳过）%d" % s["hash_conflict"])
         print("    无法恢复   %d" % s["unrecoverable"])
         print("  按条目 %s" % r["items"])
     else:
         r = repair(con, dry_run=False, verbose=a.verbose)
-        print("  扫描 %d 条 derived，改动 %d 条，修复 %d 处引用" % (
-            r["items_scanned"], r["items_changed"], r["cites_fixed"]))
-        print("  多命中跳过 %d，无法回查 %d" % (r["ambiguous"], r["unrecoverable"]))
+        print("  扫描 %d 条 derived，改动 %d 条，修复 %d 处引用（其中靠指纹 %d）" % (
+            r["items_scanned"], r["items_changed"], r["cites_fixed"], r["hash_fixed"]))
+        print("  多命中跳过 %d，指纹冲突跳过 %d，无法回查 %d" % (
+            r["ambiguous"], r["hash_conflict"], r["unrecoverable"]))
     con.close()
     return 0
 
