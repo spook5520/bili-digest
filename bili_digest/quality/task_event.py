@@ -130,8 +130,9 @@ def stuck_by_stage(con: sqlite3.Connection, only_empty: bool = True) -> dict:
     为什么取 104 而不是 92：只有 meta 块（标题/时长/封面）的条目，
     读者点开同样拿不到任何内容，和「完全无块」一样是空壳。
 
-    返回 {"<stage>/<type>": [item_uid, ...]}，外加 "no_event" 一档
-    （从未被记录过任何阶段事件的条目）与 "in_library"（已有块、不算空壳）。
+    返回 {"<stage>/<type>": [item_uid, ...]}，外加特殊桶：
+      "no_event"  —— 从未被记录过任何阶段事件（最可能是没跑过）
+      "in_library"—— 仅 only_empty=False 时出现：已有可读内容块，已落成、不算空壳
     """
     if not _table_exists(con):
         return {"no_event": []}
@@ -146,10 +147,21 @@ def stuck_by_stage(con: sqlite3.Connection, only_empty: bool = True) -> dict:
         rows = con.execute("SELECT uid FROM item").fetchall()
     out: dict = {}
     for (uid,) in rows:
-        ev = latest(con, uid)
-        key = "%s/%s" % (ev["stage"], ev["type"]) if ev else "no_event"
+        if not only_empty and _has_readable_blocks(con, uid):
+            key = "in_library"
+        else:
+            ev = latest(con, uid)
+            key = "%s/%s" % (ev["stage"], ev["type"]) if ev else "no_event"
         out.setdefault(key, []).append(uid)
     return out
+
+
+def _has_readable_blocks(con: sqlite3.Connection, uid: str) -> bool:
+    """条目是否有可读内容块（subtitle/comment/danmaku）；有即不算空壳。"""
+    return con.execute(
+        "SELECT 1 FROM content_block b WHERE b.item_uid=? "
+        "AND b.kind IN ('subtitle','comment','danmaku') LIMIT 1", (uid,)
+    ).fetchone() is not None
 
 
 def report(con: sqlite3.Connection) -> int:
