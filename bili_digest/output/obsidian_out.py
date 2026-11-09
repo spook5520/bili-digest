@@ -1229,9 +1229,33 @@ def _merge_user_notes(old: str, new: str) -> str:
     return new
 
 
+def _claimed_uid(old: str) -> str | None:
+    """从旧笔记的 frontmatter 读 uid —— 它就是现成的「认领标记」。
+
+    bz-reader 的 export.ts 往导出文件塞 `<!-- bz-reader:export -->` + bookId，
+    覆盖前先认领，避免把用户手写笔记当成自己的产物冲掉。本项目不用另加标记：
+    frontmatter 第一行就有 `uid: "bilibili:BV…"`，是生成物自带、机器可读、
+    Bases 也能查的主键。少一个契约，少一处漂移。
+    """
+    if not old.startswith("---\n"):
+        return None
+    end = old.find("\n---", 4)
+    if end < 0:
+        return None
+    for line in old[4:end].splitlines():
+        if line.startswith("uid:"):
+            return line[4:].strip().strip('"\'') or None
+    return None
+
+
 def write_note(con: sqlite3.Connection, item_uid: str, vault: str | Path,
-               subdir: str = "B站", **kw) -> Path:
-    """把笔记写进 Obsidian vault"""
+               subdir: str = "B站", *, dry: bool = False,
+               stats: dict | None = None, **kw) -> Path:
+    """把笔记写进 Obsidian vault
+
+    dry    只算不写，配合 stats 看「这次会动几篇」。
+    stats  可选出参：{changed, action, path}，供批量导出做幂等统计。
+    """
     vault = Path(vault)
     outdir = vault / subdir
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1263,13 +1287,46 @@ def write_note(con: sqlite3.Connection, item_uid: str, vault: str | Path,
         except OSError:
             pass
 
-    # 已有文件时先合并用户手写内容，再覆盖
+    # 已有文件时：先认领 → 合并用户手写内容 → 幂等判断 → 原子写
+    old = None
     if path.exists():
         try:
-            text = _merge_user_notes(path.read_text(encoding="utf-8"), text)
+            old = path.read_text(encoding="utf-8")
+        except OSError:
+            old = None
+        if old:
+            claimed = _claimed_uid(old)
+            if claimed and claimed != item_uid:
+                raise SystemExit(
+                    "%s 的 frontmatter uid=%s，与要写的 %s 不一致 —— "
+                    "疑似文件名撞车，拒绝覆盖（改名请人工处理）"
+                    % (path.name, claimed, item_uid))
+            text = _merge_user_notes(old, text)
+
+    changed = (old != text) or not path.exists()
+    if stats is not None:
+        stats.update({"changed": changed, "path": str(path),
+                      "action": "skip" if not changed else
+                                ("dry" if dry else "write")})
+    # 内容一字未变就不写。frontmatter 刻意不写生成时间、只写 gen_src_hash，
+    # 就是为了让「源没变 → 文件不变 → 没有 diff」成立（见 build_frontmatter 注释）；
+    # 直接覆盖会改 mtime，让 Obsidian 重载 1271 篇、也给 job_log 记下
+    # 一批【根本没发出去】的 publish 动作。
+    if dry or not changed:
+        return path
+
+    # 原子写：同目录 .tmp → os.replace。原先裸 write_text，中途失败或
+    # Obsidian 抢读会留下半截文件；同目录保证 rename 不跨卷。
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        _os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
         except OSError:
             pass
-    path.write_text(text, encoding="utf-8")
     # 发布落账：发出去的动作必须留痕，否则「发布 → 反馈」这一环不可观测。
     # 实测：vault 里 1372 篇笔记全量重导过，而 job_log 844 行里 publish 一条都没有 ——
     # 回路第一环不是空的，是看不见的（看不见的环节进不了任何回路）。
@@ -1285,7 +1342,8 @@ def write_note(con: sqlite3.Connection, item_uid: str, vault: str | Path,
 _BIDIR_CACHE = {}
 
 
-def related_bidirectional(con, limit: int = 8, force: bool = False) -> dict:
+def related_bidirectional(con, limit: int = 8, force: bool = False,
+                          vault: str | Path | None = None) -> dict:
     """只保留【互相推荐】的那些对 —— 语义检索的 top-N 天然不对称
 
     为什么需要：实测 1252 篇有「## 相关笔记」段，链接 3695 条，
@@ -1335,7 +1393,7 @@ def related_bidirectional(con, limit: int = 8, force: bool = False) -> dict:
                             "item_id": row["item_id"] if row else ""})[:-3]
         own[u] = me
         try:
-            r = suggest_related(con, u, limit=limit)
+            r = suggest_related(con, u, limit=limit, vault=vault)
         except Exception:
             picks[u] = set()
             continue
@@ -1362,11 +1420,39 @@ def related_bidirectional(con, limit: int = 8, force: bool = False) -> dict:
     return out
 
 
+# 「磁盘上已有同 uid 的旧文件名」索引，按 vault 缓存。
+# 为什么提到模块级：suggest_related 在全量导出时会被调 868 次，
+# 若每次都 glob("*.md")，就是 868 × 1289 次 stat。索引一次建好复用。
+_DISK_NAME_INDEX: dict[str, dict[str, str]] = {}
+
+
+def _disk_name_index(vault: str | Path | None) -> dict[str, str]:
+    if vault is None:
+        return {}
+    key = str(Path(vault).resolve())
+    if key in _DISK_NAME_INDEX:
+        return _DISK_NAME_INDEX[key]
+    idx: dict[str, str] = {}
+    try:
+        for p in (Path(vault) / "B站").glob("*.md"):
+            m = re.search(r" \(([^()]+)\)\.md$", p.name)
+            if m:
+                idx.setdefault(m.group(1), p.name[:-3])
+    except OSError:
+        pass
+    _DISK_NAME_INDEX[key] = idx
+    return idx
+
+
 def suggest_related(con: sqlite3.Connection, item_uid: str,
-                    limit: int = 8) -> dict:
+                    limit: int = 8, vault: str | Path | None = None) -> dict:
     """推荐相关笔记（供双链），基于标签与同 UP
 
     这只是基于元数据的粗关联；语义关联交由检索层（向量）负责。
+
+    vault  磁盘优先查旧文件名时用。**不传就不查磁盘**（退回 note_filename），
+           不猜路径 —— 项目里 find_vault() 曾因候选顺序找到 Documents 下的空库，
+           隐式探测会悄悄把双链指向另一个 vault 的文件名。
     """
     row = con.execute("SELECT author_uid,author_name FROM item WHERE uid=?",
                       (item_uid,)).fetchone()
@@ -1392,24 +1478,10 @@ def suggest_related(con: sqlite3.Connection, item_uid: str,
     #     write_moc  写的是「…GNU／Linux… (BV1y3enzNEVQ)」（新名，现算）
     #   于是 2026-11-09 改 / -> ／ 之后，_主题 目录里冒出 122 个悬空链接。
     #   现在先查磁盘：有同 pid 后缀的旧文件就用它的名字。
-    _disk_cache = {}
+    _idx = _disk_name_index(vault)
 
     def _disk_name(pid):
-        if not pid:
-            return None
-        if pid in _disk_cache:
-            return _disk_cache[pid]
-        suffix = " (%s).md" % pid
-        hit = None
-        try:
-            for old in (vault / "B站").glob("*.md"):
-                if old.name.endswith(suffix):
-                    hit = old.name[:-3]
-                    break
-        except OSError:
-            pass
-        _disk_cache[pid] = hit
-        return hit
+        return _idx.get(pid) if pid else None
 
     def link(title, pid):
         return _disk_name(pid) or note_filename({"title": title, "item_id": pid})[:-3]
@@ -1809,7 +1881,7 @@ if __name__ == "__main__":
     elif a.uid and a.vault:
         d = collect_derived(c, a.uid)
         p = write_note(c, a.uid, a.vault, a.subdir,
-                       related=suggest_related(c, a.uid),
+                       related=suggest_related(c, a.uid, vault=a.vault),
                        summary=d.get("summary"),
                        key_points=d.get("key_points"),
                        insights=d.get("insights"),

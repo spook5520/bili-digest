@@ -253,12 +253,18 @@ def main() -> int:
                    help="导出所有档位（含 cache 与 discarded）")
     p.add_argument("--list", action="store_true", help="只列出待输出条目")
     p.add_argument("--limit", type=int, default=30)
+    p.add_argument("--derived-only", action="store_true",
+                   help="只重导有 summary 的条目（修 collect_derived 后补回摘要用）")
+    p.add_argument("--dry", action="store_true",
+                   help="只算不写：报出会改动几篇，不碰 vault 也不改库")
     p.set_defaults(fn=cmd_note)
 
     p = sub.add_parser("index", help="建/更新向量索引")
     p.add_argument("--dtype", default="f16", choices=["f32", "f16", "i8"])
     p.add_argument("--rebuild", action="store_true",
                    help="清空重建（回收孤儿向量；全量编码，6 万块约 5~7 分钟）")
+    p.add_argument("--adopt-baseline", action="store_true",
+                   help="只补记当前 embedding 基线，不重建索引（确认磁盘索引已是该模型时用）")
     p.set_defaults(fn=cmd_index)
 
     p = sub.add_parser("search", help="混合检索")
@@ -477,3 +483,9 @@ def main() -> int:
     # 检查类命令返回语义退出码（0/2/3）；其余命令返回 None → 0。
     # 返回值必须往上抛，否则 P0 与「一切正常」在脚本眼里是同一个信号。
     return a.fn(a) or 0
+
+
+# 让 `python -m bili_digest.cli.main <cmd>` 与 `kb <cmd>` 等价。
+# 此前只有 entry point 一条入口，脚本里直接调用只能绕 sys.argv 手工构造。
+if __name__ == "__main__":
+    raise SystemExit(main())

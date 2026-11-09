@@ -420,7 +420,15 @@ def cmd_note(a) -> None:
     if not a.vault:
         raise SystemExit("需要 --vault 指定 Obsidian vault 路径")
     uids = a.uid or []
-    if a.all:
+    if getattr(a, "derived_only", False):
+        # 按「有没有提炼结果」圈定，而不是按 lifecycle 档位。
+        # 实测 868 篇 summary 全在 knowledge(414) + raw(454)，恰好都落在
+        # --all 的默认档位里；但档位会随 retier 漂移，用 derived 本身当判据
+        # 才是稳定的 —— 重导的目的就是把已有的提炼结果补回 vault。
+        uids = [r[0] for r in con.execute(
+            "SELECT DISTINCT item_uid FROM derived WHERE kind='summary' "
+            "AND content IS NOT NULL AND content != '' ORDER BY item_uid")]
+    elif a.all:
         # 注意列名是 item_uid（lifecycle 表），不是 uid ——
         # 这条分支此前没被跑过（没人用 --all 导出过笔记），错误一直藏着
         #
@@ -450,13 +458,15 @@ def cmd_note(a) -> None:
     _bidir = {}
     if len(uids) > 1:
         try:
-            _bidir = oo.related_bidirectional(con)
+            _bidir = oo.related_bidirectional(con, vault=a.vault)
         except Exception:
             _bidir = {}
+    _dry = bool(getattr(a, "dry", False))
+    _tally = {"write": 0, "skip": 0, "dry": 0, "error": 0}
     for uid in uids:
         try:
             if _bidir:
-                rel = oo.suggest_related(con, uid) or {}
+                rel = oo.suggest_related(con, uid, vault=a.vault) or {}
                 _allow = set(_bidir.get(uid) or ())
                 # ★ 双向优先 + 总数上限 6（2026-11-04，由 2 提到 6）
                 #
@@ -499,27 +509,51 @@ def cmd_note(a) -> None:
                         break
                 rel = {"相关": _picked2} if _picked2 else {}
             else:
-                rel = oo.suggest_related(con, uid)
+                rel = oo.suggest_related(con, uid, vault=a.vault)
             # 取 LLM 提炼结果（含证据编号）一并写入笔记。
             # 用 oo.collect_derived 而不是在这里再取一遍 —— 两条入口
             # （本命令与 obsidian_out 的 CLI）各写一遍时，CLI 那条漏了整件事。
             d = oo.collect_derived(con, uid)
+            _st = {}
             p = oo.write_note(con, uid, a.vault, a.subdir, related=rel,
                               summary=d.get("summary"),
                               key_points=d.get("key_points"),
                               insights=d.get("insights"),
                               topics=d.get("topics"),
-                              evidence_ids=d.get("evidence_ids"))
-            lc.touch(con, uid)
-            print(f"  {p.name}")
+                              evidence_ids=d.get("evidence_ids"),
+                              dry=_dry, stats=_st)
+            _act = _st.get("action", "write")
+            _tally[_act] = _tally.get(_act, 0) + 1
+            if not _dry:
+                lc.touch(con, uid)
+            if _dry:
+                print(f"  [{'会改' if _st.get('changed') else '不变'}] {p.name}")
+            elif _act != "skip":
+                print(f"  {p.name}")
         except SystemExit as e:
+            _tally["error"] += 1
             print(f"  {uid}: {e}")
+    print(f"  —— 共 {len(uids)} 篇：写 {_tally['write']} · 不变 {_tally['skip']}"
+          f" · dry {_tally['dry']} · 失败 {_tally['error']}")
     con.commit()
     con.close()
 
 
 def cmd_index(a) -> None:
+    from bili_digest.retrieve import index_state as _ist
     con = db_of(a)
+    # ★ 模型换代判废（2026-11-09）。只对【向量索引】生效，不碰 derived 文本：
+    #   换 LLM 不会让旧摘要失效，换 embedding 会让旧向量落进另一个空间。
+    #   paths.py 里那行「换模型务必重建索引」此前只是注释，没有机器拦截。
+    if getattr(a, "adopt_baseline", False):
+        v = _ist.mark(con)
+        print(f"  已补记 embedding 基线：{v}")
+        print("  【这只改记账，不重建索引】—— 仅在确认磁盘索引确由该模型生成时使用。")
+        con.close()
+        return
+    _st = _ist.guard(con, rebuild=bool(getattr(a, "rebuild", False)))
+    if _st["status"] == "stale":
+        print("  [!] 检测到 embedding 换代；--rebuild 走全量重建，完成后写回新基线。")
     # --rebuild：清空重建。
     #
     # 为什么必须给一个入口（实测查出来的缺口）：
@@ -568,6 +602,8 @@ def cmd_index(a) -> None:
                       f"→ FTS {_fts} 条")
         except Exception as _e:
             print(f"  [!] FTS 清理跳过：{type(_e).__name__}: {_e}")
+        # 重建【成功】之后才写基线：写早了会把一次失败的重建记成「已是新模型」。
+        print(f"  embedding 基线 → {_ist.mark(con)}")
         con.close()
         return
     vi = rc.VectorIndex(a.vec, dtype=a.dtype)
