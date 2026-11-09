@@ -453,7 +453,7 @@ def _provenance(con: sqlite3.Connection, item_uid: str) -> dict:
         out["what"] = "has-transcript" if _tx else "no-transcript"
         # ★ evidence_basis：这条笔记的「依据」建立在什么之上（2026-11-04）
         #
-        #   为什么加这个字段：实测 886 条 summary 里 807 条（91%）是从评论推的，
+        #   为什么加这个字段：实测 868 条 summary 里 807 条（93%）是从评论推的，
         #   而这件事【从摘要本身看不出来】—— 它读起来和从正文提炼的一模一样。
         #
         #   更麻烦的是它是一条推断链而不只是一层转述（Shumailov et al., Nature 2024
@@ -790,11 +790,17 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
                     lines.append(f"- {txt}　<small>〔{_q0}…〕</small>")
                 else:
                     # 〔推〕= 模型推断。有 cites 就是「有出处」，没有就是〔推〕。
-                    # 现有 886 条 key_points 全部没有 cites —— 全标〔推〕恰是事实，
-                    # 比什么都不标诚实，且零成本（不需要重跑提炼）。
+                    #
+                    # ★ 数字更新（2026-11-09）。原文写「现有 886 条 key_points
+                    #   全部没有 cites」，而实测早已不是：
+                    #     key_points  6374 条带 quote / 1864 条不带
+                    #     insights    2047 条带 / 1416 条不带
+                    #   886 那个数是更早一版库的规模，后来提炼补了 cites，
+                    #   注释没跟着改 —— 而它看上去像实测，最容易误导下一个人。
+                    #   判断逻辑本身没变：有 cites 标出处，没有标〔推〕。
                     lines.append(f"- 〔推〕{txt}")
             else:
-                # 纯字符串要点（实测 886 条全是这种，没有 cites）——
+                # 纯字符串要点（实测 523 条是这种，没有 cites）——
                 # 无法判断来源，所以行级标〔推〕。这比段首声明更实用：
                 # 标记跟着内容走，复制走仍在，扫读每行都有，对 AI 也在同一行。
                 lines.append(f"- 〔推〕{p}")
@@ -813,7 +819,7 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
         #   前缀只在行首有效 —— 扫读时第一个被跳过，对 AI 更无效（与正文同层级）。
         #
         #   但现在做不了物理隔离：要点根本没有来源字段。所以先【诚实标注」，
-        #   而不是假装它们都有出处。重跑 886 条补 cites 约 ¥7.4 且结果会变，
+        #   而不是假装它们都有出处。重跑 868 条补 cites 约 ¥7.2 且结果会变，
         #   留到下一次批量提炼时一起做。
         # ★ 段首声明改行级标记（2026-11-04）。段首声明的问题是：",
         #   ① 在段首，读者要记住它再读下面 N 条；② 复制一条出去，声明不跟着走。",
@@ -1701,7 +1707,7 @@ def write_moc(con: sqlite3.Connection, vault: str | Path, min_members: int = 3,
         #   **人要的是「宽入口」，不是「精确分类」**。而宽入口的价值在于
         #   「能在 142 个标题里决定点哪个」，那需要摘要，不需要更细的分类。
         #
-        #   数据现成：derived 表 886 条 summary，零成本（一条批量 SQL，不做 N+1）。
+        #   数据现成：derived 表 868 条 summary，零成本（一条批量 SQL，不做 N+1）。
         _sum = {}
         try:
             _ids = ["bilibili:" + pid for _, pid in members if pid]
@@ -1789,7 +1795,7 @@ def write_moc(con: sqlite3.Connection, vault: str | Path, min_members: int = 3,
             _s = _sum.get("bilibili:" + (pid or "")) or ""
             # ★ 跳过元信息开头（2026-11-04）。
             #
-            #   实测 886 条 summary 普遍以「这是 UP 主「X」的…时长 44 分 28 秒，围绕…」开头 ——
+            #   实测 868 条 summary 普遍以「这是 UP 主「X」的…时长 44 分 28 秒，围绕…」开头 ——
             #   前半句回答的是「这是什么视频」，不是「这视频讲了什么」。
             #   而 MOC 需要的是后者：**人在 52 个标题里要决定点哪个，靠的是内容一句。**
             #

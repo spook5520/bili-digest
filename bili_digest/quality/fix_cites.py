@@ -63,7 +63,24 @@ def _hash_map(con) -> dict:
         return {}   # 老库没这张表时退化成原来的引文-only 行为
 
 
-def _hash_candidate(blocks, by_id, hash_map, cid, q):
+def _block_index(blocks) -> tuple:
+    """每个 item 一次建好 id / hash 两份索引 → (by_id, by_hash)
+
+    为什么必须预建：seg_boundary 在切段后会自动调 repair()（真写），
+    那里的规模是「全库 7000+ 条坏引用 × 单 item 最多 7324 块」。
+    若每条 cite 都线性扫一遍 blocks 找 hash，就是几千万次比较 ——
+    和 868×1289 次 stat 是同一类空转。索引把复杂度压成 O(块数 + 引用数)。
+    """
+    by_id = {b["id"]: b for b in blocks}
+    by_hash = {}
+    for b in blocks:
+        h = b.get("hash")
+        if h:
+            by_hash.setdefault(h, set()).add(b["id"])
+    return by_id, by_hash
+
+
+def _hash_candidate(by_hash, by_id, hash_map, cid, q):
     """hash 能否把这条引用唯一定位回一个块 → (新块 or None, 结论)
 
     结论三态：'unique'（可写回）、'conflict'（找得到但引文不符，不写）、
@@ -79,7 +96,7 @@ def _hash_candidate(blocks, by_id, hash_map, cid, q):
         # q 对不上，说明引文本来就来自别处，hash 也救不了；若 q 为空，
         # 那是「无从验证」而非「可修复」。别把它算成战果。
         return None, None
-    ids = {b["id"] for b in blocks if b.get("hash") == h}
+    ids = by_hash.get(h) or set()
     if len(ids) != 1:
         return None, None
     nb = by_id.get(next(iter(ids)))
