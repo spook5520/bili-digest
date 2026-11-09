@@ -88,7 +88,13 @@ _*.py
 !**/__init__.py
 !bili_digest/__main__.py
 !bili_digest/*/__init__.py
+# ★ .env 的临时副本也要挡（2026-11-09）。原文只写 ".env"，
+#   而实测一个 ".env.498382069"（317 字节，2026-11-07 某个临时操作留下的）
+#   绕过了这条规则被提交进 0494ff0 —— 精确匹配挡不住带后缀的变体。
+#   .env.example 是模板，要留在库里。
 .env
+.env.*
+!.env.example
 
 # 索引生成物（由 build_context_index.py 写出，每次跑都变）
 kb-context.md
