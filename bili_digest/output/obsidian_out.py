@@ -119,10 +119,18 @@ def note_filename(item: dict) -> str:
       pid 后缀也从 [pid] 改成 (pid) —— 圆括号不与双链语法冲突。
     """
     title = (item.get("title") or "未命名").strip()
-    # ★ / 用全角 ／ 代替 _（2026-11-09）：文件名不能用 /，但 "_" 让
-    #   「CI/CD」变成「CI_CD」，双链里读起来像变量名。全角 ／ 同样合法、
-    #   视觉上仍是斜杠。其余字符（\\ : * ? " < > |）继续用 _。
-    title = re.sub(r'[\\:*?"<>|]', "_", title).replace("/", "／")
+    # ★ / 回退成 _（2026-11-09）。当天曾改成全角 ／ 想让「CI/CD」可读，
+    #   但那条改动引入了更贵的代价：
+    #
+    #     write_note 有一条「磁盘上已有同 uid 的旧文件就沿用旧名」的规则
+    #     （本文件 1247 行），因为改名会让所有 [[双链]] 静默失效。
+    #     于是 / -> ／ 之后，磁盘上留着旧名「…GNU_Linux…」，而 write_moc
+    #     现算新名「…GNU／Linux…」—— 两处口径分叉，_主题 目录里立刻
+    #     冒出 122 个悬空链接（涉及 48 个目标）。
+    #
+    #   收益是 2 篇文件名好看一点，代价是 122 个断链 —— 不成比例。
+    #   可读性另有出路：[[文件名|显示别名]]，只改显示不动锚点。需要时再加。
+    title = re.sub(r'[\\/:*?"<>|]', "_", title)
     title = title.replace("[", "【").replace("]", "】")
     # ★ # 也必须清理，而且比方括号更隐蔽：
     #   Obsidian 的 [[笔记#小节]] 语法里 # 是「跳到某小节」的分隔符，
@@ -1377,8 +1385,34 @@ def suggest_related(con: sqlite3.Connection, item_uid: str,
     # 于是笔记里写出 [[标题 [BV号]]]，而磁盘上的文件叫「标题 (BV号).md」：
     # 【双链是断的】，Obsidian 匹配不到任何文件。
     # 现在两处都由 note_filename 生成，不会再分叉。
+    # ★ 磁盘优先（2026-11-09）。write_note 有一条「磁盘上已有同 uid 的旧文件
+    #   就沿用旧名」的规则（本文件 1247 行），因为改名会让所有 [[双链]] 静默失效。
+    #   而这里此前只算 note_filename —— 两处口径分叉：
+    #     write_note 写的是「…GNU_Linux… (BV1y3enzNEVQ).md」（旧名，沿用）
+    #     write_moc  写的是「…GNU／Linux… (BV1y3enzNEVQ)」（新名，现算）
+    #   于是 2026-11-09 改 / -> ／ 之后，_主题 目录里冒出 122 个悬空链接。
+    #   现在先查磁盘：有同 pid 后缀的旧文件就用它的名字。
+    _disk_cache = {}
+
+    def _disk_name(pid):
+        if not pid:
+            return None
+        if pid in _disk_cache:
+            return _disk_cache[pid]
+        suffix = " (%s).md" % pid
+        hit = None
+        try:
+            for old in (vault / "B站").glob("*.md"):
+                if old.name.endswith(suffix):
+                    hit = old.name[:-3]
+                    break
+        except OSError:
+            pass
+        _disk_cache[pid] = hit
+        return hit
+
     def link(title, pid):
-        return note_filename({"title": title, "item_id": pid})[:-3]
+        return _disk_name(pid) or note_filename({"title": title, "item_id": pid})[:-3]
 
     # ★ 走图谱边，而不是只查 tag/author。
     #   edge 表有 18739 条边（shared_topic 15926 / same_batch 1392 /

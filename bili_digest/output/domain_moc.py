@@ -182,7 +182,7 @@ def _db_unique(con: sqlite3.Connection, topics: list[str]) -> int | None:
 
 
 def _render(name: str, rows: list[tuple[str, int]], total: int,
-            fallback: int, stale: list[str]) -> str:
+            fallback: int, stale: list[str], on_disk: set[str] | None = None) -> str:
     L = ["---", "type: domain", "name: %s" % _yaml(name),
          "mocs: %d" % len(rows), "members: %d" % total,
          "generator: %s" % GENERATOR, "---", "",
@@ -197,10 +197,18 @@ def _render(name: str, rows: list[tuple[str, int]], total: int,
         target = ("%s/%s" % (MOC_DIR, moc)) if moc == name else moc
         mark = ""
         if moc in HUBS:
-            mark = " · 兜底桶"
+            mark = " · 泛"
         elif moc in ALIASES:
-            mark = " · 重复节点"
-        L.append("- [[%s]] · %d 条%s" % (target, n, mark))
+            mark = " · 同义"
+        # ★ 没生成 MOC 的主题不能写成双链（2026-11-09）。
+        #   实测 _领域 里有 13 个悬空：那些成员的主题成员数 < 3，
+        #   write_moc 不给它们建页（「几百个只连一条线的孤儿节点反而把图弄脏」），
+        #   于是 [[X]] 指向一个不存在的文件 —— Obsidian 不报错，只在 Graph View
+        #   里留一个孤立小点。没有页的写成纯文本，形态信息一样不少。
+        if on_disk and moc in on_disk:
+            L.append("- [[%s]] · %d 条%s" % (target, n, mark))
+        else:
+            L.append("- %s · %d 条%s" % (moc, n, mark))
     # ★ 标记改成读者视角（2026-11-09）。原文是
     #   「兜底桶 = 超类/形式，不是具体主题」「重复节点 = 与另一个 MOC 同义」——
     #   那是分类逻辑的内部名字（HUBS / ALIASES 两个集合），
@@ -279,7 +287,7 @@ def write_domains(con: sqlite3.Connection, vault: str | Path,
         res["domains"][name] = {"mocs": len(rows), "members": unique,
                                 "fallback": fallback, "stale": stale,
                                 "top": rows[0][0] if rows else ""}
-        rendered[name] = _render(name, rows, unique, fallback, stale)
+        rendered[name] = _render(name, rows, unique, fallback, stale, on_disk)
         res["covered"] += len(rows)
         res["stale"] += stale
 
