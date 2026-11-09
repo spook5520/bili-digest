@@ -201,16 +201,27 @@ def _render(name: str, rows: list[tuple[str, int]], total: int,
         elif moc in ALIASES:
             mark = " · 重复节点"
         L.append("- [[%s]] · %d 条%s" % (target, n, mark))
+    # ★ 标记改成读者视角（2026-11-09）。原文是
+    #   「兜底桶 = 超类/形式，不是具体主题」「重复节点 = 与另一个 MOC 同义」——
+    #   那是分类逻辑的内部名字（HUBS / ALIASES 两个集合），
+    #   读者看到的是一句需要先懂实现才读得懂的话。
+    #   改成：标「泛」表示「这页收的是很宽的一类东西」，标「同义」表示
+    #   「这页与另一页说的是同一件事」—— 两者都不需要知道集合叫什么。
     _notes = []
     if HUBS & {m for m, _ in rows}:
-        _notes.append("兜底桶 = 超类/形式，不是具体主题")
+        _notes.append("标「泛」的主题涵盖很宽，不是具体话题")
     if ALIASES & {m for m, _ in rows}:
-        _notes.append("重复节点 = 与另一个 MOC 同义")
+        _notes.append("标「同义」的主题与另一页讲的是同一件事")
     if _notes:
-        L += ["", "> %s。两者都只为不断链而保留。" % "；".join(_notes)]
+        L += ["", "> %s。保留它们只为链接不断，不代表它们值得单独看。" % "；".join(_notes)]
     if stale:
         # 写进正文而不是只打在终端：文件跟着 vault 走，终端输出不会。
-        L += ["", "## 映射表里有、库里暂无（被 write_moc 清理的超类）", "",
+        # ★ 标题不能写内部实现（2026-11-09）。原文是
+        #   「## 映射表里有、库里暂无（被 write_moc 清理的超类）」——
+        #   读者不知道 write_moc 是什么，也不知道「超类」指什么，
+        #   看到的是一个暴露了函数名的调试标签。
+        #   改成读者视角：这里列的是「概念上属于本领域、但当前没有笔记的主题」。
+        L += ["", "## 本领域暂无对应主题页", "",
               " · ".join("\u0060%s\u0060" % s for s in stale)]
     if fallback:
         L += ["", "> 其中 %d 个 MOC 的成员数取自文件 frontmatter"

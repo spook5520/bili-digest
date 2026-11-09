@@ -119,7 +119,10 @@ def note_filename(item: dict) -> str:
       pid 后缀也从 [pid] 改成 (pid) —— 圆括号不与双链语法冲突。
     """
     title = (item.get("title") or "未命名").strip()
-    title = re.sub(r'[\\/:*?"<>|]', "_", title)
+    # ★ / 用全角 ／ 代替 _（2026-11-09）：文件名不能用 /，但 "_" 让
+    #   「CI/CD」变成「CI_CD」，双链里读起来像变量名。全角 ／ 同样合法、
+    #   视觉上仍是斜杠。其余字符（\\ : * ? " < > |）继续用 _。
+    title = re.sub(r'[\\:*?"<>|]', "_", title).replace("/", "／")
     title = title.replace("[", "【").replace("]", "】")
     # ★ # 也必须清理，而且比方括号更隐蔽：
     #   Obsidian 的 [[笔记#小节]] 语法里 # 是「跳到某小节」的分隔符，
