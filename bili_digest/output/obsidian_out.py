@@ -1480,8 +1480,8 @@ def suggest_related(con: sqlite3.Connection, item_uid: str,
     # ★ 磁盘优先（2026-11-09）。write_note 有一条「磁盘上已有同 uid 的旧文件
     #   就沿用旧名」的规则（本文件 1247 行），因为改名会让所有 [[双链]] 静默失效。
     #   而这里此前只算 note_filename —— 两处口径分叉：
-    #     write_note 写的是「…GNU_Linux… (BV1y3enzNEVQ).md」（旧名，沿用）
-    #     write_moc  写的是「…GNU／Linux… (BV1y3enzNEVQ)」（新名，现算）
+    #     write_note 写的是「…GNU_Linux… (BVxxxxxxxxxx).md」（旧名，沿用）
+    #     write_moc  写的是「…GNU／Linux… (BVxxxxxxxxxx)」（新名，现算）
     #   于是 2026-11-09 改 / -> ／ 之后，_主题 目录里冒出 122 个悬空链接。
     #   现在先查磁盘：有同 pid 后缀的旧文件就用它的名字。
     _idx = _disk_name_index(vault)
