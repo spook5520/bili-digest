@@ -155,11 +155,30 @@ def check_kind_partition(verbose: bool = True, kinds=None) -> dict:
         try:
             kinds = {r[0] for r in con.execute("SELECT DISTINCT kind FROM derived")}
         except Exception as e:
-            # 读不到 ≠ 对账通过。把「我不知道」说成「数据变了」是另一种撒谎。
+            # ★ 「没初始化」和「读失败」必须分开报（2026-11-11）。
+            #
+            #   两者都让对账跑不起来，但含义相反：
+            #     no such table: derived   全新库，derived 还没建过 —— 预期
+            #     locked / I/O / readonly  库在那儿但读不出来 —— 故障
+            #
+            #   而两侧的职责本来就不同，这个差异是【有意】的：
+            #     sync_derived    是建库流程的一部分 —— 空库上强行拦会误伤，
+            #                     所以它跳过对账继续写
+            #     check_index     检查的是【已建好的库】—— 空库上 return 1
+            #                     是预期（CI 该红，因为「还没初始化」也得有人知道）
+            #   把这句话写在这里，是因为上一版用一句「两侧都不算通过」概括，
+            #   那句话把 no such table 这个例外吞掉了，于是差异看起来已经被消除。
+            _msg = str(e).lower()
+            _empty = "no such table" in _msg
             if verbose:
-                print("  ✗ derived kind 对账读库失败：%s" % type(e).__name__)
+                if _empty:
+                    print("  · derived 表尚未建立（全新库）—— 对账跳过；"
+                          "写入侧同样允许，检查侧在已建好的库上才判定")
+                else:
+                    print("  ✗ derived kind 对账读库失败：%s" % type(e).__name__)
             return {"ok": False, "both": [], "unmapped": [], "ghost": [],
-                    "error": type(e).__name__}
+                    "error": type(e).__name__,
+                    "not_initialized": _empty}
         finally:
             try:
                 con.close()
