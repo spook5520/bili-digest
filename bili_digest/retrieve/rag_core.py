@@ -339,6 +339,10 @@ _EXCLUDED = {k.strip() for k in
 LONG_QUERY_CHARS = int(_CFG.get("long_query_chars", 15))
 LONG_CHAT_PENALTY = float(_CFG.get("long_chat_penalty", 0.82))
 
+# refute：被明确判过错的提炼产物压后（见 weights.toml [scoring] 与 quality/refute.py）
+# 用下标而非 .get(默认) —— 缺键必须抛 ConfigError，沉默的默认会变成第二来源。
+REFUTE_PENALTY = float(_CFG["refute_penalty"])
+
 
 def cliff(hits: list, min_ratio: float = 0.6, min_keep: int = 2) -> dict:
     """相关度断崖：找分数排序里的「骤降点」
@@ -1875,6 +1879,14 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     # 而不是提供完整清单（那会让返回值膨胀，且返回值是给用户看的）。
     dropped = {}
 
+    # refute —— 被明确判过错的提炼产物压后，但保留在结果里（降权不是删）。
+    # 判定的唯一真源是 refute 表，每次检索读一次（表极小，一条 JOIN）。
+    # 不写进 content_block：sync_derived 有 hash 幂等跳过（migrate_unify_content.py:316），
+    # 而反驳一定发生在块写完之后，事后重跑 sync 永远补不上那个标记。
+    # 读侧表不存在即返回空集、不建表 —— 检索保持纯只读。
+    from bili_digest.quality.refute import refuted_pairs as _refuted_pairs
+    _refuted = _refuted_pairs(con)
+
     def _drop(_why: str, _bid: int) -> None:
         d = dropped.setdefault(_why, {"n": 0, "sample": []})
         d["n"] += 1
@@ -1952,6 +1964,12 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
                   else row["published_at"])
             rw = (1.0 - recency) + recency * _tp.recency_weight(ts)
 
+        # refute 降权：按 (item_uid, kind) 命中被判错的 derived 行。
+        # content_block 里这些 kind 只可能是 sync_derived 渲染出来的派生块
+        # （IMPORT_DERIVED 里 derived.kind 与 content_block.kind 同名），
+        # 不会误伤 subtitle / comment 等原始块。
+        rf = REFUTE_PENALTY if (row["item_uid"], row["kind"]) in _refuted else 1.0
+
         out.append({
             "block_id": row["id"], "item_uid": row["item_uid"],
             "kind": row["kind"], "offset_sec": row["offset_sec"],
@@ -1959,7 +1977,7 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
             "title": row["title"], "url": row["url"], "item_id": row["item_id"],
             "platform": row["platform"], "uploader": row["author_name"],
             "saved_at": row["saved_at"], "published_at": row["published_at"],
-            "score": sc * boost * rw * sw * kw,
+            "score": sc * boost * rw * sw * kw * rf,
         })
     out.sort(key=lambda x: -x["score"])
     if CITE_BONUS:

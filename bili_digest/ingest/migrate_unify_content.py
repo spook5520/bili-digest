@@ -16,13 +16,30 @@ migrate_unify_content —— 统一「内容」概念
   origin    'captured'（抓来的） | 'derived'（产出的）
   producer  'bili_digest' | 'seg_boundary' | 'extract' | 'human'
 
-导入范围（只导入「文本可检索」的派生物）：
-  ✓ derived.summary      条目摘要      检索价值最高
-  ✓ derived.key_points   知识要点
-  ✓ derived.insights     洞察（含证据时间戳）
-  ✓ annotation           人的批注（人的判断，之前完全不可见）
-  ✗ derived.topics       是标签不是正文；已用于 graph，导入反而污染检索
-  ✗ derived.scores       纯数值，无文本可检索
+导入范围（只导入「文本可检索」的派生物）
+
+  ★ 清单必须覆盖 derived 表里【每一种】kind（2026-11-11 补全）。
+    此前只列了一半，而后加的 seg_summary / growth / audience / material_state
+    一个都没写 —— 于是「某个 kind 该不该导入」这个决定散在两处：
+    这里是散文，代码里是字典，而代码不读散文，也没有机器对账。
+    实测 9 种 kind 里，唯一既不在导入清单、也不在排除说明的是 material_state。
+
+  导入（6 项，含 annotation 表）：
+  ✓ derived.summary        条目摘要      检索价值最高
+  ✓ derived.key_points     知识要点
+  ✓ derived.insights       洞察（含证据时间戳）
+  ✓ derived.seg_summary    分段摘要      比整条 summary 更细，检索更准
+  ✓ derived.growth         素材增长说明  少（实测 1 条），但文本可检索
+  ✓ annotation             人的批注（人的判断，之前完全不可见）
+
+  排除（4 种）：
+  ✗ derived.topics         是标签不是正文；已用于 graph，导入反而污染检索
+  ✗ derived.scores         纯数值，无文本可检索
+  ✗ derived.audience       观众视角是「别人怎么看」，不是内容本身；
+                           混进检索会让「视频讲了什么」被观众态度带偏
+  ✗ derived.material_state 增量提炼的素材指纹（kind/字数/块数的快照），
+                           是状态不是内容 —— 它存在的意义就是让下一轮
+                           判断「素材变了没有」，导进检索毫无用处
 
 用法：
   python migrate_unify_content.py --check     迁移前检查（不改库）

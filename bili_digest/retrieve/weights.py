@@ -47,7 +47,8 @@ def load(path=None):
     with p.open("rb") as f:
         raw = tomllib.load(f)
     sc = raw.get("scoring") or {}
-    missing = [k for k in ("literal_boost", "short_chars", "short_penalty") if k not in sc]
+    missing = [k for k in ("literal_boost", "short_chars", "short_penalty",
+                           "refute_penalty") if k not in sc]
     if missing:
         raise ConfigError(f"{p.name} 缺少 scoring.{missing}")
     kw = dict(sc.get("kind_weight") or {})
@@ -59,6 +60,9 @@ def load(path=None):
         "literal_boost": float(sc["literal_boost"]),
         "short_chars": int(sc["short_chars"]),
         "short_penalty": float(sc["short_penalty"]),
+        # ★ 必须进 cfg：只在 toml 里加键、load() 不读，就会重演下面那两个键的
+        #   「改了配置却永远拿到代码默认值」失效（详见 long_chat_penalty 注释）。
+        "refute_penalty": float(sc["refute_penalty"]),
         "kind_weight": {k: float(v) for k, v in kw.items()},
         # ★ 这两个键此前没进 cfg —— 于是 rag_core 里 `_CFG.get("long_chat_penalty", 0.82)`
         #   永远拿到默认值，改 toml 完全没效果。**改配置却读不到，是最难发现的一种失效**：
@@ -71,6 +75,7 @@ def load(path=None):
     _check_range("short_chars", cfg["short_chars"], 1, 400)
     _check_range("long_chat_penalty", cfg["long_chat_penalty"], 0.0, 1.0)
     _check_range("long_query_chars", cfg["long_query_chars"], 1, 500)
+    _check_range("refute_penalty", cfg["refute_penalty"], 0.0, 1.0)
     for k, v in cfg["kind_weight"].items():
         _check_range(f"kind_weight.{k}", v, 0.0, 2.0)
     return cfg

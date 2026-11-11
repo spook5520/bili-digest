@@ -47,6 +47,19 @@ long_chat_penalty = 0.70   # comment/danmaku/annotation 的额外系数
 #   0.50 → [seg_summary, summary, meta, key_points, subtitle_seg, insights]   ← 太狠，annotation 也掉
 # 0.70 是拐点：闲聊类退出，但「我的批注」仍在第 3 位（那是有信息的旁证）。
 
+# ── refute：人明确判定「这条结论错了」之后的排序降权 ──
+#
+# 与上面两个系数的差别：short_penalty / long_chat_penalty 压的是
+# 【统计上信息量低】的块，这一条压的是【已被判定为错】的结论。
+# 仍然不删除 —— 删了会让「曾被判错」消失，重提炼会原样写回来。
+# 见 bili_digest/quality/refute.py（判定的唯一真源在 refute 表）。
+#
+# ⚠ 未经评测集标定：0.30 只是保守起点，不是实测结论。
+#   唯一依据是「人判错该排在 evidence_mix=comment 的摘要(0.5)之后」。
+#   要改请先跑评测集、把 R@1/R@10 的读数补进这段注释 ——
+#   不要让它变成又一个「看上去像实测」的数。
+refute_penalty = 0.30
+
 [scoring.kind_weight]
 # 内容本身：信息密度最高，不与观众反应平权
 subtitle = 1.0
