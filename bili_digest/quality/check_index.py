@@ -125,7 +125,7 @@ def gc_vec_state(verbose: bool = True) -> dict:
         con.close()
 
 
-def check_kind_partition(verbose: bool = True) -> dict:
+def check_kind_partition(verbose: bool = True, kinds=None) -> dict:
     """每个 derived.kind 必须在「导入」或「排除」中恰好出现一次。
 
     ★ 为什么把这件事放进健康检查（2026-11-11）：
@@ -142,52 +142,44 @@ def check_kind_partition(verbose: bool = True) -> dict:
 
     返回 {"ok": bool, "both": [...], "unmapped": [...], "ghost": [...]}
     """
-    from bili_digest.ingest.migrate_unify_content import (
-        EXCLUDE_DERIVED, IMPORT_DERIVED)
+    from bili_digest.ingest.migrate_unify_content import classify_kinds
     from bili_digest.paths import DB
     from bili_digest.schema.core_schema import connect
-    con = connect(DB)
-    try:
-        kinds = {r[0] for r in con.execute("SELECT DISTINCT kind FROM derived")}
-    except Exception as e:
-        # ★ 读库失败【不能】当空集（2026-11-11）。吞成 set() 会让 ghost
-        #   变成「清单里 9 项全在、库里一个都没有」→ 报成「数据漂移」，
-        #   而真实原因是读不到库。那是把「我不知道」说成「数据变了」。
-        #   读不到 ≠ 对账通过：返回 ok=False，让调用方看见。
-        if verbose:
-            print("  ✗ derived kind 对账读库失败：%s" % type(e).__name__)
-        return {"ok": False, "both": [], "unmapped": [], "ghost": [],
-                "error": type(e).__name__}
-    finally:
-        # close 只在 finally 里做一次 —— 上一版 except 分支里也调了一遍，
-        # 是多余（close 幂等，但两处调用会让人误以为有两条关闭路径）。
+
+    # kinds 可注入 —— 测试要在不碰真实库的前提下验各档。
+    # 上一版硬编码 connect(DB)，于是「同一输入喂两处」只能靠外部搭台子
+    # （临时改 paths.DB、临时往 EXCLUDE_DERIVED 塞值），而那种验证
+    # 落不成测试，下次改动照样会漂。
+    if kinds is None:
+        con = connect(DB)
         try:
-            con.close()
-        except Exception:
-            pass
-    imp, exc = set(IMPORT_DERIVED), set(EXCLUDE_DERIVED)
-    both = sorted(imp & exc)
-    unmapped = sorted(kinds - imp - exc)
-    ghost = sorted((imp | exc) - kinds)
-    # ★ ghost 只告警，不算失败（2026-11-11）。
-    #
-    #   growth 在库里只有 1 条 derived、seg_summary 只有 8 条 ——
-    #   任何「只跑了部分提炼」的库（新库、刚清过、刚加过新 kind）都会
-    #   出现「清单里有、这批数据里没有」。那不是漂移，是还没跑到。
-    #   both 和 unmapped 才是真错误：前者同一条 kind 两处登记，
-    #   后者新加的 kind 没归属 —— 这两种任何库上都不该出现。
-    ok = not (both or unmapped)
+            kinds = {r[0] for r in con.execute("SELECT DISTINCT kind FROM derived")}
+        except Exception as e:
+            # 读不到 ≠ 对账通过。把「我不知道」说成「数据变了」是另一种撒谎。
+            if verbose:
+                print("  ✗ derived kind 对账读库失败：%s" % type(e).__name__)
+            return {"ok": False, "both": [], "unmapped": [], "ghost": [],
+                    "error": type(e).__name__}
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+    # 判据只有一份（classify_kinds），这里只负责呈现。
+    r = classify_kinds(kinds)
     if verbose:
-        if both:
-            print("  ✗ 同时出现在导入和排除：%s" % "、".join(both))
-        if unmapped:
-            print("  ✗ 既没导入也没排除（新 kind 必须二选一）：%s" % "、".join(unmapped))
-        if ghost:
+        if r["both"]:
+            print("  ✗ 同时出现在导入和排除：%s" % "、".join(r["both"]))
+        if r["unmapped"]:
+            print("  ✗ 既没导入也没排除（新 kind 必须二选一）：%s"
+                  % "、".join(r["unmapped"]))
+        if r["ghost"]:
             print("  · 清单有、这批数据里没有：%s（不是错误，可能还没跑到）"
-                  % "、".join(ghost))
-        if ok:
+                  % "、".join(r["ghost"]))
+        if r["ok"]:
             print("  ✓ derived kind 二选一覆盖：%d 种全部有归属" % len(kinds))
-    return {"ok": ok, "both": both, "unmapped": unmapped, "ghost": ghost}
+    return r
 
 
 def check_index_drift(verbose: bool = True) -> dict:

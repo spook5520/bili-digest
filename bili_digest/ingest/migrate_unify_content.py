@@ -108,23 +108,50 @@ EXCLUDE_DERIVED = {
 }
 
 
-def assert_kind_partition(kinds) -> None:
+def classify_kinds(kinds, imp=None, exc=None) -> dict:
+    """把 kind 集合分成 both / unmapped / ghost 三档 —— 划分判据的【唯一实现】。
+
+    ★ 为什么抽成纯函数（2026-11-11）：
+      在这之前，同一段集合运算写了两遍 —— assert_kind_partition（写入路径，
+      抛异常）和 check_kind_partition（健康检查，返回 dict）各一份。
+      两条路径的结论靠人工对齐，下一改就会漂：上一版就是一边 ghost 抛、
+      一边 ghost 只告警。
+
+      抽出来之后，「同一个决定」只剩一份实现，两边只是对同一结果的
+      两种呈现（抛 / 返回）。交叉验证不再需要 —— 因为没有第二份可对。
+
+    参数 imp/exc 可注入，是为了让测试能在不碰真实库、不改全局常量的
+    前提下验各档 —— 否则「同一输入喂两处」这件事只能靠外部搭台子。
+    """
+    imp = set(IMPORT_DERIVED if imp is None else imp)
+    exc = set(EXCLUDE_DERIVED if exc is None else exc)
+    kinds = set(kinds)
+    both = sorted(imp & exc)
+    unmapped = sorted(kinds - imp - exc)
+    ghost = sorted((imp | exc) - kinds)
+    # ghost 不算失败：部分提炼的库上，清单里必然有几个 kind 这批没跑到。
+    # both / unmapped 是硬错误：任何库上都不该出现。
+    return {"both": both, "unmapped": unmapped, "ghost": ghost,
+            "ok": not (both or unmapped)}
+
+
+def assert_kind_partition(kinds, imp=None, exc=None) -> None:
     """每个 derived.kind 必须在导入/排除中【恰好出现一次】。
 
     kinds 传实际出现过的 kind 集合（从库里读，或从测试的固定清单）。
     抛 AssertionError 而不是 warning —— 这类漂移一旦放过，检索行为会
     在无人察觉的情况下改变，而报告里看不出任何异常。
+
+    判据来自 classify_kinds（唯一实现）；这里只负责把它变成异常。
     """
-    imp, exc = set(IMPORT_DERIVED), set(EXCLUDE_DERIVED)
-    both = imp & exc
-    if both:
+    r = classify_kinds(kinds, imp, exc)
+    if r["both"]:
         raise AssertionError(
-            "这些 kind 同时出现在导入和排除里：%s" % "、".join(sorted(both)))
-    unmapped = set(kinds) - imp - exc
-    if unmapped:
+            "这些 kind 同时出现在导入和排除里：%s" % "、".join(r["both"]))
+    if r["unmapped"]:
         raise AssertionError(
             "这些 kind 既没导入也没排除（新加的 kind 必须二选一）：%s"
-            % "、".join(sorted(unmapped)))
+            % "、".join(r["unmapped"]))
     # ★ ghost 不抛（2026-11-11）。理由与 check_kind_partition 一致：
     #   库里 growth 只有 1 条、seg_summary 只有 8 条 —— 任何「只跑了部分提炼」
     #   的库上，清单里都有几个 kind 这批数据还没跑到。那不是漂移，是还没跑到。
@@ -349,9 +376,17 @@ def sync_derived(con, uid: str = None, verbose: bool = False) -> dict:
     #   ghost 不抛（部分提炼的库上必然有清单里没跑到的 kind）。
     try:
         _kinds = {r[0] for r in con.execute("SELECT DISTINCT kind FROM derived")}
-    except sqlite3.OperationalError:
-        # 旧库 / 初次建表，derived 表还没有 —— 不拦写入
-        _kinds = None
+    except sqlite3.OperationalError as _e:
+        # ★ 只吞「表不存在」（2026-11-11）。
+        #   OperationalError 不止覆盖表缺失 —— database is locked /
+        #   disk I/O error / no such column / readonly database 都抛它。
+        #   上一版一律吞掉 → 那些错误也被当成「旧库」跳过对账继续写入，
+        #   而健康检查对同样的异常返回 ok=False + exit 1 ——
+        #   两条路径对「读库失败算不算通过」又给出相反答案。
+        if "no such table" in str(_e).lower():
+            _kinds = None      # 旧库 / 初次建表，derived 表还没有
+        else:
+            raise              # 其它读库错误必须冒出去
     if _kinds is not None:
         # ★ 只吞「表不存在」这一种（2026-11-11）。
         #   上一版是 except Exception: pass —— 那会连 assert_kind_partition
