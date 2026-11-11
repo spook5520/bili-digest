@@ -334,6 +334,25 @@ def sync_derived(con, uid: str = None, verbose: bool = False) -> dict:
     返回 {"summary": n, "key_points": n, ..., "annotation": n}
     """
     ensure_origin_cols(con)
+
+    # ★ 写入前先对账 kind 划分（2026-11-11）。
+    #
+    #   健康检查是【事后】发现，这里才是【当场拦住】的位置 ——
+    #   而这两个函数此前都只是定义，全库 0 调用点（项目已经踩过两次：
+    #   core_schema.ensure 那次，以及 check_kind_partition 上一版）。
+    #
+    #   both / unmapped 会改变「哪一类提炼结果能进检索」，
+    #   那正是最该在写入那一刻就炸的地方 —— 而不是等下次健康检查。
+    #   ghost 不抛（部分提炼的库上必然有清单里没跑到的 kind）。
+    try:
+        _kinds = {r[0] for r in con.execute("SELECT DISTINCT kind FROM derived")}
+        assert_kind_partition(_kinds)
+    except AssertionError:
+        raise
+    except Exception:
+        # 读不到 kind 表时不要拦写入（那是旧库/初次建表的情况）
+        pass
+
     ts = now_sec()
     out = {}
 

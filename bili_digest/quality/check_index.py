@@ -149,25 +149,43 @@ def check_kind_partition(verbose: bool = True) -> dict:
     con = connect(DB)
     try:
         kinds = {r[0] for r in con.execute("SELECT DISTINCT kind FROM derived")}
-    except Exception:
-        kinds = set()
-    finally:
+    except Exception as e:
+        # ★ 读库失败【不能】当空集（2026-11-11）。吞成 set() 会让 ghost
+        #   变成「清单里 9 项全在、库里一个都没有」→ 报成「数据漂移」，
+        #   而真实原因是读不到库。那是把「我不知道」说成「数据变了」。
         con.close()
+        if verbose:
+            print("  ✗ derived kind 对账读库失败：%s" % type(e).__name__)
+        # 读不到 ≠ 对账通过。返回 ok=False，让调用方看见。
+        return {"ok": False, "both": [], "unmapped": [], "ghost": [],
+                "error": type(e).__name__}
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
     imp, exc = set(IMPORT_DERIVED), set(EXCLUDE_DERIVED)
     both = sorted(imp & exc)
     unmapped = sorted(kinds - imp - exc)
     ghost = sorted((imp | exc) - kinds)
-    ok = not (both or unmapped or ghost)
+    # ★ ghost 只告警，不算失败（2026-11-11）。
+    #
+    #   growth 在库里只有 1 条 derived、seg_summary 只有 8 条 ——
+    #   任何「只跑了部分提炼」的库（新库、刚清过、刚加过新 kind）都会
+    #   出现「清单里有、这批数据里没有」。那不是漂移，是还没跑到。
+    #   both 和 unmapped 才是真错误：前者同一条 kind 两处登记，
+    #   后者新加的 kind 没归属 —— 这两种任何库上都不该出现。
+    ok = not (both or unmapped)
     if verbose:
+        if both:
+            print("  ✗ 同时出现在导入和排除：%s" % "、".join(both))
+        if unmapped:
+            print("  ✗ 既没导入也没排除（新 kind 必须二选一）：%s" % "、".join(unmapped))
+        if ghost:
+            print("  · 清单有、这批数据里没有：%s（不是错误，可能还没跑到）"
+                  % "、".join(ghost))
         if ok:
             print("  ✓ derived kind 二选一覆盖：%d 种全部有归属" % len(kinds))
-        else:
-            if both:
-                print("  ✗ 同时出现在导入和排除：%s" % "、".join(both))
-            if unmapped:
-                print("  ✗ 既没导入也没排除：%s" % "、".join(unmapped))
-            if ghost:
-                print("  · 清单有、库里无：%s" % "、".join(ghost))
     return {"ok": ok, "both": both, "unmapped": unmapped, "ghost": ghost}
 
 
@@ -757,6 +775,19 @@ def main() -> int:
     print()
     check_data_completeness()
 
+    # ★ 接上 kind 二选一（2026-11-11）。此前 check_kind_partition 写好了
+    #   却全库 0 调用点 —— 「能抛」和「一定会被跑到」是两件事，
+    #   而项目已经踩过两次 0 调用点（core_schema.ensure 那次）。
+    #   both / unmapped 是硬错误（任何库上都不该出现），ghost 只告警。
+    print()
+    _kp = check_kind_partition()
+    if not _kp.get("ok"):
+        # 不影响 r["consistent"]（那是索引一致性），但要影响退出码 ——
+        # 只 print 一行的报告式检查，按 budget 那条教训会被忽略。
+        _kp_failed = True
+    else:
+        _kp_failed = False
+
     if a.fix:
         # 顺序不能反：先 GC 再重建。
         # 孤立记录不清掉，重建也只是把它们照原样镜像一遍（见 gc_vec_state 说明）。
@@ -771,6 +802,11 @@ def main() -> int:
                 print("\n  重建后复检：")
                 r2 = check()
                 print(f"\n  {'✓ 已修复' if r2['consistent'] else '✗ 仍不一致'}")
+    # kind 划分错误（both/unmapped）影响退出码 —— 那是结构错误，
+    # 和索引不一致同级：CI / 人一眼能看见。
+    if _kp_failed:
+        print("\n  ✗ derived kind 划分有错误，见上面的 ✗ 行")
+        return 1
     return 0
 
 
