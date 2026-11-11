@@ -125,11 +125,14 @@ def assert_kind_partition(kinds) -> None:
         raise AssertionError(
             "这些 kind 既没导入也没排除（新加的 kind 必须二选一）：%s"
             % "、".join(sorted(unmapped)))
-    ghost = (imp | exc) - set(kinds)
-    if ghost:
-        raise AssertionError(
-            "清单里有、库里已不存在：%s（删清单项或确认是不是抓取侧还没跑到）"
-            % "、".join(sorted(ghost)))
+    # ★ ghost 不抛（2026-11-11）。理由与 check_kind_partition 一致：
+    #   库里 growth 只有 1 条、seg_summary 只有 8 条 —— 任何「只跑了部分提炼」
+    #   的库上，清单里都有几个 kind 这批数据还没跑到。那不是漂移，是还没跑到。
+    #
+    #   上一版这里是硬抛，于是 sync_derived 在部分提炼的库上每次都失败；
+    #   而同一提交里 check_kind_partition 已经把 ghost 降成告警 ——
+    #   两条路径对同一个状态给出了相反判据，正是这几轮一直在治的形状。
+    #   现在两边一致：both / unmapped 抛，ghost 不抛。
 
 
 IMPORT_DERIVED = {
@@ -346,12 +349,16 @@ def sync_derived(con, uid: str = None, verbose: bool = False) -> dict:
     #   ghost 不抛（部分提炼的库上必然有清单里没跑到的 kind）。
     try:
         _kinds = {r[0] for r in con.execute("SELECT DISTINCT kind FROM derived")}
+    except sqlite3.OperationalError:
+        # 旧库 / 初次建表，derived 表还没有 —— 不拦写入
+        _kinds = None
+    if _kinds is not None:
+        # ★ 只吞「表不存在」这一种（2026-11-11）。
+        #   上一版是 except Exception: pass —— 那会连 assert_kind_partition
+        #   内部的 NameError / TypeError 一起吞掉，写入照常进行，
+        #   而错误永远不可见。分不清「对账跑不起来」和「对账里出了 bug」，
+        #   就等于没有对账。
         assert_kind_partition(_kinds)
-    except AssertionError:
-        raise
-    except Exception:
-        # 读不到 kind 表时不要拦写入（那是旧库/初次建表的情况）
-        pass
 
     ts = now_sec()
     out = {}

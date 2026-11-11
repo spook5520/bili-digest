@@ -153,13 +153,14 @@ def check_kind_partition(verbose: bool = True) -> dict:
         # ★ 读库失败【不能】当空集（2026-11-11）。吞成 set() 会让 ghost
         #   变成「清单里 9 项全在、库里一个都没有」→ 报成「数据漂移」，
         #   而真实原因是读不到库。那是把「我不知道」说成「数据变了」。
-        con.close()
+        #   读不到 ≠ 对账通过：返回 ok=False，让调用方看见。
         if verbose:
             print("  ✗ derived kind 对账读库失败：%s" % type(e).__name__)
-        # 读不到 ≠ 对账通过。返回 ok=False，让调用方看见。
         return {"ok": False, "both": [], "unmapped": [], "ghost": [],
                 "error": type(e).__name__}
     finally:
+        # close 只在 finally 里做一次 —— 上一版 except 分支里也调了一遍，
+        # 是多余（close 幂等，但两处调用会让人误以为有两条关闭路径）。
         try:
             con.close()
         except Exception:
