@@ -125,6 +125,52 @@ def gc_vec_state(verbose: bool = True) -> dict:
         con.close()
 
 
+def check_kind_partition(verbose: bool = True) -> dict:
+    """每个 derived.kind 必须在「导入」或「排除」中恰好出现一次。
+
+    ★ 为什么把这件事放进健康检查（2026-11-11）：
+
+      「某个 derived.kind 该不该导入」这个判断原本只活在两处文字里 ——
+      migrate_unify_content.py 的 docstring 散文，和 IMPORT_DERIVED 字典本身。
+      代码不读散文，也没有机器对账，于是那份 docstring 先后漂了两次：
+      先停在旧状态（缺 seg_summary/growth/audience/material_state），
+      后来又被写成「排除 audience」而字典里 audience 一直在 ——
+      而且那次看着一致：docstring 数出 6 项，字典也是 6 个成员，
+      只是成员完全不同（docstring 把独立表 annotation 算进了 derived.kind）。
+
+      数个数永远对不上，能对上的只有集合关系。
+
+    返回 {"ok": bool, "both": [...], "unmapped": [...], "ghost": [...]}
+    """
+    from bili_digest.ingest.migrate_unify_content import (
+        EXCLUDE_DERIVED, IMPORT_DERIVED)
+    from bili_digest.paths import DB
+    from bili_digest.schema.core_schema import connect
+    con = connect(DB)
+    try:
+        kinds = {r[0] for r in con.execute("SELECT DISTINCT kind FROM derived")}
+    except Exception:
+        kinds = set()
+    finally:
+        con.close()
+    imp, exc = set(IMPORT_DERIVED), set(EXCLUDE_DERIVED)
+    both = sorted(imp & exc)
+    unmapped = sorted(kinds - imp - exc)
+    ghost = sorted((imp | exc) - kinds)
+    ok = not (both or unmapped or ghost)
+    if verbose:
+        if ok:
+            print("  ✓ derived kind 二选一覆盖：%d 种全部有归属" % len(kinds))
+        else:
+            if both:
+                print("  ✗ 同时出现在导入和排除：%s" % "、".join(both))
+            if unmapped:
+                print("  ✗ 既没导入也没排除：%s" % "、".join(unmapped))
+            if ghost:
+                print("  · 清单有、库里无：%s" % "、".join(ghost))
+    return {"ok": ok, "both": both, "unmapped": unmapped, "ghost": ghost}
+
+
 def check_index_drift(verbose: bool = True) -> dict:
     """索引里实际的 key 与主表该索引的块，差多少
 

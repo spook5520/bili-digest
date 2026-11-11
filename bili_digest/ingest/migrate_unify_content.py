@@ -24,22 +24,33 @@ migrate_unify_content —— 统一「内容」概念
     这里是散文，代码里是字典，而代码不读散文，也没有机器对账。
     实测 9 种 kind 里，唯一既不在导入清单、也不在排除说明的是 material_state。
 
-  导入（6 项，含 annotation 表）：
-  ✓ derived.summary        条目摘要      检索价值最高
-  ✓ derived.key_points     知识要点
-  ✓ derived.insights       洞察（含证据时间戳）
-  ✓ derived.seg_summary    分段摘要      比整条 summary 更细，检索更准
-  ✓ derived.growth         素材增长说明  少（实测 1 条），但文本可检索
-  ✓ annotation             人的批注（人的判断，之前完全不可见）
+  两段分开写，因为它们是两个不同的集合（★ 2026-11-11 更正）：
 
-  排除（4 种）：
-  ✗ derived.topics         是标签不是正文；已用于 graph，导入反而污染检索
-  ✗ derived.scores         纯数值，无文本可检索
-  ✗ derived.audience       观众视角是「别人怎么看」，不是内容本身；
-                           混进检索会让「视频讲了什么」被观众态度带偏
-  ✗ derived.material_state 增量提炼的素材指纹（kind/字数/块数的快照），
-                           是状态不是内容 —— 它存在的意义就是让下一轮
-                           判断「素材变了没有」，导进检索毫无用处
+    derived.kind → content_block.kind 的导入字典  IMPORT_DERIVED，6 个成员
+    独立表 annotation 的导入                        它不在这张字典里
+
+  derived 导入（6 种）：
+  ✓ summary        条目摘要      检索价值最高
+  ✓ key_points     知识要点
+  ✓ insights       洞察（含证据时间戳）
+  ✓ seg_summary    分段摘要      比整条 summary 更细，检索更准
+  ✓ growth         素材增长说明  少（实测 1 条），但文本可检索
+  ✓ audience       观众视角      提炼产物之一，也是「观众怎么看」的检索入口
+
+  derived 排除（3 种）：
+  ✗ topics         是标签不是正文；已用于 graph，导入反而污染检索
+                   （此前把 topics 当检索入口试过，实测无收益）
+  ✗ scores         纯数值，无文本可检索
+  ✗ material_state 增量提炼的素材指纹（kind/字数/块数的快照），
+                   是状态不是内容 —— 它存在的意义就是让下一轮
+                   判断「素材变了没有」，导进检索毫无用处
+
+  另有 annotation（人的批注）：独立表，不走 IMPORT_DERIVED，单独导入。
+
+  ★ 上一版这段写成「排除 audience、导入 6 项含 annotation」，与代码相反：
+    IMPORT_DERIVED 里 audience 在、annotation 本来就不该在（它不是 derived.kind）。
+    而「6 对 6」的数字巧合会让任何数个数式的核对误判成一致 ——
+    所以判据只能靠下面的 assert，不能靠数。
 
 用法：
   python migrate_unify_content.py --check     迁移前检查（不改库）
@@ -79,6 +90,48 @@ BACKFILL = {
 }
 
 # derived.kind → content_block.kind（导入的派生物）
+# ★ 排除集显式写出来，并用下面的 assert 与导入集核对（2026-11-11）。
+#
+#   为什么需要这个常量：在这之前，「某个 derived.kind 该不该导入」这个判断
+#   只存在于两处文字里 —— 本文件的 docstring 散文，和 IMPORT_DERIVED 字典本身。
+#   代码不读散文，也没有任何机器对账。结果这一份 docstring 先后漂了两次：
+#     ① 停在旧状态（缺 seg_summary / growth / audience / material_state）
+#     ② 上一版写成「排除 audience」，而字典里 audience 一直在
+#   第二次甚至看着一致 —— docstring 数出 6 项、字典也是 6 个成员，
+#   但成员完全不同（docstring 把独立表 annotation 算进 derived.kind）。
+#
+#   判据必须可执行，不能靠数。
+EXCLUDE_DERIVED = {
+    "topics": "是标签不是正文；已用于 graph，导入反而污染检索",
+    "scores": "纯数值，无文本可检索",
+    "material_state": "增量提炼的素材指纹（kind/字数/块数快照），是状态不是内容",
+}
+
+
+def assert_kind_partition(kinds) -> None:
+    """每个 derived.kind 必须在导入/排除中【恰好出现一次】。
+
+    kinds 传实际出现过的 kind 集合（从库里读，或从测试的固定清单）。
+    抛 AssertionError 而不是 warning —— 这类漂移一旦放过，检索行为会
+    在无人察觉的情况下改变，而报告里看不出任何异常。
+    """
+    imp, exc = set(IMPORT_DERIVED), set(EXCLUDE_DERIVED)
+    both = imp & exc
+    if both:
+        raise AssertionError(
+            "这些 kind 同时出现在导入和排除里：%s" % "、".join(sorted(both)))
+    unmapped = set(kinds) - imp - exc
+    if unmapped:
+        raise AssertionError(
+            "这些 kind 既没导入也没排除（新加的 kind 必须二选一）：%s"
+            % "、".join(sorted(unmapped)))
+    ghost = (imp | exc) - set(kinds)
+    if ghost:
+        raise AssertionError(
+            "清单里有、库里已不存在：%s（删清单项或确认是不是抓取侧还没跑到）"
+            % "、".join(sorted(ghost)))
+
+
 IMPORT_DERIVED = {
     "summary": "summary",
     "key_points": "key_points",
