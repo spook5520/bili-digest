@@ -52,6 +52,12 @@ import sys
 import time
 from pathlib import Path
 
+# in_fts 是「该不该进 FTS」的单一真源（schema/types.py:213），
+# 与 rag_core._EXCLUDED / NO_FTS_KINDS 同源。index_block 此前只按 info_len 过滤，
+# 没看它 —— 于是 subtitle（NO_FTS_KINDS 唯一成员）在 rebuild / 抓取时又溜回 FTS，
+# 把「出池」这条规则变成只有注释在生效。这里补上同一道闸。
+from bili_digest.schema.types import in_fts  # noqa: E402
+
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8")
     try:
@@ -478,6 +484,8 @@ def index_block(con: sqlite3.Connection, block_id: int, text: str,
     """把一条内容块写进 FTS"""
     if info_len(text) < MIN_INFO_CHARS:
         return          # 无信息块不进 FTS（与向量索引口径一致）
+    if not in_fts(kind):
+        return          # 出池 kind（当前仅 subtitle）不进 FTS —— 与向量索引同源
     mode = ensure_fts(con)
     # ★ 用 INSERT OR REPLACE 而不是裸 INSERT。
     #

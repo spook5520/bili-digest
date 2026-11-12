@@ -126,6 +126,30 @@ def snapshot(full: bool = False) -> dict:
     except Exception as e:
         rows["金丝雀"] = ("WARN", "-", "%s: %s" % (type(e).__name__, str(e)[:40]))
 
+    # ⓪b 向量路可遍历 —— 金丝雀只判「探针能否进 top1」，而 RRF 融合下 FTS 一路
+    #   就能满足；图不可遍历、搜索恒返回同一个 key 时金丝雀仍然全绿。
+    #   这里改问「向量路返回了几个不同块」，与查询语义无关，故用固定种子随机
+    #   向量，不需要加载 embedding 模型；readonly 走 mmap，不写索引文件。
+    #   key=0 不是合法 block_id（content_block.id 从 1 起），一并剔除。
+    try:
+        import numpy as _np
+        from bili_digest.paths import VEC as _VEC
+        from bili_digest.retrieve import rag_core as _rc
+        _vi = _rc.VectorIndex(str(_VEC), readonly=True)
+        _probe = _np.random.RandomState(20261112).randn(_vi.dim).astype(_np.float32)
+        _got = [b for b in _vi.search(_probe, 16) if b != 0]
+        _uniq = len(set(_got))
+        _ok = _uniq >= 2
+        rows["向量可遍历"] = (
+            "OK" if _ok else "FAIL",
+            "%d 个不同块" % _uniq,
+            "" if _ok else
+            "搜索仅返回 %r —— 图不可遍历或 keys 读取通道失效，跑一次 index --rebuild" % (_got[:4],),
+        )
+    except Exception as e:
+        rows["向量可遍历"] = ("WARN", "未测",
+                             "%s: %s" % (type(e).__name__, str(e)[:40]))
+
     # ① 索引一致性（复用 check_index 的判断，不重写）
     #
     #   ⚠ 结果存起来给 ② 复用（2026-11-06 TAOCP 审计）：
@@ -173,8 +197,18 @@ def snapshot(full: bool = False) -> dict:
         #   为什么不用 SQL 近似（LENGTH(REPLACE(...))）：info_len 的定义是
         #   「去空白与标点后的实义字符数」，SQL 里那串 REPLACE 既慢又和 Python 版
         #   不同源 —— 而「同一件事两处各判各的」正是这个项目栽过五次的坑。
-        _KINDS = ("subtitle_seg", "subtitle", "comment", "danmaku", "annotation")
-        _ph = ",".join("?" * len(_KINDS))
+        # ★ 单一真源（2026-11-12 修）：设计出池的 kind 不能要求进 FTS。
+        #   cmd_index --rebuild 会按 rag_core._EXCLUDED 同步 DELETE 出池行，
+        #   而白名单若仍含 subtitle，重建后必然报「subtitle 缺 202771/202771」
+        #   的永久假红，把真正的 FTS 缺口淹掉。判据与 index_chunks 同源，
+        #   别再「同一件事两处各判各的」。
+        from bili_digest.retrieve import rag_core as _rg
+        _excluded = set(getattr(_rg, "_EXCLUDED", set()) or ())
+        _KINDS = tuple(k for k in
+                       ("subtitle_seg", "subtitle", "comment", "danmaku", "annotation")
+                       if k not in _excluded)
+        # 全被出池时 IN () 是语法错，退化成永不匹配的 IN (NULL) → 判 OK
+        _ph = ",".join("?" * len(_KINDS)) or "NULL"
 
         # ① 已进 FTS 的（快，走 block_fts 自身）
         _have = {}
@@ -802,7 +836,7 @@ def render(rows: dict, ages_map: dict | None = None) -> list:
     #   实测踩到（2026-11-02）：加了「缺口线索」这一项，health 输出里看不到它，
     #   因为只改了 snapshot() 没改这里。这与「加了字段没接降权」是同一类：
     #   **一个东西存在，但没接到出口。**
-    order = ["金丝雀", "索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖",
+    order = ["金丝雀", "向量可遍历", "索引一致性", "陈旧向量", "关键词基线", "切段完整性", "提炼覆盖",
              "空壳", "抓取失败", "索引余量", "重排缓存", "表示一致性", "主题具体度",
              "内容层密度", "字幕新鲜度", "核心依赖", "B站登录态", "缺口线索"]
     for k in order:

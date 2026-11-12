@@ -320,7 +320,19 @@ KIND_WEIGHT = dict(_CFG["kind_weight"])
 
 # 开关：KB_EXCLUDE_KINDS（逗号分隔的 kind 黑名单）。默认排除 subtitle。
 # 回滚旧行为：KB_EXCLUDE_KINDS=""
-_DEFAULT_EXCLUDED = "subtitle"
+#
+# ★ 默认值不再写死字面量（2026-11-12）。它原本是 "subtitle" 这个字符串，
+#   而 schema/types.py:210 的 NO_FTS_KINDS 也写着 frozenset({"subtitle"}) ——
+#   同一件事两处各判各的，正是这个项目栽过五次的坑。
+#
+#   实测后果：cmd_index --rebuild 按 _EXCLUDED 把 subtitle 同步 DELETE 出 FTS，
+#   而 health.py 的 FTS 覆盖白名单当时还要求 subtitle 必须进 ——
+#   重建后必然报「subtitle 缺 202771/202771」的永久假红，把真正的缺口淹掉。
+#
+#   现在默认值从 NO_FTS_KINDS 派生：改其中一处，另一处跟着动。
+#   环境变量仍可覆盖（那是运行时开关，不是第二份定义）。
+from bili_digest.schema.types import NO_FTS_KINDS as _NO_FTS
+_DEFAULT_EXCLUDED = ",".join(sorted(_NO_FTS))
 _EXCLUDED = {k.strip() for k in
              (_os.environ.get("KB_EXCLUDE_KINDS", _DEFAULT_EXCLUDED) or "").split(",")
              if k.strip()}
