@@ -72,7 +72,7 @@ def ensure(con: sqlite3.Connection) -> None:
     ★ 不 commit：由 record() 在 INSERT 之后统一提交，
       免得检索/查询路径替调用方结束一个它还不想结束的事务。
       每个写入口都自己调，不依赖外部记得调 —— core_schema.py:311 记过
-      「ensure_page_table 全项目 0 个调用点」的教训。
+      「ensure_page_table 全项目 0 个调用点」这一事实要求每个写入口都自行调用。
     """
     if _table_exists(con):
         return

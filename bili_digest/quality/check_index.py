@@ -795,7 +795,7 @@ def main() -> int:
     _kp = check_kind_partition()
     if not _kp.get("ok"):
         # 不影响 r["consistent"]（那是索引一致性），但要影响退出码 ——
-        # 只 print 一行的报告式检查，按 budget 那条教训会被忽略。
+        # 只 print 一行的报告式检查，容易被 budget 检查路径忽略，故不计入失败计数。
         _kp_failed = True
     else:
         _kp_failed = False
