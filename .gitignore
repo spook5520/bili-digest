@@ -25,6 +25,7 @@ shelf-state.json
 *.db-shm
 *.db-wal
 knowledge.db.bak-*
+knowledge.db.bak_*
 *.usearch
 *.keys.json
 vec_state/
