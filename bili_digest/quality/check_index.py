@@ -239,19 +239,39 @@ def check_block_kind_coverage(verbose: bool = True) -> dict:
             con.close()
         except Exception:
             pass
-    req = set(REQUIRED_KINDS)
-    unregistered = sorted(db - req)
-    ghost = sorted(req - db)
-    ok = not unregistered
+    # 三处手写清单都必须覆盖【库里实际出现过的每种 kind】：
+    #
+    #   权重      REQUIRED_KINDS    漏了 -> 走 KIND_WEIGHT.get(kind, 1.0)
+    #   来源层    _PROV_BY_KIND     漏了 -> 走 provenance_of 的兜底 PROV_DERIVED
+    #   显示名    _KIND_LABEL       漏了 -> 结果行直接吐库词汇（"visual_desc"）
+    #
+    # 三处都是「漏了不报错、只是行为悄悄不对」，所以只能靠反查真实库发现。
+    # 2026-11-25 实测：visual_desc 三处全漏（权重那次碰巧是 1.0 所以没症状），
+    # growth 漏了显示名。加 kind 时没人会记得回来改三张表 —— 这条检查就是替代方案。
+    from bili_digest.retrieve.rag_core import _KIND_LABEL
+    from bili_digest.schema.types import _PROV_BY_KIND
+    tables = (("权重", set(REQUIRED_KINDS), ""),
+              ("来源层", set(_PROV_BY_KIND), ""),
+              ("显示名", set(_KIND_LABEL), ""))
+    problems = {}
+    for _name, _tbl, _ in tables:
+        _miss = sorted(db - _tbl)
+        if _miss:
+            problems[_name] = _miss
+    unregistered = problems.get("权重", [])
+    ghost = sorted(set(REQUIRED_KINDS) - db)
+    ok = not problems
     if verbose:
-        if unregistered:
-            print("  ✗ 这些 kind 有块但没登记权重（在拿默认 1.0 排序）：%s"
-                  % "、".join(unregistered))
+        for _name, _miss in problems.items():
+            print("  ✗ %s 清单缺这些 kind（有块但没登记）：%s"
+                  % (_name, "、".join(_miss)))
         if ghost:
             print("  · 权重表有、库里暂时没块：%s" % "、".join(ghost))
         if ok:
-            print("  ✓ content_block kind 全部登记了权重：%d 种" % len(db))
-    return {"ok": ok, "unregistered": unregistered, "ghost": ghost}
+            print("  ✓ content_block kind 在权重/来源层/显示名三处都登记了：%d 种"
+                  % len(db))
+    return {"ok": ok, "unregistered": unregistered, "ghost": ghost,
+            "problems": problems}
 
 
 def check_index_drift(verbose: bool = True) -> dict:
