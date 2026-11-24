@@ -140,9 +140,9 @@ def _load_index():
     """
     from usearch.index import Index, MetricKind, ScalarKind
     from bili_digest.paths import EMBED_DIM
-    # 维度从 paths.EMBED_DIM 读，【不写死】。原先写的是 512，当前模型
-    # （bge-small-zh-v1.5）恰好是 512 维，所以没暴露；换个 768 维的模型时
-    # 会静默出错 —— usearch 不会因 ndim 对不上而报错，只会加载出一个维度
+    # 维度从 paths.EMBED_DIM 读，【不写死】。原先写的是 512，旧模型
+    # （bge-small-zh-v1.5）恰好是 512 维，所以没暴露；换 Qwen3 后是 1024 维，
+    # 写死会静默出错 —— usearch 不会因 ndim 对不上而报错，只会加载出一个维度
     # 错配的索引，检索结果全乱或为空。rag_core 一直是从 EMBED_DIM 取的。
     idx = Index(ndim=EMBED_DIM, metric=MetricKind.Cos, dtype=ScalarKind.F32)
     # ★ 走 resolve_current_path，不要直接用 paths.VEC（2026-11-04）。

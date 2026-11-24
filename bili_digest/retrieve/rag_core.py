@@ -199,6 +199,10 @@ SHORT_CHARS = _CFG["short_chars"]
 # BGE 系列官方要求的查询指令（中文版）。加在 query 前面再编码。
 # 依据与实测见 hybrid() 里 query_embed 处那段注释。
 BGE_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
+# 这条指令只对 BGE 系列有实测收益。Qwen3-Embedding 的 fastembed 实现自己
+# 处理 query/passage 差异，A/B 也是裸 query 跑出来的；再拼 BGE 指令会改变
+# 输入分布，等于拿未验证的查询去配已验证的文档向量。
+QUERY_INSTRUCTION = BGE_QUERY_INSTRUCTION if "bge" in EMBED_MODEL.lower() else ""
 
 # ★ 数值现在住在 weights.toml（唯一来源），这里只做绑定。
 SHORT_PENALTY = _CFG["short_penalty"]
@@ -1506,28 +1510,13 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
     # 而小类目直查要用它判断「有没有查询向量」。
     qv = None
     if not no_vector:
-        # ★ 查询侧加 BGE 指令 —— 注意：这与官方建议【不一致】，是本库实测的偏差。
-        #
-        # 官方模型卡原文：bge-*-v1.5 的发布目的之一是
-        #   「enhance its retrieval ability 【without instruction】」，
-        # 即 v1.5 这一代【不需要】指令。而本项目用的正是 bge-small-zh-v1.5。
-        #
-        # 之所以仍然加，是因为在本库实测有稳定的小幅改善（200 条 summary 源查询）：
+        # ★ 查询侧指令按模型切换：BGE 用实测有效的中文检索指令；
+        #   Qwen3-Embedding 的 A/B 是裸 query，fastembed 自己走 query_embed 路径，
+        #   这里绝不能再拼 BGE 前缀，否则查询分布与 A/B 不一致。
+        # BGE 的实测收益（200 条 summary 源查询）：
         #   不加指令  R@10 96.7%   MRR 0.8676
         #   加指令    R@10 98.0%   MRR 0.8932     +1.3pt / +0.0256
-        #   名次方向：26 好 / 9 坏 / 165 不变（净前移 20 位），符号检验 p = 0.0060
-        #   命中翻转只有 3 好 0 坏（p=0.25 不显著）—— 证据在名次方向上。
-        #
-        # 一个可能的原因：本库的查询是【口语化回忆】、文档是【字幕提炼】,
-        # 两侧表达差异大，而指令相当于给查询侧加了一个「这是检索任务」的先验。
-        # 但这只是推测，没有单独验证。
-        #
-        # ★ fastembed 对【这个模型】不注入任何 query/passage 差异 ——
-        #   embed / query_embed / passage_embed 三者输出向量逐元素完全相同
-        #   （实测最大差 0.000e+00），所以指令只能由调用方自己拼。
-        #
-        # 如需回到官方口径，把 BGE_QUERY_INSTRUCTION 置为空串即可。
-        qv = np.array(list(model.query_embed([BGE_QUERY_INSTRUCTION + q_vec]))[0],
+        qv = np.array(list(model.query_embed([QUERY_INSTRUCTION + q_vec]))[0],
                       dtype=np.float32)
         # 取向量距离（不只是 id）：融合分只有相对次序，无法回答
         # 「库里到底有没有相关内容」。

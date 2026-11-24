@@ -1124,6 +1124,7 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
             # hits 必须传原始命中（有 kind/text），不是转换后的 out ——
             # 否则 _verdict_snapshot 收到 None，一律判 "no"。
             _obs.log_query(con, query, mode=mode, granularity=granularity,
+                           actor="agent",
                            n_hits=len(out),
                            top_uid=(out[0]["item_uid"] if out else None),
                            hits=out,

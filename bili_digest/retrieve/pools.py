@@ -42,7 +42,7 @@ G[X_P] 保持连通的必要条件是  M  >~ log(n) / s
 
 ★ top-k 分配为什么不需要「配额公式」：
   primary 3,637 · derived 3,693 · context 930 —— 三个小池【全量算余弦】是毫秒级
-  （3637 x 512 维 = 1.9M flops），所以每个池都能拿满自己的 top-k。
+  （3637 x EMBED_DIM 维 = 毫秒级 flops），所以每个池都能拿满自己的 top-k。
   只有 reaction 210,704 必须走 HNSW + candidate_k。
   而按比例的配额（PM-2：1.7% x 128 = 2 条）等于没做。
 """
@@ -153,7 +153,7 @@ class PoolIndex:
           **分池本身没错，错在只有向量这一路** —— 「CIDR」这种精确术语靠 FTS
           的词面匹配，纯向量抓不住。所以 FTS 是第五路，不是可选项。
 
-        qv 需已归一化（512 维）。
+        qv 需已归一化（维度由 paths.EMBED_DIM 决定）。
         """
         qv = np.asarray(qv, dtype=np.float32).ravel()
         n = float(np.linalg.norm(qv))
