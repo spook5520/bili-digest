@@ -330,11 +330,14 @@ def subtitle_suspect(con, uid: str, item) -> dict:
     返回 {"suspect": bool, "reason": str}
     """
     d = (item["duration_sec"] if item else 0) or 0
+    # ROUND(…,1) 不是装饰：check_index.check_subtitle_duplicate 的指纹就是
+    # (n, ch, ROUND(MAX(offset_sec),1))，两处口径差一位小数就永远对不上。
     row = con.execute(
-        "SELECT COUNT(*) n, MAX(offset_sec) last FROM content_block "
-        "WHERE item_uid=? AND kind='subtitle'", (uid,)).fetchone()
+        "SELECT COUNT(*) n, ROUND(COALESCE(MAX(offset_sec),-1),1) last, SUM(LENGTH(text)) ch "
+        "FROM content_block WHERE item_uid=? AND kind='subtitle'", (uid,)).fetchone()
     n = row["n"] if row else 0
     last = (row["last"] if row else 0) or 0
+    chars = (row["ch"] if row and row["ch"] else 0) or 0
     if n < 5 or d <= 0:
         return {"suspect": False, "reason": ""}
 
@@ -369,6 +372,39 @@ def subtitle_suspect(con, uid: str, item) -> dict:
     if ratio > 1.5:
         return {"suspect": True,
                 "reason": f"字幕跨度 {int(last)}s 远超视频时长 {d}s（{ratio:.1f}x）"}
+
+    # ★ 第三条判据：跨条目重复（2026-11-25）。
+    #
+    #   前两条（超时长、覆盖率不足）都只在【单条目内】自洽 —— 而错配的证据在
+    #   条目之间：两条无关视频不可能有同一份字幕。
+    #   实测 156 条：61 秒的视频挂着 40.7 秒字幕 = 67% 覆盖率，两条判据全过，
+    #   于是拿一段无关歌词去提炼，产出的 key_points 全部编造。
+    #
+    #   判据用 (条数, 总字数, 末秒) 三元组，与 check_index.check_subtitle_duplicate
+    #   同源 —— 两处各写一套指纹，迟早一个说可疑、另一个说正常。
+    #
+    #   为什么宁可多查一次全库：错的字幕换来的是编造的知识点，那个代价比 1 秒查询高得多。
+    if n >= 5 and chars > 0:
+        try:
+            _dup = con.execute(
+                "SELECT COUNT(*) FROM ("
+                "  SELECT item_uid FROM content_block WHERE kind='subtitle'"
+                "  GROUP BY item_uid"
+                "  HAVING COUNT(*)=? AND SUM(LENGTH(text))=?"
+                "     AND ROUND(COALESCE(MAX(offset_sec),-1),1)=?)",
+                (n, chars, last)).fetchone()
+            if _dup and _dup[0] > 1:
+                return {"suspect": True,
+                        "reason": "字幕与另外 %d 个条目逐字相同（抓取层串数据）" % (_dup[0] - 1)}
+        except Exception as _e:
+            # ★ 不静默。这个 except 第一版写的是 pass，而当时的 SQL 少了一个闭合括号
+            #   （OperationalError: incomplete input），于是这条判据从未执行过，
+            #   表现是「加了判据但行为不变」。同一天在 topics.build_vocab 上踩了
+            #   一模一样的坑（那里的 TypeError 也被 pass 吞掉，导致词表永远是空的）。
+            #   判据失效却看不出来，比判据报错严重得多。
+            import sys as _sys
+            print("    ! 字幕跨条目判据未执行：%s: %s" % (type(_e).__name__, _e),
+                  file=_sys.stderr)
     # ★ 覆盖率判据必须按【时长分档】（2026-11-25 修）。
     #
     #   原判据是「d > 180 且覆盖率 < 50% 即可疑」，把两类完全不同的情况
