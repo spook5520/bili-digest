@@ -103,8 +103,25 @@ BV_RE = re.compile(r"(BV[0-9A-Za-z]{10})")
 # B站分享链接有两种：/video/BV1xx… 与 /video/av117434220549692。
 # 手机端点「分享」给的常是 av 形式 —— 只认 BV 会漏掉一半以上的分享。
 AV_RE = re.compile(r"\bav(\d{6,})\b", re.I)
-# 回复长度上限：B站私信与评论都有限制，超出会被拒或截断
-REPLY_LIMIT = 900
+# 回复长度上限。原来写 900，而实测/第三方实现的上限更小：多个独立实现
+# （Bilibili Messager、bilibili-mcp、bilibili-agent-mcp）一致给出「单次约 500 字 /
+# 2000 字节」。900 个中文字约 2700 字节，超限后 send_msg 返回非 0，而 send_dm 只打一行
+# ✗ 就结束 —— 超长回复会静默失败，不重试也不提示用户。留 20 字余量给省略标记。
+REPLY_LIMIT = 480
+# 截断时补这句，让人知道是被截了而不是内容就这么点。short(text) 是唯一的截断入口。
+TRUNCATED_NOTE = "\n…（已截断，内容比这长）"
+
+
+def short(text: str, limit: int = REPLY_LIMIT) -> str:
+    """截到平台上限，并明确标出「被截了」。
+
+    各处原来直接 [ : REPLY_LIMIT]，截断无声：人看到半句话，以为内容就这么多。
+    平台超限时 send_msg 返回非 0、send_dm 只打一行 ✗，于是超长回复静默失败 ——
+    所以上限要小于平台值，且截断必须可见。
+    """
+    if len(text) <= limit:
+        return text
+    return text[:max(0, limit - len(TRUNCATED_NOTE))].rstrip() + TRUNCATED_NOTE
 
 
 def ensure_table(con) -> None:
@@ -429,7 +446,7 @@ def compose_reply(title: str, d: dict, related: list = None,
     if len(lines) > 1:
         lines.append("")
     lines.append("— bili-digest 自动总结")
-    return "\n".join(lines)[:REPLY_LIMIT]
+    return short("\n".join(lines))
 
 
 def _reply(con, cred: dict, m: dict, text: str, dry: bool, th) -> bool:
@@ -624,7 +641,7 @@ def search_reply(con, query: str, top_k: int = 4, local_min: int = 0) -> tuple:
     if any(i.get("in_lib") for i in items):
         lines.append("※ 库内结果按相近度排序，只说明最接近，不代表相关。")
     lines.append("— bili-digest")
-    return "\n".join(lines)[:REPLY_LIMIT], items
+    return short("\n".join(lines)), items
 def send_dm(cred: dict, talker: str, text: str, dry: bool, th) -> bool:
     """发私信 —— 写操作，串行 + 节流；dry 时只打印"""
     from bili_digest.ingest import bili_shelf as bs
