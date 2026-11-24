@@ -28,7 +28,16 @@ except ModuleNotFoundError:   # 3.10
 TOML_PATH = Path(__file__).parent / "weights.toml"
 
 # 必须齐全的 kind —— 漏一个就等于悄悄给它 1.0
-REQUIRED_KINDS = ("subtitle", "subtitle_seg", "summary", "key_points", "insights",
+#
+# ★ 2026-11-25 补：此前漏了 seg_summary（191 条块）与 visual_desc（kb visual 产出）。
+#   两个都靠 rag_core.KIND_WEIGHT.get(kind, 1.0) 兜到 1.0 —— 值碰巧对，
+#   但「碰巧对」和「被保证对」是两件事：删掉 toml 里那行不会有任何报错。
+#
+#   这个元组本身仍是手写的，会再漏。所以 check_index.check_block_kind_coverage()
+#   会拿【真实库的 DISTINCT kind】与此对账 —— 那才是发现漏登记的地方，
+#   而不是靠人记得回来改这行。
+REQUIRED_KINDS = ("subtitle", "subtitle_seg", "visual_desc", "summary",
+                  "seg_summary", "key_points", "insights",
                   "audience", "growth", "meta", "annotation", "comment", "danmaku")
 
 

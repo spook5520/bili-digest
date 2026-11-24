@@ -201,6 +201,59 @@ def check_kind_partition(verbose: bool = True, kinds=None) -> dict:
     return r
 
 
+def check_block_kind_coverage(verbose: bool = True) -> dict:
+    """库里每个 content_block.kind 都必须在 weights.toml 的 kind_weight 里登记。
+
+    ★ 为什么必须有这条（2026-11-25）：
+
+      weights.py 的 REQUIRED_KINDS 是【手写元组】，注释自己写着「漏一个就等于
+      悄悄给它 1.0」。而它确实漏过两次：
+        · seg_summary（191 条块）—— 从 import_derived 加进来时没同步
+        · visual_desc（kb visual 产出）—— 新功能加进来时没同步
+      两个都靠 rag_core.KIND_WEIGHT.get(kind, 1.0) 兜到 1.0，
+      值碰巧和期望一样，所以【没有任何症状】—— 删掉 toml 里那行也不会报错。
+
+      这和「沉默的默认值是一种隐藏的第二来源」（weights.py）是同一个坑：
+      默认值让「忘了登记」和「有意取 1.0」长得一模一样。
+
+      手写清单一定会再漏。这条检查拿【真实库的 DISTINCT kind】反查，
+      是唯一能自动发现漏登记的地方。
+
+    返回 {"ok", "unregistered": [...], "ghost": [...]}
+      unregistered  库里有块、权重表没有  -> 硬错误（在拿默认值排序）
+      ghost         权重表有、库里没块    -> 只告警（功能还没跑，或已清空）
+    """
+    from bili_digest.paths import DB
+    from bili_digest.retrieve.weights import REQUIRED_KINDS
+    from bili_digest.schema.core_schema import connect
+    con = connect(DB)
+    try:
+        db = {r[0] for r in con.execute("SELECT DISTINCT kind FROM content_block")}
+    except Exception as e:
+        if verbose:
+            print("  ✗ block kind 对账读库失败：%s" % type(e).__name__)
+        return {"ok": False, "unregistered": [], "ghost": [],
+                "error": type(e).__name__}
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+    req = set(REQUIRED_KINDS)
+    unregistered = sorted(db - req)
+    ghost = sorted(req - db)
+    ok = not unregistered
+    if verbose:
+        if unregistered:
+            print("  ✗ 这些 kind 有块但没登记权重（在拿默认 1.0 排序）：%s"
+                  % "、".join(unregistered))
+        if ghost:
+            print("  · 权重表有、库里暂时没块：%s" % "、".join(ghost))
+        if ok:
+            print("  ✓ content_block kind 全部登记了权重：%d 种" % len(db))
+    return {"ok": ok, "unregistered": unregistered, "ghost": ghost}
+
+
 def check_index_drift(verbose: bool = True) -> dict:
     """索引里实际的 key 与主表该索引的块，差多少
 
@@ -791,6 +844,11 @@ def main() -> int:
     #   却全库 0 调用点 —— 「能抛」和「一定会被跑到」是两件事，
     #   而项目已经踩过两次 0 调用点（core_schema.ensure 那次）。
     #   both / unmapped 是硬错误（任何库上都不该出现），ghost 只告警。
+    print()
+    # 内容层（content_block.kind vs weights.toml 的 kind_weight）——
+    # 与上面派生层（derived.kind vs IMPORT/EXCLUDE_DERIVED）是两张不同的对账：
+    # 派生层管「提炼结果该不该进内容块」，内容层管「进了内容块的有没有权重」。
+    _kc = check_block_kind_coverage()
     print()
     _kp = check_kind_partition()
     if not _kp.get("ok"):

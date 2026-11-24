@@ -67,6 +67,10 @@ subtitle_seg = 1.0
 # 画面描述（kb visual 给零字幕空壳视频补的结构化描述）——内容块，与字幕平权
 visual_desc = 1.0
 summary = 1.0
+# 分段摘要（subtitle 切段后的产物，191 条）—— 与整条 summary 同权：
+# 它承载的是同一份内容，只是粒度更细。此前它【根本没登记】，
+# 靠 KIND_WEIGHT.get(kind, 1.0) 兜到 1.0 —— 值碰巧一样，但那是运气不是保证。
+seg_summary = 1.0
 key_points = 1.0
 insights = 1.0
 audience = 1.0
