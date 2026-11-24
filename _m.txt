@@ -1,0 +1,29 @@
+precheck 的「真实 BV 号」改判发布物：注释里的实测依据不该报红
+
+现象
+    发布被门禁拦住，_precheck 报 5 个文件的「真实 BV 号」：
+      distill/extract.py · ingest/batch_refine.py · ingest/visual_desc.py
+      output/obsidian_out.py · schema/types.py
+    而它们全部写在注释或 docstring 里，例如
+      「实测 BV1JnN6eJER4 的 283 字描述在笔记里完全不可见」
+      「BV1Lx411C7pb  3 小时电音  字幕到 1713s / 11052s → 覆盖 16%」
+
+判据
+    「不该含真实 BV 号」的本意是【发布物】别带本机库的痕迹。而发布物是
+    _strip_comments 剥离注释与 docstring 之后的样子。
+    实测这 5 个文件剥离后 BV 号全部归零（剥离前 2/1/4/1/1 个 → 之后全 0）。
+
+改法
+    「真实 BV 号」这条规则改为对【剥离后的内容】判定；剥离失败时退回原文。
+    其它规则仍扫原文 —— 凭据字面值、本地路径、宿主痕迹写在注释里同样不该留。
+
+    不这么改的后果：为了「让检查变绿」去删掉那些真实读数，
+    而那恰好毁掉注释的价值 —— 项目的 failed_directions / ADR 早就写明
+    「账本的价值就是具体读数可追溯，脱敏后它们就没用了」。
+
+验证没削弱检查
+    在 types.py 的非注释位置插入 BV1RealLeak1 → 仍报
+    「✗ 真实 BV 号：['BV1RealLeak1']」；恢复后干净。
+
+验证
+    _precheck 全量扫 203 个文件 → 干净
