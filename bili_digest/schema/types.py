@@ -161,6 +161,16 @@ _PROV_BY_KIND = {
     "subtitle": PROV_PRIMARY,
     "subtitle_seg": PROV_PRIMARY,
     "body": PROV_PRIMARY,
+    # ★ 画面描述也是内容本身，不是提炼产物（2026-11-25）。
+    #
+    #   它读的是【视频帧】——源材料在那，模型只是转写成文字；
+    #   而 summary 读的是「已抓到的文本」，推的是二手结论。
+    #
+    #   这个区分有实际后果：hybrid() 的 _MIX_PENALTY 会对
+    #   「provenance == derived 且条目没有 subtitle/subtitle_seg」的块乘 0.5。
+    #   而 visual_desc 恰恰【只】给无正文的条目补 —— 归到 derived 就等于
+    #   对着整个条目唯一的内容再压一半，正是那条惩罚想避免的反面。
+    "visual_desc": PROV_PRIMARY,
     # 元信息 —— 一层索引用的标题块，覆盖率 100%
     "meta": PROV_CONTEXT,
     # 观众反应 —— UGC，是「别人怎么想」不是「视频说什么」

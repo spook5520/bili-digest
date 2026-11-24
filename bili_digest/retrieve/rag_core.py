@@ -2117,6 +2117,8 @@ _KIND_LABEL = {
     "insights": "AI 洞察",
     "topics": "主题词",
     "audience": "观众关注点",
+    "growth": "素材增长说明",
+    "visual_desc": "画面描述",
 }
 
 
