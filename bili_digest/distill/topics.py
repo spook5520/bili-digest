@@ -219,6 +219,13 @@ def apply_mapping(con, mapping: dict, source: str = "rule") -> int:
     return n
 
 
+# 泛词阈值：某主题词在库里出现的条目数达到这个数，就算失去区分力。
+#
+# 取 50 与 quality/health.py 的「主题具体度」判据同一个数 —— 两处各写一个阈值，
+# 迟早会一个说合格、另一个说不合格。诊断与约束必须用同一把尺。
+GENERIC_DF = 50
+
+
 def prompt_hint(con, top_n: int = 40, context: str = None) -> str:
     """给提炼提示用的「已有词表」片段 —— 事前约束
 
@@ -256,11 +263,21 @@ def prompt_hint(con, top_n: int = 40, context: str = None) -> str:
         # LORex 的 chunk 那一步说的是「分批给相关的」，不是「只给一个」。
         # 所以：相关项优先、泛词补位凑够量，且明确区分两者的性质。
         rel_set = set(relevant[:top_n // 2])
-        fill = [t for t, n in c.most_common(top_n) if n >= 2 and t not in rel_set]
-        rest = fill[: max(0, top_n - len(rel_set))]
+        # ★ 泛词不进「可复用」列表。
+        #
+        # health 的判据是 min(df of topics) >= 50 就算没有区分力，实测 5.2% 的条目
+        # 全是这种词；而这里原来无条件把最高频的词当「常用词」推荐复用 ——
+        # 一边诊断泛词过多，一边在源头推荐泛词，越复用越泛。
+        # 上限取 50 与 health 的阈值对齐：同一个事实只该有一个数。
+        fill = [t for t, n in c.most_common(top_n) if 2 <= n < GENERIC_DF and t not in rel_set]
+        # 补位词限 10 个：原来给到 26 个，注意力被稀释，而其中大多是
+        # 「科普」「浏览器」这类还没到泛词阈值、但也不具体的中频词。
+        # 标签也改成中性 —— 原来写「这些是常用的泛词」又说「能用上才用」，
+        # 等于先告诉模型它们没区分力、再请它随便用。
+        rest = fill[:10]
         if rel_set:
             head = "、".join(sorted(rel_set, key=lambda t: -c[t]))
-            tail = ("\n另外这些是常用的泛词（能用上才用，不必勉强）：" + "、".join(rest)) if rest else ""
+            tail = ("\n其余出现过的词（非首选，只在确实贴切时才用）：" + "、".join(rest)) if rest else ""
             return ("【已有主题词，本文可能用得上，优先复用】" + head
                     + "\n（以上词在本条内容里出现过，能用它们表达就别造新词。）"
                     + tail)
@@ -269,7 +286,7 @@ def prompt_hint(con, top_n: int = 40, context: str = None) -> str:
         return ("\n（本条内容与库里已有主题词都对不上 —— "
                 "请为该主题【新造】准确的主题词，不要硬塞到泛泛的旧词里。）")
 
-    common = [t for t, n in c.most_common(top_n) if n >= 2]
+    common = [t for t, n in c.most_common(top_n) if 2 <= n < GENERIC_DF]
     if not common:
         return ""
     return ("【已有主题词，优先复用】" + "、".join(common)
