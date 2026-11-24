@@ -138,13 +138,77 @@ knowledge.db-shm      0.1 MB
 
 ---
 
+## 五补充、embedding 换代：bge-small → Qwen3-Embedding-0.6B-Q（2026-11-19）
+
+原来「选 small 不选 base/large」是在 2023 年模型条件下的速度/精度折中。2026 年的 Qwen3-Embedding-0.6B-Q 改变了这个前提：
+
+- 同一批 433 组 LLM 判定，Spearman ρ：bge-small **0.4346** → Qwen3 **0.5777**（n=423）。
+- Qwen 在 269/423（64%）query 上更优，均值差 +0.1431，Wilcoxon z=9.27。
+- 代价：1024 维（不是 512），查询编码约 1.2s（原 bge 是几十 ms，这是换模型的真实延迟代价）；全量重建**实测 16.8h**（2026-11-20 完成，235,419 条；HNSW 插入尾部剧增，最后 187 条就占约 2 万秒，故高于按 batch=32 均速估的 15~16h）。
+- 换代必须全量 `--rebuild`，因为 `vec_state` 与磁盘索引只记录数量、不自动换向量空间；`index_state` 用 `(模型, 维度)` 基线拦增量写入。
+
+因此默认已切到 Qwen3-0.6B-Q。查询侧不再拼 BGE 中文指令：那是在 bge 上实测有效的补丁，Qwen 的 A/B 用裸 query，混用会让查询分布与验证口径脱节。
+
+---
+
+## 五补充二、画面补充：WeMM-Video-2B 走「补充路线」而非换 embedding（2026-11-24）
+
+微信 2026-11-17 开源的 WeMM 有两个同名系列，必须分清：
+
+| | WeMM-Embedding | WeMM-Video |
+|:--|:--|:--|
+| 任务 | 文/图/视频/文档统一**向量** | 视频+原声 → 文字的**生成**模型 |
+| 与本项目关系 | 和 Qwen3-Embedding 同类，是替换关系 | 和现有 embedding 正交，是补充关系 |
+| 接入成本 | 无 ONNX，走 transformers/vLLM(CUDA)，fastembed 41 模型里没有它 | 无 ONNX，transformers CPU 可跑；native GGUF Q4 官方标 CPU 但 Win 未验证 |
+
+**选 WeMM-Video，且走补充路线。** 理由不是「新」，是它补的是现有链路的真空：库里 92 条视频零字幕、零提炼、零评论，在 FTS 和向量检索里彻底不存在；而其中教程/工具/展示类（改注册表、Firefox 扩展、扩展屏）的信息全在画面上，再换多少次 embedding 也检索不到——那是「没有文本」而不是「文本向量不好」。WeMM-Embedding 只会在已有文本上和刚换的 Qwen 内耗。
+
+PoC 实测（隔离 venv，纯 CPU torch 2.5.1+cpu / transformers 5.2）：
+
+- 模型加载 20.9s（1162 张量），8 帧 / 400 token 生成 **127.8s（16.0s/帧）**。
+- 字幕为空的视频里读出 `HKEY_CURRENT_USER\Control Panel\Desktop`、完整注册表路径和 4 步操作、主题「如何修改电脑桌面背景效果」——确实看懂画面，不是套标题。
+- 早期 6 帧/200 token 会描述人物穿着等无关细节；因此 prompt 明确只提「软件名/界面文字/操作步骤/主题」，忽略装饰性细节。
+- 权重 6.5GB、两个 safetensors 分片 SHA256 校验通过。hf-mirror 单线程限速 + 安全钩子拦截 huggingface_hub 临时文件清理 → 改 curl 分段并发下载；pip 镜像固定截断 → wheel 本地 `--no-deps` 装。**全程未碰主依赖。**
+
+生产落地的关键约束：
+
+1. **项目不保存视频**（ASR 音频转完即删的口径）。画面补充必须临时抓视频，转完即删；本地已有视频可 `--video` 跳过下载。ffmpeg 抽 jpg 帧而非 torchcodec 直读，规避 AV1 解码兼容坑。
+2. **只补空壳，不补全库**。候选 = 完全没有 content_block 且为 BV/av 视频且时长 > 0；标题命中音乐/影视/氛围词的默认滤掉（那类画面补充价值低）。按「教程标题优先 + 时长短优先」排队，因为短教程最便宜也最可能纯画面。
+3. **可整体删除**。写新 kind `visual_desc`，`provenance.extras.producer = "wemm-video"`，经 `add_block()` 权威入口；`weights.toml` 给它 1.0 权重。不写字幕/提炼口径，不改 embedding，删这一类块 + 删 extra 即可完全回退。
+4. **不污染主依赖**。torch/transformers/torchvision 等全在 `[visual]` extra，模块内延迟导入，缺依赖时 `--dry`/`--queue` 照常用、真跑给安装提示。模型目录默认 `models/WeMM-Video-2B`，可用 `KB_WEMM_MODEL_DIR` 覆盖（本机用 junction 指向 `.cache/wemm-poc/model`，不复制 6.5GB）。
+5. **不自动批量**。`kb visual --queue` 先看队列和机时估算，单条 `kb visual <uid>` 显式触发；模型一次加载常驻，多条调用复用。
+
+代价：约 130s/条（8 帧/400 token，模型常驻后），6 帧/200 token 等更便宜口径未经生产验证，不做乐观估计。
+
+**端到端实跑（2026-11-24）**：对 `BV1JnN6eJER4`（22s《如何更换Mac访达图标》，原本零内容）跑完整链路——
+
+| 环节 | 实测 |
+|:--|:--|
+| 生成 | 103.7s（模型载入另 10.5s），8 帧 / 400 token |
+| 写块 | `visual_desc` #713868，283 字 / info_len 210，producer/model/n_frames/elapsed 全入库；FTS +1 |
+| 质量 | 读出 Finder Icon 选择界面、「Choose the Finder Icon you like」界面文字、3 步操作、主题——不是标题复述 |
+| 索引 | `kb index` 增量 235,419 → 235,420，新增 1，跳过 235,419，12s |
+| 检索 | `kb search "Finder 图标 选择界面"` → 该条 **rank 1**（语义贴近度 0.66） |
+
+原本这条视频在 FTS 与向量里都不存在，现在能被画面里的词命中——补充路线的价值被闭环验证，不是纸面设想。
+生成与索引也验证可分离：隔离 venv 生成写块（无需 fastembed），主环境 `kb index` 增量建向量。
+
+**踩坑记录**：yt-dlp 的 `-f worst[ext=mp4]` 对 B 站只给 video-only 流的视频报
+`Requested format is not available`（实跑第一条就撞上），改 `worstvideo[ext=mp4]/worstvideo/worst`。
+另外 `add_block` 的 `index_block()` 会调 jieba 切词：缺 jieba 时 `has_jieba()` 捕不到
+`SystemExit` 而直接终止进程（不是文档说的「回退 trigram」），隔离环境必须装 `[tokenizer]` 才能写 FTS。
+
+---
+
 ## 五、还没写的两条
 
 ```
-△ bge-small-zh-v1.5 为什么选 small 而不是 base/large
-  现在只有「不换更大的因为编码慢 2 倍且 R@1 -3pt」——
+△ bge-small-zh-v1.5 为什么选 small 而不是 base/large（历史问题：默认已换代为 Qwen3-0.6B-Q）
+  当时只有「不换更大的因为编码慢 2 倍且 R@1 -3pt」——
   那是关于「换不换」的，不是关于「一开始为什么选这个尺寸」的。
   缺的是：C-MTEB 上的分数，以及当时为什么接受这个精度换速度。
+  注：这条是 2023 年条件下的旧决策，已被上面「五补充」的 Qwen 换代取代；
+  保留仅为决策演化留痕，不再是现行口径。
 
 △ 为什么不用 sqlite-vec（把向量也存在 SQLite 里）
   这样能省掉「两套存储」的同步问题 —— 而本项目恰好踩过

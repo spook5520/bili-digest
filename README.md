@@ -123,9 +123,10 @@ python -m bili_digest.quality.doctor    # 自检，会告诉你还缺什么
 |:---|:---|
 | `.[login]` | 扫码登录（qrcode） |
 | `.[review]` | 间隔重复排期（fsrs） |
-| `.[tokenizer]` | 换切词引擎（cppjieba）：0.28 ms/条 vs jieba 4.6 ms。**不装会退到字符级** —— jieba 0.42.1 在 Python 3.12 上部分崩（`xrange`） |
+| `.[tokenizer]` | 换切词引擎（cppjieba）：0.28 ms/条 vs jieba 4.6 ms。**Python 3.12 上强烈建议装**：jieba 0.42.1 部分崩（`xrange`），此时写块会因切词不可用而直接报错，不会静默降级 |
 | `.[mcp]` | MCP server（官方 SDK） |
 | `.[asr]` | 本地转写（faster-whisper + yt-dlp）—— 没有字幕的视频靠它 |
+| `.[visual]` | 画面描述（torch + transformers + WeMM-Video-2B 权重）—— 给零字幕空壳视频补可检索内容；权重不随包分发，见 `kb visual --dry` |
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
@@ -145,7 +146,7 @@ python -m bili_digest.ingest.batch_refine --batch 20 --max 60
 python -m bili_digest search "你的问题"
 ```
 
-首次搜索会下载嵌入模型（约 90MB），之后**离线可用**。
+首次搜索会下载嵌入模型（Qwen3-Embedding-0.6B-Q，约 1.1GB，含 ONNX 与分词资源），之后**离线可用**。
 
 > **`--batch` 是每批条数，`--max` 才是本次总数** —— 不配 `--max` 会一直跑到队列空。
 
@@ -224,8 +225,8 @@ KB_LLM_KEY=<key>
 | `KB_LLM_BASE` | `https://api.deepseek.com/v1` | LLM 端点 |
 | `KB_LLM_MODEL` | `deepseek-chat` | 模型名 |
 | `KB_LLM_KEY` | — | API key |
-| `KB_EMBED_MODEL` | `BAAI/bge-small-zh-v1.5` | 换模型须同时改维度并 `--rebuild` |
-| `KB_EMBED_DIM` | `512` | 嵌入维度 |
+| `KB_EMBED_MODEL` | `Qwen/Qwen3-Embedding-0.6B-Q` | 换模型须同时改维度并 `--rebuild` |
+| `KB_EMBED_DIM` | `1024` | 嵌入维度 |
 | `KB_HF_ENDPOINT` | `https://hf-mirror.com` | 模型下载镜像 |
 | `KB_AD_SERVER` | `https://bsbsb.top` | 广告段数据源，留空则跳过 |
 | `KB_VAULT` | 自动浅扫 | Obsidian vault 路径 |
@@ -238,7 +239,7 @@ KB_LLM_KEY=<key>
 <a id="usage"></a>
 ## 🔧 用法
 
-### 命令总览（43 个，按用途分组；下表按用途列 35 条，其余见各节）
+### 命令总览（下表按用途列 36 条，其余见各节；总数以 `kb --help` 为准）
 
 > 一张表回答「这个项目能做什么」。每个命令只写它**解决什么问题** —— 参数看 `kb <命令> --help`。
 
@@ -259,6 +260,7 @@ KB_LLM_KEY=<key>
 | `search` | 混合检索（向量 + 全文 + RRF），支持粒度/时间/观众过滤 |
 | `expand` | 从命中块展开上下文（粗索引 → 细证据） |
 | `asr` | 给没字幕的条目转写（按需、默认限 30 分钟） |
+| `visual` | 给零字幕空壳视频补画面描述（可选，需 `.[visual]` + 6.5GB 模型） |
 
 **提炼与产出**
 
@@ -440,6 +442,25 @@ CPU 上约 **3~6 倍实时**，模型 228 MB。相比 whisper small：更快、�
 覆盖等级随之从「无字幕」变成「有字幕」，检索立刻能命中。
 注意：转写只是补素材，之前基于「无字幕」提炼出的摘要已经过时，
 需要的话再跑一次 `derive --uid ... --force`。
+
+### 补画面描述（可选 visual）
+
+库里有少量**零字幕、零提炼、零评论**的空壳视频（教程/工具/展示类，信息全在画面上）。
+`kb visual` 用 WeMM-Video-2B 抽帧生成结构化描述，写成 `visual_desc` 块（可独立删除）：
+
+```bash
+python -m bili_digest visual --queue              # 该先补哪几条（教程标题优先、时长短优先）
+python -m bili_digest visual BVxxxxxxxxxx --dry   # 看依赖/估算；首次会提示怎么装
+python -m bili_digest visual BVxxxxxxxxxx         # 补一条（视频临时抓取，转完即删）
+python -m bili_digest visual BVxxxxxxxxxx --video /path/clip.mp4  # 用本地视频，跳过下载
+```
+
+**这是可选功能，默认不启用**：`pip install "bili-digest[visual]"` + 下载约 6.5GB 权重
+（把 `tencent/WeMM-Video-2B` 的分片和配置放到 `models/WeMM-Video-2B`，或设 `KB_WEMM_MODEL_DIR`）。
+没装不影响任何既有功能 —— 只有显式跑 `kb visual` 才会用到。
+纯 CPU 实测约 **130 秒/条**（8 帧 / 400 token，模型常驻后），不做批量自动跑。
+音乐/歌词/影视/氛围类标题默认滤掉（画面补充价值低），确实要补加 `--all`。
+画面描述写成独立的 `visual_desc` 块，不改字幕口径；要回退直接删这一类块即可。
 
 ### 提炼
 
