@@ -670,6 +670,97 @@ def send_dm(cred: dict, talker: str, text: str, dry: bool, th) -> bool:
     return ok
 
 
+# ── 图片：上传到 B站图床再发私信 ──
+#
+# 为什么必须走图床：私信图片消息（msg_type=2）要求 content.url 是 B站图床地址，
+# 否则接口报 21037「图片格式不合法」。外部图床链接一律被拒。
+#
+# 项目不引第三方 HTTP 库，multipart 用标准库手工拼 —— 只有两个字段，不值得为它加依赖。
+UPLOAD_BFS = "https://api.bilibili.com/x/dynamic/feed/draw/upload_bfs"
+
+
+def upload_bfs(cred: dict, path: str, timeout: int = 60) -> dict | None:
+    """把本地 PNG 传到 B站图床，返回 {url, width, height, size}；失败返回 None。
+
+    这是写操作：会占用账号的图床配额，也可能触发风控。调用方先 dry 跑一遍。
+    """
+    import io as _io
+    import os as _os
+    import uuid as _uuid
+    import urllib.request as _rq
+
+    if not cred.get("bili_jct"):
+        print("    ! 缺 bili_jct，无法上传")
+        return None
+    with open(path, "rb") as fh:
+        blob = fh.read()
+    boundary = "----bilidigest" + _uuid.uuid4().hex
+    body = _io.BytesIO()
+    body.write(("--%s\r\n" % boundary).encode())
+    body.write(('Content-Disposition: form-data; name="file_up"; filename="%s"\r\n'
+                % _os.path.basename(path)).encode())
+    body.write(b"Content-Type: image/png\r\n\r\n")
+    body.write(blob)
+    body.write(("\r\n--%s\r\n" % boundary).encode())
+    body.write(b'Content-Disposition: form-data; name="csrf"\r\n\r\n')
+    body.write(str(cred["bili_jct"]).encode())
+    body.write(("\r\n--%s--\r\n" % boundary).encode())
+
+    # UA 与 cookie 拼装定义在 bili_shelf 里，这里不复制一份 —— 两份 UA 漂移过一次。
+    from bili_digest.ingest import bili_shelf as _bs
+    req = _rq.Request(UPLOAD_BFS, data=body.getvalue(), method="POST")
+    req.add_header("User-Agent", _bs.UA)
+    req.add_header("Referer", "https://www.bilibili.com/")
+    req.add_header("Cookie", _bs.cookie(cred))
+    req.add_header("Content-Type", "multipart/form-data; boundary=%s" % boundary)
+    try:
+        with _rq.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as e:
+        print("    ✗ 上传失败: %s" % e)
+        return None
+    if d.get("code") != 0:
+        print("    ✗ 上传被拒: %s (code=%s)" % (d.get("message"), d.get("code")))
+        return None
+    data = d.get("data") or {}
+    url = data.get("image_url") or data.get("imageUrl")
+    if not url:
+        print("    ✗ 上传成功但没拿到 image_url")
+        return None
+    return {"url": url, "width": data.get("image_width"), "height": data.get("image_height"),
+            "size": data.get("img_size")}
+
+
+def send_dm_image(cred: dict, talker: str, image: dict, dry: bool = True, th=None) -> bool:
+    """发一条图片私信。字段按 bilibili-API-collect 的 msg_type=2 约定：
+    url 必须是图床地址，width/height 给客户端预先排版，缺了会显示成一条空白气泡。"""
+    from bili_digest.ingest import bili_shelf as bs
+    if dry:
+        print("    [演练] 将发送图片私信给 %s：%s (%sx%s)" % (talker, image.get("url"), image.get("width"), image.get("height")))
+        return True
+    if not cred.get("bili_jct"):
+        print("    ! 缺 bili_jct，无法发送")
+        return False
+    content = {"url": image["url"], "width": image.get("width") or 900,
+               "height": image.get("height") or 500, "imageType": "png",
+               "original": 1, "size": image.get("size") or 0}
+    payload = {
+        "msg[sender_uid]": str(cred.get("dedeuserid") or ""),
+        "msg[receiver_id]": str(talker),
+        "msg[receiver_type]": 1,
+        "msg[msg_type]": 2,
+        "msg[dev_id]": "00000000-0000-0000-0000-000000000000",
+        "msg[timestamp]": now_sec(),
+        "msg[content]": json.dumps(content, ensure_ascii=False),
+        "csrf": cred["bili_jct"],
+    }
+    d = bs.request_json("https://api.vc.bilibili.com/web_im/v1/web_im/send_msg",
+                        cred, method="POST", data=payload, throttle=th)
+    ok = d.get("code") == 0
+    print("    %s 图片私信 %s" % ("✓" if ok else "✗", d.get("message", "")))
+    return ok
+
+
 def reply_at(cred: dict, item: dict, text: str, dry: bool, th) -> bool:
     """回复 @ 的那条评论 —— 走既有的 /x/v2/reply/add（需要 oid 与 rpid）"""
     from bili_digest.ingest import bili_shelf as bs
