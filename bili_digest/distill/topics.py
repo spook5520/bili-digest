@@ -167,11 +167,21 @@ def merge_by_llm(con, all_topics: Counter, min_count: int = 1,
 
 
 def build_vocab(con, min_count: int = 2) -> Counter:
-    """从库里统计主题词频次"""
+    """从库里统计主题词频次。
+
+    ★ 用下标 r[0] 取列，不用 r["content"]。
+      按列名取值要求连接设了 row_factory = sqlite3.Row；没设时返回 tuple，
+      r["content"] 抛 TypeError —— 而下面那个 `except Exception: continue`
+      把异常吞了，于是词表【静默为空】。实测：同一个库，无 row_factory 得 0 个词，
+      有则得 1740 个。而 prompt_hint 见词表为空就 return ""，
+      于是「优先复用已有主题词」这条约束从未生效，模型一直在自由造词 ——
+      health 报的泛词率 5.2%，源头就在这里。
+      下标不依赖任何连接配置，对两种连接都成立。
+    """
     c = Counter()
     for r in con.execute("SELECT content FROM derived WHERE kind='topics'"):
         try:
-            for t in json.loads(r["content"]):
+            for t in json.loads(r[0]):
                 if isinstance(t, str) and t.strip():
                     c[t.strip()] += 1
         except Exception:
