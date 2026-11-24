@@ -38,14 +38,39 @@ def _tok(text: str) -> set:
         return set(w for w in (text or "") if len(w) >= 2)
 
 
-def zero_results(con, days: int = 30) -> dict:
-    """零结果，并区分「真缺口」与「查询本身没意义」
+def _recall_now(con, question: str, k: int = 1) -> "int | None":
+    """这条查询【现在】还能召回几条（全文探针）
+
+    为什么必须复查：query_log 里的 n_hits 是**写入那一刻**的事实。
+    索引修好（FTS 内容口径变更、重建、补块）之后，同一条查询往往已经能召回，
+    而零结果记录仍留在表里。不复查就把它当「真缺口」上报，等于拿旧观测当现状。
+
+    为什么用全文而不是 hybrid：本判据只回答「库里到底有没有这段内容」。
+    hybrid 要加载嵌入模型（约 2.2 秒/次），而 fts_search 是毫秒级。
+    全文能召回即已证明内容在库 —— 那条记录就不再是「内容缺失」。
+
+    返回 None 表示探针本身失败（不当作 0：0 会被误读成「确实搜不到」）。
+    """
+    from bili_digest.retrieve import rag_core as rc
+    try:
+        return len(rc.fts_search(con, question, k))
+    except Exception:
+        return None
+
+
+def zero_results(con, days: int = 30, recheck: bool = True,
+                 probe_limit: int = 200) -> dict:
+    """零结果，并区分「真缺口」「已恢复」「查询本身没意义」
 
     判据（写死在这里，避免各处各判一套）：
       · 有效查询：去空白后长度 >= 2 个汉字，且不是纯泛词
       · 泛词：agenda._STOP（问题/回答/视频/教程…）
+      · 已恢复：当时零结果，但按【当前】索引能召回 —— 不计入缺口
     实测意义：5 条零结果里 3 条会被这层滤掉（「逆向」「教程」「x」），
     剩下 2 条才是「库里真没有或表达不匹配」。
+
+    probe_limit：单次最多复查多少条。零结果条数很少（实测近 30 天 6 条），
+    但 query_log 会一直长，探针必须有上限，否则观测本身变成慢操作。
     """
     since = _since(days)
     rows = con.execute(
@@ -53,7 +78,8 @@ def zero_results(con, days: int = 30) -> dict:
         "WHERE n_hits = 0 AND ts >= ? ORDER BY ts DESC", (since,)).fetchall()
     total = con.execute("SELECT COUNT(*) FROM query_log WHERE ts >= ?",
                         (since,)).fetchone()[0]
-    real, noise = [], []
+    real, noise, recovered, unverified = [], [], [], []
+    probed = 0
     for r in rows:
         q = (r[2] or "").strip()
         toks = _tok(q)
@@ -63,11 +89,27 @@ def zero_results(con, days: int = 30) -> dict:
         if len(q) < 2 or len(toks) < 2:
             noise.append({"id": r[0], "question": q,
                           "why": "太短、全是泛词，或只有一个实词"})
+            continue
+        cand = {"id": r[0], "ts": r[1], "question": q, "mode": r[3],
+                "granularity": r[4]}
+        if not recheck:
+            real.append(cand)
+            continue
+        if probed >= probe_limit:
+            unverified.append(cand)
+            continue
+        probed += 1
+        n = _recall_now(con, q)
+        if n is None:
+            # 探针失败 → 保守计入缺口（不隐藏），但标明原因
+            real.append({**cand, "why": "复查探针异常，按缺口处理"})
+        elif n > 0:
+            recovered.append({**cand, "now_hits": n})
         else:
-            real.append({"id": r[0], "ts": r[1], "question": q, "mode": r[3],
-                         "granularity": r[4]})
+            real.append(cand)
     return {"n_queries": total, "n_zero": len(rows), "real": real,
-            "noise": noise,
+            "noise": noise, "recovered": recovered, "unverified": unverified,
+            "recheck": bool(recheck),
             "rate": round(len(rows) / total, 3) if total else 0.0}
 
 
@@ -167,22 +209,33 @@ def _since(days: int) -> int:
     return now_sec() - days * 86400
 
 
-def report(con, days: int = 30) -> dict:
+def report(con, days: int = 30, recheck: bool = True) -> dict:
     return {"days": days,
-            "zero": zero_results(con, days),
+            "zero": zero_results(con, days, recheck=recheck),
             "repeat": repeated_queries(con, days),
             "low": low_score(con, days)}
 
 
-def render(con, days: int = 30) -> list:
-    r = report(con, days)
+def render(con, days: int = 30, recheck: bool = True, rep: dict | None = None) -> list:
+    # rep 可传入已算好的 report —— 调用方要同时看结构与文本时不必算两遍
+    # （零结果复查与 low_score 扫 hits_json 都不是零成本）。
+    r = rep if rep is not None else report(con, days, recheck=recheck)
     z, p, l = r["zero"], r["repeat"], r["low"]
     L = ["", "  ── 检索失败信号（query_log · 近 %d 天）──" % days, ""]
-    L.append("  查询 %d 条 · 零结果 %d 条（%.1f%%）· 其中真缺口 %d、噪音 %d"
+    L.append("  查询 %d 条 · 零结果 %d 条（%.1f%%）· 其中真缺口 %d、已恢复 %d、噪音 %d"
              % (z["n_queries"], z["n_zero"], 100 * z["rate"],
-                len(z["real"]), len(z["noise"])))
+                len(z["real"]), len(z.get("recovered") or []), len(z["noise"])))
     for x in z["real"][:6]:
         L.append("      · 「%s」(%s/%s)" % (x["question"][:34], x["mode"], x["granularity"]))
+    if z.get("recovered"):
+        L.append("      （%d 条当时零结果、按当前索引已能召回 —— 索引修好即恢复，"
+                 "不计入缺口：%s）"
+                 % (len(z["recovered"]),
+                    "、".join("「%s」" % x["question"][:12]
+                              for x in z["recovered"][:4])))
+    if z.get("unverified"):
+        L.append("      （另有 %d 条未复查：超过单次探针上限 %d）"
+                 % (len(z["unverified"]), 200))
     if z["noise"]:
         L.append("      （已滤掉的噪音：%s）"
                  % "、".join("「%s」" % n["question"][:10] for n in z["noise"][:5]))
@@ -200,6 +253,8 @@ def render(con, days: int = 30) -> list:
         L.append("  低分结果：%s" % l.get("note", "无数据"))
     L.append("")
     L.append("  注：本轮只观测，不改检索算法。修的方向要等这些数字攒够才谈。")
+    if z.get("recheck"):
+        L.append("      零结果已按【当前】索引复查（全文探针）—— 索引修好后能召回的不再计为缺口。")
     L.append("")
     return L
 
@@ -209,12 +264,14 @@ def main() -> int:
     paths.enable_utf8_stdout()
     ap = argparse.ArgumentParser(description="检索失败信号（零结果/重复查询/低分）")
     ap.add_argument("--days", type=int, default=30)
+    ap.add_argument("--no-recheck", action="store_true",
+                    help="不复查零结果（只看 query_log 原始记录，不探当前索引）")
     a = ap.parse_args()
     from bili_digest.schema.core_schema import connect
     from bili_digest.paths import DB
     con = connect(DB)
     try:
-        for ln in render(con, a.days):
+        for ln in render(con, a.days, recheck=not a.no_recheck):
             print(ln)
     finally:
         con.close()

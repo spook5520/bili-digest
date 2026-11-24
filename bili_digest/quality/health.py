@@ -394,7 +394,13 @@ def snapshot(full: bool = False) -> dict:
             rows["索引余量"] = ("WARN", "capacity 读不到（%d/%d）" % (_sz, _cap),
                                 "索引文件可能损坏，跑 kb index --rebuild")
         else:
-            rows["索引余量"] = ("OK", "剩 %d 位（%d/%d，不足时自动扩）" % (_free, _sz, _cap), "")
+            # 「剩 0 位」不等于要满：usearch 扩容只是预留空间、不重排图
+            # （实测 idx.add 一条 → 0.0 秒，capacity 自涨到 262144）。
+            # 所以余量 0 时换一句说明，避免每次扩库后亮个看起来像故障的数字。
+            _val = ("满额 %d（%d/%d）· 再加自扩，不是故障" % (_sz, _sz, _cap)
+                    if _free <= 0 else
+                    "剩 %d 位（%d/%d，不足时自动扩）" % (_free, _sz, _cap))
+            rows["索引余量"] = ("OK", _val, "")
     except Exception as e:
         rows["索引余量"] = ("WARN", "-", str(e)[:40])
 

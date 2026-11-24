@@ -54,6 +54,7 @@ from bili_digest.cli.commands.distill import cmd_derive, cmd_synth
 from bili_digest.cli.commands.inspect import cmd_graph, cmd_health, cmd_stats, cmd_expand, cmd_browse, cmd_weekly, cmd_quiz, cmd_rot, cmd_highlights, cmd_popularity, cmd_trends
 from bili_digest.cli.commands.admin import cmd_why, cmd_harvest, cmd_bases, cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
 from bili_digest.cli.commands.asr import cmd_asr
+from bili_digest.cli.commands.visual import cmd_visual
 from bili_digest.cli.commands.budget import cmd_budget
 from bili_digest.cli.commands.status import cmd_status
 from bili_digest.cli.commands.gate import cmd_gate
@@ -366,9 +367,29 @@ def main() -> int:
     p.add_argument("--dry", action="store_true", help="只看时长/估算/依赖，不下载不转写")
     p.set_defaults(fn=cmd_asr)
 
+    p = sub.add_parser("visual",
+                       help="补画面描述：给零字幕空壳视频生成 visual_desc（可选功能）")
+    p.add_argument("uid", nargs="?", help="条目 uid 或 BV 号")
+    p.add_argument("--queue", action="store_true",
+                   help="优先级队列：该先补哪几条（教程标题优先 + 时长短优先）")
+    p.add_argument("--list", action="store_true", help="列出候选空壳视频")
+    p.add_argument("--limit", type=int, default=20, help="--list/--queue 列几条")
+    p.add_argument("--all", action="store_true",
+                   help="包含音乐/影视/氛围类（默认滤掉，画面补充价值低）")
+    p.add_argument("--frames", type=int, default=8, help="抽帧数（默认 8）")
+    p.add_argument("--max-tokens", type=int, default=400, help="生成 token 上限（默认 400）")
+    p.add_argument("--video", help="用本地视频文件，跳过 yt-dlp 下载")
+    p.add_argument("--force", action="store_true", help="已有画面描述也重跑")
+    p.add_argument("--no-index", action="store_true", help="只写块，不建向量索引")
+    p.add_argument("--dry", action="store_true", help="只看依赖/估算/候选，不生成")
+    p.set_defaults(fn=cmd_visual)
+
     p = sub.add_parser("gaps",
                        help="检索失败信号：零结果 / 重复查询 / 低分（只读 query_log）")
     p.add_argument("--days", type=int, default=30)
+    p.add_argument("--no-recheck", action="store_true",
+                   help="不复查零结果：只看 query_log 原始记录（默认按当前索引复查，"
+                        "索引修好后能召回的不再计为缺口）")
     p.set_defaults(fn=cmd_gaps)
 
     p = sub.add_parser("clues",

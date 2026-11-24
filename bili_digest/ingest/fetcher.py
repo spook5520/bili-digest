@@ -31,7 +31,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from bili_digest.paths import EMBED_MODEL as _PATHS_EMBED_MODEL
+from bili_digest.paths import EMBED_MODEL as _PATHS_EMBED_MODEL, EMBED_DIM as _PATHS_EMBED_DIM
+from bili_digest._native_bridge import NATIVE as _NATIVE  # Rust 可选加速，缺失则回落
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8")
@@ -718,16 +719,20 @@ def fetch_ad_segments(meta: dict) -> list[dict]:
 # ─────────────────────────── 处理 ───────────────────────────
 def norm_text(s: str) -> str:
     """归一化：去空白与中英标点、折叠连续重复字（用于相似去重）"""
+    if _NATIVE is not None:
+        return _NATIVE.norm_text(s)
     s = re.sub(r"[\s，。！？、；：,.!?;:~…《》()（）\[\]【】\"'“”‘’\-—]", "", s)
     return re.sub(r"(.)\1{2,}", r"\1", s)
 
 
 # ─────────────────────── RAG 层（本地向量检索）───────────────────────
-# 依赖：sqlite-vec（0.3MB）+ fastembed + onnxruntime（合计约 75MB）
-# 嵌入模型：BAAI/bge-small-zh-v1.5（512 维，约 90MB，中文优化）
-# 说明：嵌入是"推理"不是"训练" —— 用现成模型编码文本，CPU 即可（实测 223 条/秒）
-# 与 paths.EMBED_MODEL 保持一致
+# 依赖：sqlite-vec（0.3MB）+ fastembed + onnxruntime
+# 嵌入模型：跟随 paths.EMBED_MODEL（当前 Qwen3-Embedding-0.6B-Q，1024 维）
+# 说明：嵌入是"推理"不是"训练" —— 用现成模型编码文本，CPU 即可；
+#       Qwen 的批量吞吐实测约 4.2 条/秒（batch=32），不要把 bge 的速度写死。
+# 与 paths.EMBED_MODEL / paths.EMBED_DIM 保持一致
 EMBED_MODEL = _PATHS_EMBED_MODEL
+EMBED_DIM = _PATHS_EMBED_DIM
 RAG_MODEL_DIR = Path(__file__).parent / "models"
 
 
@@ -797,7 +802,7 @@ def build_rag_index(db_path: Path, meta: dict, batch: int = 256) -> dict:
         con.execute(f"DROP TABLE IF EXISTS vec_{name}")
         con.execute(
             f"CREATE VIRTUAL TABLE vec_{name} USING vec0("
-            f"  emb float[{512}] distance_metric=cosine,"
+            f"  emb float[{EMBED_DIM}] distance_metric=cosine,"
             f"  +meta float, +text text)"
         )
         n = 0

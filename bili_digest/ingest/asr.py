@@ -104,8 +104,12 @@ def download_audio(item_id: str, url: str | None = None,
     """
     dst = audio_file(item_id)
     if dst.exists() and not force:
+        size = dst.stat().st_size
+        if size <= 0:
+            raise RuntimeError(
+                f"已有音频为空：{dst}（{size} 字节）—— 用 --force 重新下载")
         return {"path": dst, "seconds": 0.0, "reused": True,
-                "bytes": dst.stat().st_size}
+                "bytes": size}
     import yt_dlp                                # 延迟导入：不装也能用 --audio
     paths.ASR_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
     url = url or paths.item_url(paths.PLATFORM, item_id)
@@ -123,8 +127,14 @@ def download_audio(item_id: str, url: str | None = None,
         p = Path(ydl.prepare_filename(info))
     if not p.exists():
         raise RuntimeError(f"yt-dlp 报告成功但文件不存在：{p}")
+    # ★ 只看「文件存在」不够：下游 ffmpeg 可能以 0 退出码产出空文件，
+    #   那时错误会拖到转写阶段才爆，且表现为「识别结果为空」而不是下载失败。
+    #   这里先兜一层，不需要引入 ffprobe 这个新依赖。
+    size = p.stat().st_size
+    if size <= 0:
+        raise RuntimeError(f"yt-dlp 报告成功但文件为空：{p}")
     return {"path": p, "seconds": time.time() - t0, "reused": False,
-            "bytes": p.stat().st_size,
+            "bytes": size,
             "title": (info or {}).get("title") or ""}
 
 
@@ -147,8 +157,22 @@ def clip_audio(src: Path, max_sec: float | None) -> dict:
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg 裁剪失败：{(r.stderr or '').strip()[:300]}")
+    if not out.exists():
+        raise RuntimeError(f"ffmpeg 退出码 0 但未产出文件：{out}")
+    # ★ ffmpeg 以 0 退出 ≠ 有有效音频。实测过「退出码 0、wav 只有 44 字节头、
+    #   0 帧」的情形；若不在这一层拦住，load_wav 会得到空数组，转写阶段
+    #   才报一个与根因无关的错误。用标准库 wave 校验，不新增 ffprobe 依赖。
+    import wave as _wave
+    with _wave.open(str(out), "rb") as w:
+        frames = w.getnframes()
+        fmt = (w.getframerate(), w.getnchannels(), w.getsampwidth())
+    if frames <= 0:
+        raise RuntimeError(f"ffmpeg 退出码 0 但产出空 wav（0 帧）：{out}")
+    if fmt != (16000, 1, 2):
+        raise RuntimeError(
+            f"{out} 不是 16k 单声道 16bit wav（实际 {fmt}）—— ffmpeg 参数未生效")
     return {"path": out, "seconds": time.time() - t0,
-            "bytes": out.stat().st_size if out.exists() else 0,
+            "bytes": out.stat().st_size,
             "clipped": bool(max_sec)}
 
 
@@ -172,6 +196,8 @@ def load_wav(path: Path):
         ch, sw, sr, n = (w.getnchannels(), w.getsampwidth(),
                          w.getframerate(), w.getnframes())
         raw = w.readframes(n)
+    if n <= 0:
+        raise RuntimeError(f"{path} 是空 wav（0 帧）—— 不能拿去转写")
     if (sr, ch, sw) != (16000, 1, 2):
         raise RuntimeError(
             f"{path} 不是 16k 单声道 16bit wav（实际 sr={sr} ch={ch} sw={sw}）"

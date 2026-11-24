@@ -221,6 +221,17 @@ def cmd_search(a) -> None:
                            mode=mode, model=model,
                            termify=getattr(a, "deep", None), **kw)
         print(f"  {gran} 粒度 命中 {len(hits)} 条（链路 {mode}）")
+        # ★ 请求数 > 实得数时要说清为什么，否则用户以为「库里只有这么多」。
+        #   条目级有条结构上限：RECALL_K["item"]=60 只召回 60 个块再聚合去重，
+        #   实测 --top-k 100 只能返回 25 条（2026-11-24）。
+        #   「命中 N 条」不解释上限，等于把结构限制说成内容结论 —— 静默失效的一种。
+        if len(hits) < a.top_k and gran in ("item", "topic"):
+            from bili_digest.retrieve.retrieve import RECALL_K as _RK
+            _cap = _RK.get(gran)
+            if _cap:
+                print(f"  ⚠ 要了 {a.top_k} 条、只能给 {len(hits)} 条 —— "
+                      f"{gran} 粒度的召回上限是 {_cap} 个块（RECALL_K），"
+                      f"聚合去重后条目数更少。这不是「库里只有这么多」。")
         print()
         _log_search(con, a, hits, mode, gran, _t0,
                     top_uid=(hits[0].get("item_uid") if hits else None))

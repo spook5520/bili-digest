@@ -380,16 +380,42 @@ def rebuild_entity(con) -> dict:
 # 实测（242 条可算）：中位数 +0.301。高的如「行为经济学/心理学/经济决策」+0.624；
 # 低的如「音乐片段/B站短视频/歌词」-1.000 —— 后者暴露的模式是：
 # 「B站短视频」这类宽泛元标签跨所有内容，跟谁都不共现，会拉低整组一致性。
+#
+# ★★ 上面这组读数现在是【不可复现的】（2026-11-24 复核）——
+#   它测于 keyword_block 还在库里的时候。此后 keywords.build 改成
+#   edges=False 默认不建这张表（keywords.py:164-175，97 万行 / 45 MB），
+#   于是今天跑 coherence_report 拿到的是 n=0 / skipped=866 / median=None。
+#   同理 community.py:220-225 那组对照（标签 +0.237 vs keyword +0.341）
+#   也是同一批边的读数，现在同样复算不出来。
+#   这不是「主题质量变好了」，是**度量所依赖的边不存在了**。
+#   要复现：先 `python -m bili_digest.retrieve.keywords --build --edges`
+#   （约 45 MB、几分钟），跑完可再删。见 docs-准则总表.md §7③：
+#   凡是「测过」的结论都要能被重跑，否则只能算历史记录。
 
 
 def _cooc_docs(con):
-    """词 → 出现过的块 id 集合，以及总块数"""
+    """词 → 出现过的块 id 集合，以及总块数
+
+    ★ 依赖 `keyword_block`（词×块边）。这张表**按需物化、默认不建**
+      （`keywords.build(edges=False)`，见 keywords.py:165-175）。
+      表空时这里返回空 dict，下游 coherence 全部 skipped —— 结果是
+      「n=0 / median=None」，看起来像「质量没问题」，其实**根本没算**。
+      所以调用方必须先看 `edge_source_empty()`，别把 0 当结论。
+    """
     from collections import defaultdict as _dd
     docs = _dd(set)
     for r in con.execute("SELECT term, block_id FROM keyword_block"):
         docs[r[0]].add(r[1])
     n = con.execute("SELECT COUNT(*) FROM content_block").fetchone()[0]
     return docs, n
+
+
+def edge_source_empty(con) -> bool:
+    """keyword_block 是否为空 —— 空则 coherence 全部不可算（原因不是「没主题」）"""
+    try:
+        return con.execute("SELECT COUNT(*) FROM keyword_block").fetchone()[0] == 0
+    except Exception:
+        return True
 
 
 def _split_for_coherence(term, docs, max_parts: int = 3) -> list:
@@ -427,6 +453,7 @@ def coherence_report(con, worst: int = 5, best: int = 5) -> dict:
     import json as _j
     import statistics as _st
     docs, n = _cooc_docs(con)
+    _no_edges = edge_source_empty(con)
     vals, skipped = [], 0
     for r in con.execute("SELECT item_uid, content FROM derived WHERE kind='topics'"):
         try:
@@ -444,7 +471,13 @@ def coherence_report(con, worst: int = 5, best: int = 5) -> dict:
     out = {"n": len(vals), "skipped": skipped,
            "median": _st.median([v[0] for v in vals]) if vals else None,
            "mean": (sum(v[0] for v in vals) / len(vals)) if vals else None,
-           "best": vals[:best], "worst": vals[-worst:] if vals else []}
+           "best": vals[:best], "worst": vals[-worst:] if vals else [],
+           # ★ 把「为什么 n=0」说清楚：缺边 ≠ 没主题。
+           "edge_source_empty": _no_edges,
+           "note": ("keyword_block 为空（按需物化、默认不建），一致性无法计算 —— "
+                    "n=0 不代表 topics 没问题。先跑 "
+                    "`python -m bili_digest.retrieve.keywords --build --edges`。"
+                    if _no_edges else "")}
     return out
 
 
