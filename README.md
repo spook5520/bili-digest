@@ -29,22 +29,6 @@ python -m bili_digest search "我收藏里有哪些视频讲过某个主题"
 检索全程在本地跑（本地 ONNX 嵌入模型 + 全文索引，无网络调用）。只有抓取（B站 API）
 和提炼（LLM 端点）会出网。**不需要 GPU，也不需要外部向量数据库。**
 
-## 📖 目录
-
-- [每条摘要都标着它建立在什么之上](#basis)
-- [它解决什么问题](#problem)
-- [安装](#install)
-- [快速开始](#quickstart)
-- [配置](#config)
-- [用法](#usage)
-- [它是怎么工作的](#how)
-- [闭环：产出反过来决定抓什么](#loop)
-- [作为 MCP 服务](#mcp)
-- [数据来源](#sources)
-- [许可与隐私](#license)
-
-<p align="right">(<a href="#readme-top">回到顶部</a>)</p>
-
 <a id="basis"></a>
 ## 🔍 每条摘要都标着它建立在什么之上
 

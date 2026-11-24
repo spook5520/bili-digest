@@ -51,7 +51,7 @@ class CardShape(unittest.TestCase):
         self.assertGreater(len(colors), 3, "整张图只有两三种颜色，八成是没画出内容")
 
     def test_list_card_keeps_one_row_per_item(self):
-        items = [{"n": i, "tag": "观众评论", "text": "正文" * 20, "bv": "BV1xx411c7mD"} for i in range(1, 4)]
+        items = [{"n": i, "tag": "观众评论", "text": "正文" * 20, "bv": "BVTestExample"} for i in range(1, 4)]
         img = rc.render_list_card("搜到 3 条", items)
         self.assertEqual(img.width, rc.WIDTH)
         plain = rc.render_list_card("搜到 1 条", items[:1])

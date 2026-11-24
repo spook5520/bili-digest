@@ -309,6 +309,15 @@ def run(a, con=None) -> dict:
                         break
             except Exception:
                 pass
+        # ★ 第二个例外，也是更基本的那个：搜索与「挑几条采纳」都是【消费】，
+        #   不是囤积。护栏要挡的是批量 —— 导入整个收藏夹、adopt-all 那种
+        #   「一次把候选全收下」的动作。原来只放行「搜索词撞上开放问题」的情形，
+        #   于是任何不在问题池里的查询都被挡死：实测「/i Docker」直接返回护栏文本，
+        #   用户看到的不是候选，是警告 —— 站内搜索因此等于不存在，
+        #   搜索与入库看起来是两件事，其实是后一件被闸拦了。
+        bulk = bool(getattr(a, "adopt_all", False))
+        if not bulk:
+            _pass = True
         if not _pass:
             backlog_gate(_c, "搜索发现新内容")
     except SystemExit:
