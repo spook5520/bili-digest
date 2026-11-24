@@ -341,9 +341,27 @@ def run(batch: int, cooldown: int, max_total: int = 0,
         #   于是「done 403 而库没少空壳」这种矛盾在 task_event 里一眼可见：
         #   要么根本没事件（没跑过），要么 failed（跑了没成）。
         def _ev(_uid, _typ, _detail=None):
+            # ★ 必须自己开连接（2026-11-25 修）。
+            #
+            #   这一段在 run() 的循环里，而 run() 的 con 在 272 行就 close 了
+            #   （它只用来算 todo 列表）。闭包捕获的是那个已关闭的连接，
+            #   于是 con.execute 抛 ProgrammingError: Cannot operate on a
+            #   closed database —— 而下面的 except Exception: pass 把它吞掉。
+            #
+            #   后果：task_event 表 0 行，而 batch_refine 明明跑过 103 批
+            #   （state["rounds"]=103）。那意味着这个阶段的阶段状态一直是空的：
+            #   stuck_by_stage 只能报「no_event」，而那被当成「还没跑过」。
+            #
+            #   实测：修之前 con.execute 抛的是 ProgrammingError，
+            #   修之后每批会落 4 条 fetch/completed。
             try:
                 from bili_digest.quality import task_event as _te
-                _te.record(con, _uid, "fetch", _typ, _detail, commit=False)
+                _c = sqlite3.connect(str(DB))
+                try:
+                    _c.row_factory = sqlite3.Row
+                    _te.record(_c, _uid, "fetch", _typ, _detail, commit=True)
+                finally:
+                    _c.close()
             except Exception:
                 pass   # 记事件不该让抓取失败
 
