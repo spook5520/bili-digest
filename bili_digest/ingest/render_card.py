@@ -202,3 +202,64 @@ def save_card(img: Image.Image, path: str) -> str:
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     img.save(path, "PNG", optimize=True)
     return path
+
+# ── 列表卡片：给搜索结果用 ──
+#
+# 为什么不能照搬上面的统计卡：搜索结果需要「扫读 + 排序」，而卡片视图的信息密度
+# 低于紧凑列表，网格/卡片还会让焦点分散（SERP 版式研究：grid 使注意力在结果间摊开）。
+# 所以列表卡只做三件事：给序号好回「/a 3」、给来源标签好判断可信度、给正文首句。
+def render_list_card(title: str, items: Sequence[dict], *, sub: str = "",
+                     footer: str | None = None, stamp: str | None = None) -> Image.Image:
+    """items: [{n, tag, text, bv}]，按传入顺序自上而下排。"""
+    probe = Image.new("RGB", (WIDTH, 10))
+    pd = ImageDraw.Draw(probe)
+    inner = WIDTH - PAD * 2
+
+    title_f = _f("reg", 30)
+    stamp_f = _f("mono", 22)
+    sub_f = _f("reg", 24)
+    n_f = _f("mono", 28)
+    tag_f = _f("reg", 22)
+    body_f = _f("reg", 25)
+    bv_f = _f("mono", 20)
+    foot_f = _f("mono", 20)
+
+    row_h = 92
+    y = PAD
+    h = PAD + 44
+    if sub:
+        h += 38
+    h += 20 + max(1, len(items)) * row_h
+    if footer:
+        h += 20 + 30
+    h += PAD - 16
+
+    img = Image.new("RGB", (WIDTH, h), BG)
+    d = ImageDraw.Draw(img)
+
+    d.text((PAD, y), title, font=title_f, fill=TITLE)
+    if stamp:
+        d.text((WIDTH - PAD - _w(d, stamp, stamp_f), y + 4), stamp, font=stamp_f, fill=MUTED)
+    y += 44
+    if sub:
+        d.text((PAD, y), _clip(d, sub, sub_f, inner), font=sub_f, fill=LABEL)
+        y += 38
+    y += 20
+
+    for it in items:
+        # 序号用等宽并右对齐到固定列宽：这样 /a 3 里的 3 与图上的 3 是同一个视觉锚点。
+        n_txt = str(it.get("n", ""))
+        d.text((PAD, y + 2), n_txt.rjust(2), font=n_f, fill=ACCENT)
+        # 标签列要放得下「视频原话 06:53」这种带时间戳的，150 会把时间戳切掉。
+        d.text((PAD + 44, y + 4), _clip(d, str(it.get("tag", "")), tag_f, 190), font=tag_f, fill=LABEL)
+        body_x = PAD + 44 + 200
+        d.text((body_x, y + 4), _clip(d, str(it.get("text", "")), body_f, WIDTH - PAD - body_x), font=body_f, fill=TITLE)
+        bv = it.get("bv")
+        if bv:
+            d.text((PAD + 44, y + 44), bv, font=bv_f, fill=MUTED)
+        y += row_h
+
+    if footer:
+        y += 20
+        d.text((PAD, y), footer, font=foot_f, fill=MUTED)
+    return img

@@ -50,6 +50,17 @@ class CardShape(unittest.TestCase):
         colors = img.getcolors(maxcolors=100000) or []
         self.assertGreater(len(colors), 3, "整张图只有两三种颜色，八成是没画出内容")
 
+    def test_list_card_keeps_one_row_per_item(self):
+        items = [{"n": i, "tag": "观众评论", "text": "正文" * 20, "bv": "BV1xx411c7mD"} for i in range(1, 4)]
+        img = rc.render_list_card("搜到 3 条", items)
+        self.assertEqual(img.width, rc.WIDTH)
+        plain = rc.render_list_card("搜到 1 条", items[:1])
+        self.assertGreater(img.height, plain.height, "行数增加时卡片必须变高")
+
+    def test_list_card_survives_missing_bv(self):
+        img = rc.render_list_card("搜到 1 条", [{"n": 1, "tag": "AI 洞察", "text": "正文", "bv": ""}])
+        self.assertEqual(img.width, rc.WIDTH)
+
     def test_long_text_is_clipped_not_overflowed(self):
         img = rc.render_card("标" * 80, [("标签" * 40, "1")])
         self.assertEqual(img.width, rc.WIDTH)
