@@ -182,6 +182,21 @@ _PROV_BY_KIND = {
     "insights": PROV_DERIVED,
     "audience": PROV_DERIVED,     # ← 注意：这是 kind 名，provenance 是 derived
     "seg_summary": PROV_DERIVED,
+    # ★ annotation 归 derived 是【临时口径，语义并不贴】（2026-11-25 复核）：
+    #
+    #   批注是【人】写的判断，不是机器提炼的产物 —— 按「derived = 推出来的」
+    #   这个定义它不该在这里。而 PROV_PRIMARY 也不对（它不是「视频讲了什么」），
+    #   PROV_CONTEXT 也不对（那是元信息，批注是判断）。
+    #
+    #   真正该有的是第四层 PROV_HUMAN：人的判断既不同于源材料，也不同于
+    #   机器产出，而且它的可信度【高于】两者 —— hybrid() 的 _MIX_PENALTY
+    #   恰恰会对 derived 乘 0.5，若哪天批注落在无正文的条目上，
+    #   那就会压掉「这库里唯一由人写下的东西」。
+    #
+    #   当前无影响：4 条批注全在 BV1fWupzqEzq 上，而那条有正文，
+    #   惩罚分支走不到。所以这次只把口径说清，不引入第四层 ——
+    #   加一层要改 provenance_of 的所有消费点（_MIX_PENALTY / health /
+    #   评估），那是另一个改动的量级。
     "annotation": PROV_DERIVED,
     "growth": PROV_DERIVED,
 }
