@@ -321,13 +321,49 @@ def snapshot(full: bool = False) -> dict:
     except Exception as e:
         rows["切段完整性"] = ("WARN", "-", str(e)[:50])
 
-    # ⑤ 提炼覆盖率：knowledge 档却没有提炼
+    # ⑤ 提炼覆盖率：knowledge 档有素材可提炼、却没有提炼的条目
+    #
+    # ★ 2026-11-25 改判据。原来的判据只数「knowledge 档无 summary」，报 76 条、
+    #   永远 WARN。逐条盘完发现可提炼的是【0 条】：
+    #     无字幕（只能靠评论）58 · 字幕串数据（弃用）16 · 完全无素材 2
+    #   也就是说它把「不可提炼」也算成了「缺提炼」—— 这正是 Google SRE 所说的
+    #   vanity metric：数字的变化无法归因到任何单一动作，所以它永远修不好，
+    #   也没人会去修。真正对应动作（跑 derive）的只有「有素材却没提炼」这一类。
+    #
+    #   判据：有可用字幕（且不是串数据），或评论/弹幕多到能独立支撑（>=50 块）。
+    #   50 的依据：全库评论 15.9 万 / 1296 条 ≈ 122 条均值，取不到一半作下限。
     try:
-        n = _q(con, """SELECT COUNT(*) FROM item i JOIN lifecycle l ON l.item_uid=i.uid
-                       WHERE l.tier='knowledge' AND NOT EXISTS(
-                         SELECT 1 FROM content_block cb
-                         WHERE cb.item_uid=i.uid AND cb.kind='summary')""")
-        rows["提炼覆盖"] = ("OK" if not n else "WARN", "%d 条 knowledge 档缺提炼" % (n or 0), "")
+        _fp = {}
+        for _r in con.execute(
+                "SELECT item_uid, COUNT(*) n, SUM(LENGTH(text)) ch,"
+                " ROUND(COALESCE(MAX(offset_sec),-1),1) mx"
+                " FROM content_block WHERE kind='subtitle' GROUP BY item_uid"):
+            _fp.setdefault((_r[1], _r[2], _r[3]), []).append(_r[0])
+        # 串数据的条目：字幕不是这条视频的，提炼只会产出编造内容
+        _dup_uids = {u for _k, _us in _fp.items() if len(_us) > 1 for u in _us}
+
+        _todo = 0
+        for _r in con.execute(
+                "SELECT i.uid,"
+                " (SELECT COUNT(*) FROM content_block b"
+                "   WHERE b.item_uid=i.uid AND b.kind='subtitle') sub_n,"
+                " (SELECT COUNT(*) FROM content_block b"
+                "   WHERE b.item_uid=i.uid AND b.kind IN ('comment','danmaku','reply')) other_n"
+                " FROM item i JOIN lifecycle l ON l.item_uid=i.uid"
+                " WHERE l.tier='knowledge' AND NOT EXISTS("
+                "   SELECT 1 FROM derived d WHERE d.item_uid=i.uid AND d.kind='summary')"):
+            _sub = _r[1] or 0
+            # 只认「有可用字幕」。第一版还给「评论/弹幕 >= 50」开了个口子，
+            # 结果报 70 条 —— 而 extract.select_evidence 自己的判据写着
+            # 「评论/弹幕再多也补不出视频内容，不提炼」。两处判据打架时，
+            # 该听执行侧那条：真跑一遍 derive，那些条目还是会报不可提炼。
+            if _sub and _r[0] not in _dup_uids:
+                _todo += 1
+        rows["提炼覆盖"] = (
+            "OK" if not _todo else "WARN",
+            "%d 条有素材却没提炼" % _todo,
+            "跑 kb derive --tier knowledge" if _todo else "",
+        )
     except Exception as e:
         rows["提炼覆盖"] = ("WARN", "-", str(e)[:50])
 
