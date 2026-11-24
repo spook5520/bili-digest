@@ -1181,6 +1181,23 @@ def index_chunks(con: sqlite3.Connection, vindex: VectorIndex,
             # 老行的值留着（无害，SQLite 的 NULL 语义也不受影响）。
             con.execute("INSERT OR REPLACE INTO vec_state"
                         "(block_id,indexed_at,text_hash) VALUES(?,?,?)",
+                        # ★ 这里【刻意不传 offset_sec / seq】（2026-11-25 查清）。
+                        #
+                        #   全库三处存哈希，只有两套公式：
+                        #     content_block.hash    block_hash(kind, text, off, seq)
+                        #     cite_hash.hash        同上（实测 1979/1982 与上一行相同）
+                        #     vec_state.text_hash   block_hash(kind, text)   ← 就是这行
+                        #
+                        #   看起来是「同一件事两处各判各的」，但两处的问句不同：
+                        #     content_block.hash  问「这条块是不是同一条」（offset 是身份的一部分）
+                        #     vec_state.text_hash 问「这个 id 的【文本】变了没有」
+                        #                         —— offset 改了不算文本变，不该触发重编码
+                        #   所以不传是对的。实测：若这里改传 offset，现有 235,420 行
+                        #   text_hash 会全部失配（因为库里的都是不带 offset 算的），
+                        #   check_index 会报「235,420 条陈旧向量」并触发一次全量重编码。
+                        #
+                        #   上一版没有这段注释，于是「vec_state.text_hash 与
+                        #   content_block.hash 76% 不同」看起来像个 bug（实测 38145/50000）。
                         (r["id"], now_sec(), _bh(r["kind"], r["text"])))
         con.commit()
         n += len(part)
