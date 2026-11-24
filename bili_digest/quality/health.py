@@ -880,8 +880,17 @@ def main() -> int:
     paths.enable_utf8_stdout()
     ap = argparse.ArgumentParser(description="库健康总览：一致性 / 新鲜度 / 覆盖 / 失败记录")
     ap.add_argument("--full", action="store_true", help="加依赖自检与登录态（会出网）")
+    # 给机器读的出口。表格是给人看的，解析它等于让调用方依赖排版；
+    # 而退出码在这里也表达「有几项 WARN」，用 `code != 0` 判成败会把正常结果当成失败。
+    ap.add_argument("--json", action="store_true", help="输出 JSON（findings 数组），退出码恒为 0")
     a = ap.parse_args()
     rows = snapshot(full=a.full)
+    if a.json:
+        import json as _json
+        out = [{"id": k, "state": st, "title": k, "value": str(v), "detail": str(d), "age_days": None}
+               for k, (st, v, d) in rows.items() if st in ("WARN", "FAIL")]
+        print(_json.dumps({"findings": out, "total": len(rows)}, ensure_ascii=False))
+        return 0
     for ln in render(rows):
         print(ln)
     bad = [k for k, (st, _, _) in rows.items() if st == "FAIL"]

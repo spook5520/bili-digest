@@ -1145,6 +1145,27 @@ def build_note(con: sqlite3.Connection, item_uid: str,
     """
     ctx = _collect_note_context(con, item_uid)
     budget = compute_budget(ctx["item"], ctx["blocks"])
+
+    # ★ evidence_ids 为 None 时自己去 derived 里取（2026-11-25 修）。
+    #
+    #   此前这里直接把 None 传下去，而 _plan_sections 的
+    #   ev_ids = provided.get("evidence_ids") or [] 得到空列表 →
+    #   笔记里【永远没有 [n] 编号的证据段，也永远没有 ^b<id> 锚点】。
+    #
+    #   而 collect_derived() 早就实现了「从 insights 的 cites 收集被引用的块」，
+    #   只是【只有 kb.py 那条 CLI 入口调它】—— 直接调 build_note/write_note
+    #   的路径（批量导出、测试）走的都是无证据分支。
+    #   测试 test_generated_note_anchors_are_well_formed_and_stable 正是拿
+    #   write_note 验这件事，所以它一直是红的（只是有时因库不可用被 skip）。
+    #
+    #   修在这里而不是让调用方传：两条路径该共用同一个默认行为，
+    #   否则「传了就有、不传就没有」会再分叉一次。
+    if evidence_ids is None:
+        try:
+            evidence_ids = collect_derived(con, item_uid).get("evidence_ids") or None
+        except Exception:
+            evidence_ids = None
+
     provided = {"summary": summary, "key_points": key_points,
                 "insights": insights, "topics": topics,
                 "evidence_ids": evidence_ids, "related": related,

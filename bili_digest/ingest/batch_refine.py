@@ -126,6 +126,76 @@ def pending_distill(con) -> dict:
     return out
 
 
+def pending_distill_uuids(con) -> list:
+    """有内容块但没 derived 的条目 uid —— 只提炼、不抓取的那批
+
+    与 pending() 的区别见 pending_distill() 的说明：那个统计「有多少」，
+    这个给出「是哪几条」，供 run_distill() 遍历。
+    排序：有字幕的优先（素材最实），其次块数多的（信息量大）。
+    """
+    rows = con.execute("""
+        SELECT i.uid,
+          (SELECT COUNT(*) FROM content_block cb
+             WHERE cb.item_uid=i.uid AND cb.kind IN ('subtitle','subtitle_seg')) sub,
+          (SELECT COUNT(*) FROM content_block cb WHERE cb.item_uid=i.uid) n
+        FROM item i
+        WHERE NOT EXISTS (SELECT 1 FROM derived d WHERE d.item_uid = i.uid)
+          AND EXISTS (SELECT 1 FROM content_block cb2 WHERE cb2.item_uid = i.uid)
+    """).fetchall()
+    rows = sorted(rows, key=lambda r: (-r[1], -r[2]))
+    return [r[0] for r in rows]
+
+
+def run_distill(max_total: int = 0, verbose: bool = True) -> dict:
+    """只提炼、不抓取 —— 补 pending() 覆盖不到的那批
+
+    ★ 为什么单独一个函数（2026-11-25）：
+
+      run() 的流程是「抓取 + 提炼」一体，它的候选来自 pending()
+      （完全没有块）。而全库有 337 条【有块但没 derived】：
+        有字幕 217 · 仅评论/弹幕 108 · 仅 meta 12
+      它们既不在 pending() 里（有块），也不在完成统计里（没 derived），
+      从所有口径里消失。这个函数就是它们的入口。
+
+      素材已经在库里，所以哪一步都不用重抓 —— 直接 step_extract。
+      这也意味着它【不碰网络】，不会引起风控。
+    """
+    from bili_digest.ingest import refine
+
+    con = sqlite3.connect(str(DB))
+    con.row_factory = sqlite3.Row
+    all_uids = pending_distill_uuids(con)
+    if not all_uids:
+        print("  ✓ 没有待提炼的条目了")
+        con.close()
+        return {"total": 0, "ok": 0, "failed": 0}
+    uids = all_uids[:max_total] if max_total else all_uids
+    print("  待提炼 %d 条（本次跑 %d 条）" % (len(all_uids), len(uids)))
+
+    ok = failed = 0
+    for i, uid in enumerate(uids, 1):
+        row = con.execute("SELECT title FROM item WHERE uid=?", (uid,)).fetchone()
+        title = (row[0] or "")[:28] if row else ""
+        try:
+            r = refine.step_extract(con, uid, verbose=False)
+        except Exception as e:
+            r = False
+            if verbose:
+                print("  [%d/%d] %-22s 异常 %s" % (i, len(uids), uid.split(":")[-1],
+                                                    type(e).__name__))
+        if r:
+            ok += 1
+        else:
+            failed += 1
+        if verbose:
+            print("  [%d/%d] %-22s %s  %s" % (
+                i, len(uids), uid.split(":")[-1], "✓" if r else "-", title))
+    con.close()
+    print("  完成：成功 %d · 未提炼 %d" % (ok, failed))
+    print("  （「未提炼」不一定是失败：素材不够时 step_judge 会明确返回不可提炼）")
+    return {"total": len(uids), "ok": ok, "failed": failed}
+
+
 def show_status(con, state) -> None:
     all_pending = pending(con, state)
     tot = con.execute("SELECT COUNT(*) FROM item").fetchone()[0]
@@ -422,6 +492,9 @@ def main() -> int:
                          "value=先补与「我登记的问题」相关的那批，再按热度 "
                          "（问题池空时退化为 hot 并明说）")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--distill-only", action="store_true",
+                    help="只提炼不抓取：补「有块但没 derived」的那批"
+                         "（素材已在库里，不碰网络；配 --max 限制条数）")
     ap.add_argument("--reset", action="store_true")
     a = ap.parse_args()
 
@@ -437,6 +510,10 @@ def main() -> int:
         con.close()
         return
     con.close()
+
+    if a.distill_only:
+        run_distill(a.max)
+        return
 
     run(a.batch, a.cooldown, a.max, order=a.order)
 
