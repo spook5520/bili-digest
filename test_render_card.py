@@ -50,6 +50,22 @@ class CardShape(unittest.TestCase):
         colors = img.getcolors(maxcolors=100000) or []
         self.assertGreater(len(colors), 3, "整张图只有两三种颜色，八成是没画出内容")
 
+    def test_text_card_wraps_and_grows(self):
+        short = rc.render_text_card("标题", "一句话")
+        long = rc.render_text_card("标题", "这句话会长很多。" * 20)
+        self.assertEqual(short.width, rc.WIDTH)
+        self.assertGreater(long.height, short.height, "长文本必须让卡片变高")
+
+    def test_text_card_caps_height(self):
+        # 一张 3000px 的长图在手机上是灾难，也不该霸占对话
+        img = rc.render_text_card("标题", "很长的一段话。" * 400)
+        self.assertLess(img.height, 3000, "超长文本没有被截断")
+
+    def test_text_card_handles_empty_and_cjk_footer(self):
+        # 中文页脚必须正常（consola 没有中文字形，用它渲染会整行变方框）
+        img = rc.render_text_card("标题", "", footer="长回复转图 · bili-digest")
+        self.assertEqual(img.width, rc.WIDTH)
+
     def test_list_card_keeps_one_row_per_item(self):
         items = [{"n": i, "tag": "观众评论", "text": "正文" * 20, "bv": "BVTestExample"} for i in range(1, 4)]
         img = rc.render_list_card("搜到 3 条", items)

@@ -16,6 +16,8 @@
 """
 from __future__ import annotations
 
+import re
+
 import os
 from typing import Iterable, Sequence
 
@@ -260,5 +262,78 @@ def render_list_card(title: str, items: Sequence[dict], *, sub: str = "",
 
     if footer:
         y += 20
+        d.text((PAD, y), footer, font=foot_f, fill=MUTED)
+    return img
+
+# ── 长文本卡片：给普通回复用 ──
+#
+# 为什么需要它：私信文本上限 480 字，而 superagent 的分析/总结经常远超。
+# 截断丢的是结论，不是客套。
+#
+# 为什么不能「所有回复都走图」：图片里的字【复制不出来、搜不到、翻译不了、
+# 屏幕阅读器读不了】—— WCAG 1.4.9 Images of Text 要求文本必须是可机读文本。
+# 所以图只承载「长到放不下的那部分」，而调用方仍应先发一条带链接与结论的文本。
+def render_text_card(title: str, body: str, *, footer: str | None = None,
+                     stamp: str | None = None) -> Image.Image:
+    """把一段长文本排成图。只处理段落、空行、行首符号，不解析 Markdown。"""
+    probe = Image.new("RGB", (WIDTH, 10))
+    pd = ImageDraw.Draw(probe)
+    inner = WIDTH - PAD * 2
+
+    title_f = _f("reg", 30)
+    stamp_f = _f("mono", 22)
+    body_f = _f("reg", 24)
+    # 页脚用中文正文字体，不用等宽 —— consola 没有中文字形，
+    # 中文页脚会整行渲成方框。这是同一个坑的第三次（前两次：「万」、emoji）。
+    foot_f = _f("reg", 20)
+
+    # 折行：中文按字符宽度折，英文按词折 —— 混排时逐字符折会把单词劈开。
+    lines: list[str] = []
+    for para in (body or "").split("\n"):
+        if not para.strip():
+            lines.append("")
+            continue
+        cur = ""
+        for token in re.findall(r"[A-Za-z0-9_\-\./:]+|.", para):
+            cand = cur + token
+            if _w(pd, cand, body_f) <= inner:
+                cur = cand
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = token.strip() if token.strip() else token
+        if cur:
+            lines.append(cur)
+
+    line_h = 36
+    head_h = PAD + 44 + (38 if stamp else 0) + 12
+    foot_h = (26 + 30) if footer else 0
+    h = head_h + max(1, len(lines)) * line_h + foot_h + PAD - 16
+
+    # 超长就截：一张 3000px 的长图在手机上看是灾难，也不该塞满对话
+    MAX_LINES = 60
+    clipped = len(lines) > MAX_LINES
+    if clipped:
+        lines = lines[:MAX_LINES]
+        h = head_h + MAX_LINES * line_h + foot_h + PAD - 16
+
+    img = Image.new("RGB", (WIDTH, h), BG)
+    d = ImageDraw.Draw(img)
+
+    y = PAD
+    d.text((PAD, y), _clip(d, title, title_f, inner), font=title_f, fill=TITLE)
+    if stamp:
+        d.text((WIDTH - PAD - _w(d, stamp, stamp_f), y + 4), stamp, font=stamp_f, fill=MUTED)
+    y += 44 + (38 if stamp else 0) + 12
+
+    for ln in lines:
+        if ln:
+            d.text((PAD, y), ln, font=body_f, fill=TITLE)
+        y += line_h
+
+    if clipped:
+        d.text((PAD, y), "……（已截断，完整内容见视频/原文）", font=body_f, fill=MUTED)
+    if footer:
+        y += 26
         d.text((PAD, y), footer, font=foot_f, fill=MUTED)
     return img
