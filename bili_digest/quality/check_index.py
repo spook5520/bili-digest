@@ -508,6 +508,67 @@ def check_data_completeness(verbose: bool = True) -> dict:
     return r
 
 
+def check_subtitle_duplicate(verbose: bool = True) -> dict:
+    """不同条目的字幕【逐字相同】—— 检出抓取层把同一份字幕写到多个条目上
+
+    ★ 2026-11-25 实测（这条一直没人查过）：
+        923 个有字幕的条目里，44 组指纹重复、涉及 156 个条目（15%）。
+        最大一组 10 个条目共用同一份字幕，末秒只有 40.7~44.5 秒，
+        而它们的时长从 61 秒到 5469 秒不等、标题毫无关系
+        （雨声 / 兄弟你好羌 / 3D 高斯泼溅 / 叮咚鸡 / JS 杀手…）。
+
+      典型样本：BV17b3Y6QE4D（OneStep 开源）与 BV15r4y1Q7tL（路由器组网）
+      字幕指纹完全相同，内容是歌词「♪ Got me miss understood ♪」。
+      两条视频和这段歌词都没有关系。
+
+      为什么危险：subtitle_suspect 会按覆盖率把长条目的错字幕判掉
+      （5469 秒只覆盖 0.8%），但【短条目】反而会通过 ——
+      61 秒的视频挂 40.7 秒字幕 = 67% 覆盖率，判据不报，
+      于是拿一段无关歌词去提炼，产出的 key_points 全部是编造。
+
+    判据：同 (条数, 总字数, 末秒) 三元组出现在多个条目 —— 近似同指纹。
+    真正巧合需要三条全等，概率极低；实测抽查两条全部逐字相同。
+
+    不自动修：删掉错字幕会让条目变成「无字幕」，而正确字幕要么重抓、
+    要么靠 asr —— 那是人的决定，不是检查器的。
+    """
+    from bili_digest import paths
+    con = sqlite3.connect(str(paths.DB))
+    con.row_factory = sqlite3.Row
+
+    rows = con.execute(
+        "SELECT item_uid, COUNT(*) n, SUM(LENGTH(text)) ch, "
+        "       ROUND(MAX(COALESCE(offset_sec,-1)), 1) mx "
+        "FROM content_block WHERE kind='subtitle' GROUP BY item_uid").fetchall()
+    groups = {}
+    for r in rows:
+        groups.setdefault((r["n"], r["ch"], r["mx"]), []).append(r["item_uid"])
+
+    dup = {k: v for k, v in groups.items() if len(v) > 1}
+    n_items = sum(len(v) for v in dup.values())
+    res = {
+        "有字幕的条目": len(rows),
+        "重复指纹组": len(dup),
+        "涉及条目": n_items,
+        "最大组": max((len(v) for v in dup.values()), default=0),
+    }
+    if verbose:
+        print(f"  有字幕的条目 {res['有字幕的条目']} · "
+              f"重复指纹 {res['重复指纹组']} 组 / 涉及 {n_items} 条"
+              f"（最大一组 {res['最大组']} 个）")
+        if dup:
+            big = max(dup.items(), key=lambda kv: len(kv[1]))
+            print(f"    最大一组（n={big[0][0]} 字={big[0][1]} 末秒={big[0][2]}）:")
+            for uid in sorted(big[1])[:5]:
+                d = con.execute("SELECT duration_sec, title FROM item WHERE uid=?",
+                                (uid,)).fetchone()
+                print("      %-14s 时长%-6ss %s" % (
+                    uid.split(":")[-1], (d["duration_sec"] if d else "?"),
+                    ((d["title"] or "")[:26] if d else "")))
+    con.close()
+    return res
+
+
 def check_decision_consistency(verbose: bool = True, sample: int = 100000) -> dict:
     """多处判定的一致性 —— 「同一件事在多处各判各的」是本项目反复出现的病
 
@@ -860,6 +921,13 @@ def main() -> int:
     print()
     check_data_completeness()
 
+    # 字幕跨条目复用（2026-11-25）：44 组 / 156 条。只报告，不修 ——
+    # 删错字幕会让条目变成「无字幕」，重抓还是靠 asr 是人的决定。
+    print()
+    _dup = check_subtitle_duplicate()
+    if _dup.get("涉及条目"):
+        _dup_failed = True
+
     # ★ 接上 kind 二选一（2026-11-11）。此前 check_kind_partition 写好了
     #   却全库 0 调用点 —— 「能抛」和「一定会被跑到」是两件事，
     #   而项目已经踩过两次 0 调用点（core_schema.ensure 那次）。
@@ -896,6 +964,12 @@ def main() -> int:
     # 和索引不一致同级：CI / 人一眼能看见。
     if _kp_failed:
         print("\n  ✗ derived kind 划分有错误，见上面的 ✗ 行")
+        return 1
+    # 字幕跨条目复用也进退出码：它是【数据错误】而不是「质量欠佳」——
+    # 拿错字幕提炼出的要点全部是编造，和索引不一致同级。
+    if _dup_failed:
+        print("\n  ✗ 有 %d 个条目的字幕与其他条目逐字相同（抓取层串数据），见上面的分组"
+              % _dup.get("涉及条目", 0))
         return 1
     return 0
 

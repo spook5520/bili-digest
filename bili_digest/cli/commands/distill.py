@@ -109,8 +109,9 @@ def cmd_derive(a) -> None:
             _te.record(con, a.uid, "distill", "aborted", "already distilled",
                        commit=True)
         else:
-            print("    （不可提炼：素材不够或无可用内容块 —— 见 fetch 阶段的事件）")
-            _te.record(con, a.uid, "distill", "rejected", "no extractable material",
+            # extract.py 已在上面打印了 select_evidence 给出的具体原因
+            # （「字幕可疑…」/「可用内容块仅 N 条」），这里不再重复一句泛文案。
+            _te.record(con, a.uid, "distill", "rejected", "insufficient material",
                        commit=True)
     else:
         r = ex.extract_many(con, limit=a.limit, tier=a.tier, force=a.force)

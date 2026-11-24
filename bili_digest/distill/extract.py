@@ -1228,8 +1228,15 @@ def extract_item(con, uid: str, force: bool = False,
 
     sel = select_evidence(con, uid)
     if not sel or not sel["blocks"]:
+        # ★ select_evidence 早就返回了 reason，但这里一直打印固定文案
+        #   （2026-11-25 实测：BV18Z4y1n7rD 有 350 条评论、字幕只覆盖 140/553 秒，
+        #     报的是「无可用于提炼的内容块」—— 而真实原因是「字幕可疑 + 自有字幕 2 条」。
+        #     两条路都是 blocks 为空，但一条是「真的没有」，另一条是「有但不该用」，
+        #     读者看到同一句话，就无法分辨该去补字幕还是该放弃。）
+        #   reason 已由 select_evidence 算好，直接用它。
         if verbose:
-            print(f"    无可用于提炼的内容块")
+            why = (sel or {}).get("reason") or "无可用于提炼的内容块"
+            print(f"    不提炼：{why}")
         return None
 
     ctx = render_context(sel)
