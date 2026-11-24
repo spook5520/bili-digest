@@ -420,23 +420,35 @@ def ensure_fts(con: sqlite3.Connection, force: bool = False) -> str:
 
     # 清掉旧索引（分词方案变更必须重建）
     con.executescript("DROP TABLE IF EXISTS block_fts;")
-    use_jieba = has_jieba()
-    if use_jieba:
-        con.executescript("""
-            CREATE VIRTUAL TABLE block_fts USING fts5(
-                tok, item_uid UNINDEXED, kind UNINDEXED,
-                tokenize='unicode61'
-            );
-        """)
-        mode = "jieba"
-    else:
-        con.executescript("""
-            CREATE VIRTUAL TABLE block_fts USING fts5(
-                text, item_uid UNINDEXED, kind UNINDEXED,
-                tokenize='trigram'
-            );
-        """)
-        mode = "trigram"
+    # ★ 删掉了 trigram 这条 fallback（2026-11-25）。
+    #
+    #   它从来没被执行过，而且在当前实现下【也不可能】被执行：
+    #     has_jieba() 只捕 ImportError，而 _tokenizer() 缺引擎时抛的是
+    #     SystemExit（第 393 行，故意的，理由写在它上面那句
+    #     「静默降级比崩更糟 —— 崩了会知道，降级不会」）。
+    #     SystemExit 不在 except ImportError 里 → 直接穿透 → 进程退出。
+    #
+    #   所以「无 jieba 时退到 trigram」是一句【做不到的承诺】：
+    #   代码里留着它，只会让读的人以为有降级路径，而那路径是死的。
+    #   docs-架构决策.md:199 已经记过这个矛盾（「不是文档说的回退 trigram」），
+    #   但只写在文档里，代码照旧 —— 那正是「同一件事两处各判各的」。
+    #
+    #   保留 trigram 作为真 fallback 是另一个选项，但那要先把
+    #   has_jieba() 改成捕 SystemExit，等于推翻「宁可崩不静默降级」那条决定。
+    #   而 trigram 对本库本来就不合用（2 字中文词零召回，见文件头第 7 条）——
+    #   降级到一个已知不可用的方案，比崩更糟。
+    if not has_jieba():
+        raise SystemExit(
+            "FTS 建立失败：没有可用的切词引擎。"
+            "本库的全文索引必须用 jieba 预分词（trigram 对 2 字中文词零召回），"
+            "装好后重跑：pip install cppjieba-py-dat")
+    con.executescript("""
+        CREATE VIRTUAL TABLE block_fts USING fts5(
+            tok, item_uid UNINDEXED, kind UNINDEXED,
+            tokenize='unicode61'
+        );
+    """)
+    mode = "jieba"
     con.execute("INSERT OR REPLACE INTO meta_kv(k,v) VALUES('fts_mode',?)", (mode,))
     con.commit()
     return mode
