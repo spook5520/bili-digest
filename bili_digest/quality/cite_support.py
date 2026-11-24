@@ -45,45 +45,70 @@ unrelated  材料与结论无关
 输出 JSON：{{"verdict": "...", "why": "20字内，指出缺什么"}}"""
 
 
-def _pool(con) -> list:
-    """收集 claim 与它全部有效 quote 的对（quote 必须在块里逐字存在）"""
+# 两种被检查的层：字段名不同，材料口径必须一致（见 _materials 的 ★）
+_KINDS = {
+    "insights":   {"text": "claim", "json": "insights"},
+    "key_points": {"text": "point", "json": "key_points"},
+}
+
+
+def _pool(con, kind: str = "insights") -> list:
+    """收集 (claim|point) 与它全部有效 quote 的对
+
+    ★ quote 必须在块里逐字存在才收 —— 那正是 fix_cites 判为「没问题」的那批，
+      也就是本工具要验的对象。
+    """
+    spec = _KINDS[kind]
+    field, jkey = spec["text"], spec["json"]
     out = []
     for uid, content in con.execute(
-            "SELECT item_uid, content FROM derived WHERE kind='insights'"):
+            "SELECT item_uid, content FROM derived WHERE kind=?", (kind,)):
         try:
             arr = json.loads(content)
         except Exception:
             continue
         if not isinstance(arr, list):
-            arr = arr.get("insights") or []
+            arr = arr.get(jkey) or []
         for it in arr:
             if not isinstance(it, dict):
                 continue
-            claim = (it.get("claim") or "").strip()
-            if len(claim) < 10:
+            claim = (it.get(field) or "").strip()
+            if len(claim) < 8:
                 continue
-            qs = []
+            blocks = []
             for c in (it.get("cites") or []):
                 if not isinstance(c, dict):
                     continue
                 q = (c.get("quote") or "").strip()
                 cid = c.get("id")
-                if len(q) < 10 or not cid:
+                if len(q) < 8 or not cid:
                     continue
                 row = con.execute(
                     "SELECT text FROM content_block WHERE id=?", (cid,)).fetchone()
                 if row and q in (row[0] or ""):
-                    qs.append(q)
-            if qs:
-                out.append({"uid": uid, "claim": claim, "qs": qs})
+                    # ★ 收的是整块（截 700 字），不是 q 本身 —— 见 _materials 的说明
+                    t = (row[0] or "")[:700]
+                    if t not in blocks:
+                        blocks.append(t)
+            if blocks:
+                out.append({"uid": uid, "claim": claim, "blocks": blocks})
     return out
 
 
-def _materials(con, uid: str, quotes: list) -> str:
-    """拼材料 —— 必须覆盖提炼时能看到的三个来源（见模块 docstring 的 v1/v2/v3）"""
+def _materials(con, uid: str, blocks: list) -> str:
+    """拼材料 —— 口径必须等于【提炼时实际看到的内容】
+
+    ★ 这里传的是 quote 所在的【整块全文】，不是 quote 本身（2026-11-25 实测）：
+        quote 摘 20~60 字，而块是几百字。只给 quote 时，
+        「同块别处有」会被判成「材料未提及」——
+          key_points: 42.1%（quote）→ 20.0%（整块）
+          insights:   v2/v3 同理
+      三次在同一处犯错（n-gram 用 |qg| 当分母、v1/v2 用摘录当材料），
+      共同形状都是「给的材料边界 < 真实边界」，于是判据量到的是它自己的盲区。
+    """
     tit = con.execute("SELECT title FROM item WHERE uid=?", (uid,)).fetchone()
     parts = ["【标题】" + ((tit[0] if tit else "") or "")]
-    parts.append("【引用原文】" + " / ".join(quotes))
+    parts.append("【引用所在块全文】" + "\n---\n".join(blocks))
     cms = [r[0] for r in con.execute(
         "SELECT text FROM content_block WHERE item_uid=? AND kind='comment' "
         "ORDER BY weight DESC LIMIT 5", (uid,))]
@@ -97,9 +122,10 @@ def _materials(con, uid: str, quotes: list) -> str:
     return "\n".join(parts)[:1800]
 
 
-def run(sample_n: int = 20, seed: int = 20261125, quiet: bool = False) -> dict:
+def run(sample_n: int = 20, seed: int = 20261125, quiet: bool = False,
+        kind: str = "insights") -> dict:
     con = connect(DB)
-    pool = _pool(con)
+    pool = _pool(con, kind)
     random.Random(seed).shuffle(pool)
     sample = pool[:sample_n]
     if not quiet:
@@ -107,7 +133,7 @@ def run(sample_n: int = 20, seed: int = 20261125, quiet: bool = False) -> dict:
     tally = {}
     rows = []
     for i, p in enumerate(sample, 1):
-        ctx = _materials(con, p["uid"], p["qs"])
+        ctx = _materials(con, p["uid"], p["blocks"])
         try:
             out = call_llm(PROMPT.format(ctx=ctx, claim=p["claim"][:260]), timeout=45)
             m = re.search(r'"verdict"\s*:\s*"(support|partial|unrelated)"', out or "")
@@ -136,9 +162,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="引文支持度抽样（每条一次 LLM 调用）")
     ap.add_argument("--sample", type=int, default=20, help="采样条数，默认 20")
     ap.add_argument("--seed", type=int, default=20261125)
+    ap.add_argument("--kind", choices=list(_KINDS), default="insights",
+                    help="insights=判断层 / key_points=事实层（实测后者不支持率更高）")
     ap.add_argument("--json", action="store_true", help="输出 JSON（含明细）")
     a = ap.parse_args()
-    r = run(a.sample, a.seed, quiet=a.json)
+    r = run(a.sample, a.seed, quiet=a.json, kind=a.kind)
     if a.json:
         print(json.dumps(r, ensure_ascii=False, indent=2))
     return 0
