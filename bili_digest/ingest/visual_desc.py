@@ -115,18 +115,32 @@ def low_value_title(title: str | None) -> bool:
     return bool(_LOW_VALUE_RE.search(title or ""))
 
 
+# 什么算「可读内容」—— 有它就不必补画面。
+#
+# ★ 2026-11-25 修：原判据是「【完全没有】任何块」，实测漏了 11 条
+#   只有 meta 块的条目（BV143411J7pH / BV1Ckd8BhEkW / BV1KLLz68E4z …）。
+#   meta 是「标题+简介合成块」，覆盖率本该 100%，但它不含任何正文 ——
+#   有 meta 恰恰说明「抓到了条目、没抓到内容」，那正是最该补画面的情形。
+#
+#   这与 quality/task_event.py 的空壳口径（无 subtitle/comment/danmaku 可读块，
+#   104 条）是同一件事 —— 两处口径必须一致，否则「空壳 104」和「视觉候选 87」
+#   两个数字永远说不清为什么对不上。visual_desc 自己产出的块不算可读内容
+#   （那是补的结果，不是源材料）。
+_READABLE_KINDS = ("subtitle", "subtitle_seg", "comment", "danmaku", "body")
+
+
 def candidates(con, limit: int = 20, include_low_value: bool = False) -> list[dict]:
-    """候选：完全没有内容块（零字幕零提炼零评论）的空壳视频。
+    """候选：没有可读内容的视频（零字幕零评论零正文），无论有没有 meta 块。
 
     按"最可能是教程/工具"排序：标题命中操作类词优先，其次按时长升序（便宜的先补）。
     """
-    rows = con.execute("""
-        SELECT i.uid, i.title, i.duration_sec, i.url
-        FROM item i
-        WHERE NOT EXISTS (
-            SELECT 1 FROM content_block cb WHERE cb.item_uid = i.uid
-        )
-    """).fetchall()
+    _ph = ",".join("?" * len(_READABLE_KINDS))
+    rows = con.execute(
+        "SELECT i.uid, i.title, i.duration_sec, i.url "
+        "FROM item i "
+        "WHERE NOT EXISTS ("
+        "  SELECT 1 FROM content_block cb WHERE cb.item_uid = i.uid "
+        "  AND cb.kind IN (%s))" % _ph, _READABLE_KINDS).fetchall()
     # 操作/工具类标题的正向信号
     howto = re.compile(r"教程|怎么|如何|方法|技巧|设置|修改|安装|解锁|配置|指南|实测|对比|解决|打造|制作")
     out = []
