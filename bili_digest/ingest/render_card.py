@@ -1,137 +1,200 @@
 """把命令回复渲染成一张 PNG 卡片。
 
-为什么要有它：B站私信单次约 500 字 / 2000 字节，而命令结果常常更长；截断是唯一
-能保证送达的办法，但截断后的半句话恰恰是最没用的部分。图片不受这个上限约束，
-同一份信息可以完整显示，还能靠排版表达层次。
+为什么要有它：B站私信单次约 500 字 / 2000 字节，命令结果常常更长。截断是唯一能保证
+送达的办法，但截断后的半句话恰恰最没用。图片不受这个上限约束。
 
-排版的两条硬约束（都是别人踩过的坑，见设计笔记）：
-  · 中文宽度与英文差很多，**不能数字符数**，要用 font.getbbox() 量实际像素宽，
-    超了就等比缩字号 —— 否则标题会被画布裁掉。
-  · 卡片适合「浏览」，列表适合「搜索」；一张卡片只放一次回答，不做长列表。
+设计依据（都有出处，不是审美偏好）：
+  · Tufte 的 data-ink ratio：一条数据条是数据墨水，不是装饰；分隔线、边框、阴影
+    这类「图表垃圾」一律不加。
+  · KPI 卡片三件套（actual / target / gap）：只给一个数，读者无从判断好坏；所以
+    主数字旁必须给出它的上下文（占比、分母）。
+  · Bento：用色块面积建立层级 —— 最重要的那个数字字号是正文的 3 倍以上。
+  · 深色主题无障碍（Android AEP / WCAG AA）：正文与背景对比度 ≥ 4.5:1。
+  · 中文排版：字重只用两档（regular / bold），细体在小字号下不可读；标题靠字重
+    拉开差异，不靠字距。
+  · 数字用等宽字形（tabular figures），否则右对齐的列会跳舞。
 """
 from __future__ import annotations
 
 import os
-from datetime import datetime
 from typing import Iterable, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
-# 900 宽：微信/B站私信里点开是 2x 清晰度，缩略图上文字仍可辨。
 WIDTH = 900
-PAD = 48
-BG = (15, 17, 21)
-FG = (232, 234, 238)
-DIM = (138, 145, 156)
-ACCENT = (255, 180, 84)
-LINE = (44, 48, 56)
+PAD = 56
+# 深色但不是纯黑：纯黑在 OLED 上与背景融合，卡片边界会消失。
+BG = (13, 16, 20)
+SURFACE = (22, 27, 34)
+TITLE = (242, 244, 247)
+NUM = (255, 255, 255)
+LABEL = (150, 160, 175)
+MUTED = (110, 120, 135)
+ACCENT = (91, 157, 255)
+TRACK = (38, 45, 56)
 
-_FONT_CANDIDATES = (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyhbd.ttc",
-                    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc")
-_font_path: str | None = None
+_REG = r"C:\Windows\Fonts\msyh.ttc"
+_BOLD = r"C:\Windows\Fonts\msyhbd.ttc"
+_MONO = r"C:\Windows\Fonts\consola.ttf"
+_fonts: dict[str, str] = {}
 
 
-def _font_path_resolved() -> str:
-    global _font_path
-    if _font_path is None:
-        for p in _FONT_CANDIDATES:
-            if os.path.isfile(p):
-                _font_path = p
+def _pick(kind: str) -> str:
+    if kind not in _fonts:
+        cands = {"reg": (_REG, "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+                 "bold": (_BOLD, "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc"),
+                 # 数字用等宽字形：右对齐时每一位占同样宽度，列才不会跳。
+                 "mono": (_MONO, "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")}[kind]
+        for c in cands:
+            if os.path.isfile(c):
+                _fonts[kind] = c
                 break
         else:
-            raise RuntimeError("找不到中文字体；没有它渲染出来会全是方框")
-    return _font_path
+            raise RuntimeError("找不到字体 %s；没有它渲染出来会全是方框" % kind)
+    return _fonts[kind]
 
 
-def _font(size: int) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(_font_path_resolved(), size)
+def _f(kind: str, size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(_pick(kind), size)
 
 
-def _width(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont) -> int:
-    """这段文字实际占多宽 —— 中英文混排时字符数完全骗人。"""
+def _w(d: ImageDraw.ImageDraw, text: str, font) -> int:
+    """实际像素宽 —— 中英文混排时字符数完全骗人。"""
     if not text:
         return 0
-    box = draw.textbbox((0, 0), text, font=font)
+    box = d.textbbox((0, 0), text, font=font)
     return box[2] - box[0]
 
 
-def _fitted(draw: ImageDraw.ImageDraw, text: str, size: int, max_w: int, floor: int = 20) -> ImageFont.FreeTypeFont:
-    """从 size 往下试，直到这段文字放得进 max_w；到 floor 就停（再小也看不清）。"""
+def _fit(d: ImageDraw.ImageDraw, text: str, kind: str, size: int, max_w: int, floor: int = 18):
     while size > floor:
-        f = _font(size)
-        if _width(draw, text, f) <= max_w:
+        f = _f(kind, size)
+        if _w(d, text, f) <= max_w:
             return f
         size -= 2
-    return _font(floor)
+    return _f(kind, floor)
 
 
-def _ellipsis(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_w: int) -> str:
-    """超宽就截断加省略号；仍是量像素，不是数字符。"""
-    if _width(draw, text, font) <= max_w:
+def _draw_value(d: ImageDraw.ImageDraw, x_right: int, y: int, value: str, size: int) -> None:
+    """右对齐地画一个「数字 + 单位」。
+
+    数字走等宽字形（tabular figures），右对齐的列才不会跳舞；单位走中文字体 ——
+    consola 没有中文字形，用它会渲成方框。这两件事必须分开处理。
+    """
+    import re as _re
+    m = _re.match(r"^([0-9][0-9.,]*)\s*(.*)$", value.strip())
+    if not m:
+        d.text((x_right - _w(d, value, _f("reg", size)), y), value, font=_f("reg", size), fill=NUM)
+        return
+    num, unit = m.group(1), m.group(2)
+    nf, uf = _f("mono", size), _f("reg", size)
+    nw = _w(d, num, nf)
+    gap = 8 if unit else 0
+    uw = _w(d, unit, uf) if unit else 0
+    x = x_right - (nw + gap + uw)
+    d.text((x, y), num, font=nf, fill=NUM)
+    if unit:
+        d.text((x + nw + gap, y + 1), unit, font=uf, fill=LABEL)
+
+
+def _clip(d: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
+    if _w(d, text, font) <= max_w:
         return text
-    low, high = 0, len(text)
-    while low < high:
-        mid = (low + high + 1) // 2
-        if _width(draw, text[:mid] + "…", font) <= max_w:
-            low = mid
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _w(d, text[:mid] + "…", font) <= max_w:
+            lo = mid
         else:
-            high = mid - 1
-    return text[:low] + "…"
+            hi = mid - 1
+    return text[:lo] + "…"
 
 
-def render_card(title: str, rows: Sequence[tuple[str, str]], *, note: str = "",
-                footer: str | None = None, stamp: str | None = None) -> Image.Image:
+def render_card(title: str, rows: Sequence[tuple[str, str]], *, headline: str = "",
+                subline: str = "", note: str = "", footer: str | None = None,
+                stamp: str | None = None) -> Image.Image:
     """画一张卡片。
 
-    rows 是 (标签, 值) 对：标签用暗色、值用高亮，靠颜色差建立层次，不加边框。
-    返回 Image；高度按内容算，不预留空白。
+    headline 是最重要的那个数：它拿到的字号是正文的三倍以上，占比也最大 ——
+    Bento 原则里「最重要的信息获得更大面积」。
+    rows 是 (标签, 值)；值里带数字时按最大值画一条数据条，让人一眼看出相对量级。
     """
     probe = Image.new("RGB", (WIDTH, 10))
     pd = ImageDraw.Draw(probe)
     inner = WIDTH - PAD * 2
 
-    title_f = _fitted(pd, title, 52, inner, floor=30)
-    label_f = _font(30)
-    value_f = _font(30)
-    note_f = _font(26)
-    foot_f = _font(24)
+    title_f = _f("reg", 30)
+    stamp_f = _f("mono", 22)
+    head_f = _f("bold", 96) if headline else None
+    sub_f = _f("reg", 26)
+    label_f = _f("reg", 26)
+    value_f = _f("mono", 26)
+    note_f = _f("reg", 24)
+    foot_f = _f("mono", 20)
 
-    line_h = 52
-    height = PAD + 56 + 24 + max(1, len(rows)) * line_h
+    bar_h = 10
+    row_h = 56
+    y = PAD
+    h = PAD + 44
+    if headline:
+        h += 118
+    if subline:
+        h += 44
+    h += 28 + max(1, len(rows)) * row_h
     if note:
-        height += 18 + 34
+        h += 16 + 34
     if footer:
-        # 分隔线 + 间距 + 文字本身；原来只加了 PAD，footer 会贴到画布边缘。
-        height += 10 + 14 + 34
-    height += PAD
+        h += 18 + 30
+    h += PAD - 16
 
-    img = Image.new("RGB", (WIDTH, height), BG)
+    img = Image.new("RGB", (WIDTH, h), BG)
     d = ImageDraw.Draw(img)
 
-    y = PAD
-    d.text((PAD, y), title, font=title_f, fill=FG)
-    y += 56 + 24
+    d.text((PAD, y), title, font=title_f, fill=TITLE)
+    if stamp:
+        d.text((WIDTH - PAD - _w(d, stamp, stamp_f), y + 4), stamp, font=stamp_f, fill=MUTED)
+    y += 44
 
-    for label, value in rows:
-        d.text((PAD, y), _ellipsis(d, label, label_f, inner // 2), font=label_f, fill=DIM)
-        vf = _fitted(d, value, 30, inner // 2, floor=24)
-        vw = _width(d, _ellipsis(d, value, vf, inner // 2), vf)
-        d.text((WIDTH - PAD - vw, y), _ellipsis(d, value, vf, inner // 2), font=vf, fill=ACCENT)
-        y += line_h
+    if headline:
+        y += 8
+        d.text((PAD, y), headline, font=head_f, fill=NUM)
+        y += 118
+    if subline:
+        d.text((PAD, y), _clip(d, subline, sub_f, inner), font=sub_f, fill=LABEL)
+        y += 44
+
+    y += 16
+    # 数据条：按行里最大的数归一化。数字本身在值里给绝对量，条只表达相对量级。
+    nums: list[float] = []
+    for _label, value in rows:
+        digits = "".join(ch for ch in value if ch.isdigit() or ch == ".")
+        try:
+            scale = 10000.0 if "万" in value else 1.0
+            nums.append(float(digits) * scale if digits else 0.0)
+        except ValueError:
+            nums.append(0.0)
+    top = max(nums) if nums else 0.0
+
+    bar_x = PAD + 96
+    bar_w_max = inner - 96 - 130
+    for (label, value), n in zip(rows, nums):
+        d.text((PAD, y), _clip(d, label, label_f, 88), font=label_f, fill=LABEL)
+        # 轨道先画，让人知道满格有多长；这是「目标」，没有它条长没有意义。
+        d.rounded_rectangle((bar_x, y + 14, bar_x + bar_w_max, y + 14 + bar_h), radius=bar_h // 2, fill=TRACK)
+        if top > 0 and n > 0:
+            bw = max(int(bar_w_max * (n / top)), 6)
+            d.rounded_rectangle((bar_x, y + 14, bar_x + bw, y + 14 + bar_h), radius=bar_h // 2, fill=ACCENT)
+        _draw_value(d, WIDTH - PAD, y + 2, value, 26)
+        y += row_h
 
     if note:
-        y += 18
-        d.text((PAD, y), _ellipsis(d, note, note_f, inner), font=note_f, fill=DIM)
+        y += 16
+        d.text((PAD, y), _clip(d, note, note_f, inner), font=note_f, fill=MUTED)
         y += 34
 
     if footer:
-        y += 10
-        d.line((PAD, y, WIDTH - PAD, y), fill=LINE, width=2)
-        y += 14
-        d.text((PAD, y), footer, font=foot_f, fill=DIM)
-
-    if stamp:
-        d.text((WIDTH - PAD - _width(d, stamp, foot_f), PAD), stamp, font=foot_f, fill=DIM)
+        y += 18
+        d.text((PAD, y), footer, font=foot_f, fill=MUTED)
     return img
 
 
