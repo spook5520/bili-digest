@@ -78,6 +78,54 @@ def pending(con, state) -> list:
     return [(r[0], r[1]) for r in rows]
 
 
+def pending_distill(con) -> dict:
+    """有内容块但没提炼的条目 —— 按「材料够不够」分档
+
+    ★ 为什么必须有这个统计（2026-11-25）：
+
+      pending() 的判据是「【完全没有】块」，而 show_status 只报它。
+      于是有一整类条目【在任何统计里都不出现】：
+      抓到了字幕/评论，但 derived 表里没有它的行。
+
+      全库实测（1296 条）：
+        有 derived        868
+        无 derived        428  ← 这些在 pending() 里查不到（它们有块）
+          其中 有字幕       217   最该提炼（有真内容）
+               仅评论       108   能提炼（从评论推）
+               仅 meta       12
+               完全无块      91   那才是 pending() 抓得到的
+
+      也就是说 325 条「有材料却没提炼」的条目，此前既不算「待抓取」
+      （它们有块），也不算「已完成」（它们没 derived）—— 从所有口径里消失。
+
+      batch_refine 的跑法是「抓取 + 提炼」一体，所以补不了它们；
+      要补得先有「只提炼不抓取」的入口（那是另一个改动）。
+      这里先让缺口【可见】—— 看不见的缺口不会被修。
+    """
+    rows = con.execute("""
+        SELECT i.uid,
+          (SELECT COUNT(*) FROM content_block cb
+             WHERE cb.item_uid=i.uid AND cb.kind IN ('subtitle','subtitle_seg')) sub,
+          (SELECT COUNT(*) FROM content_block cb
+             WHERE cb.item_uid=i.uid AND cb.kind IN ('comment','danmaku')) react,
+          (SELECT COUNT(*) FROM content_block cb WHERE cb.item_uid=i.uid) n
+        FROM item i
+        WHERE NOT EXISTS (SELECT 1 FROM derived d WHERE d.item_uid = i.uid)
+    """).fetchall()
+    out = {"有字幕": 0, "仅评论/弹幕": 0, "仅 meta": 0, "完全无块": 0}
+    for _uid, sub, react, n in rows:
+        if sub:
+            out["有字幕"] += 1
+        elif react:
+            out["仅评论/弹幕"] += 1
+        elif n:
+            out["仅 meta"] += 1
+        else:
+            out["完全无块"] += 1
+    out["合计"] = len(rows)
+    return out
+
+
 def show_status(con, state) -> None:
     all_pending = pending(con, state)
     tot = con.execute("SELECT COUNT(*) FROM item").fetchone()[0]
@@ -85,11 +133,31 @@ def show_status(con, state) -> None:
     print(f"  条目总数   {tot}")
     print(f"  已有内容   {done_n}  ({done_n/tot*100:.1f}%)")
     print(f"  待抓取     {len(all_pending)}")
+    # ★ 有块但无 derived —— 这一档此前不出现（见 pending_distill 的说明）
+    pd = pending_distill(con)
+    if pd["合计"] > pd["完全无块"]:
+        print(f"  待提炼     {pd['合计'] - pd['完全无块']}"
+              f"   （有字幕 {pd['有字幕']} · 仅评论/弹幕 {pd['仅评论/弹幕']}"
+              f" · 仅 meta {pd['仅 meta']}）")
     print(f"  本轮已处理 {len(state['done'])}（state 记录）")
     if state.get("failed"):
         print(f"  失败记录   {len(state['failed'])}")
+        # ★ 读端必须按【写端】的格式读（2026-11-25 修）。
+        #
+        #   写端（第 274 / 285 行）是 state["failed"].append(bv) —— bv 是
+        #   "BV1SY411W7ZP" 这样的字符串，没有 item_id / reason 字段。
+        #   而这里原来按 dict 读 —— 对字符串会抛
+        #   TypeError: string indices must be integers。
+        #
+        #   实测：state 里现在有 190 条失败记录，所以 --status 一跑就崩。
+        #   之所以长期没被发现：只在【有失败记录】时才走到这个分支，
+        #   而失败是少数路径 —— 而那正是最需要看状态的时候。
         for f in state["failed"][-3:]:
-            print(f"      {f['item_id']}  {f['reason'][:50]}")
+            if isinstance(f, dict):          # 兼容以后若改成结构化记录
+                print("      %s  %s" % (f.get("item_id", "?"),
+                                        str(f.get("reason", ""))[:50]))
+            else:
+                print("      %s" % f)
     if state.get("rounds"):
         print(f"  已完成批次 {state['rounds']}")
     if state.get("started_at"):
