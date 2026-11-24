@@ -473,6 +473,29 @@ def _reply(con, cred: dict, m: dict, text: str, dry: bool, th) -> bool:
     return sent
 
 
+def _reply_image(con, cred: dict, m: dict, path: str, dry: bool, th) -> bool:
+    """发一张图片卡片。走和 _reply 同一道预算闸与账本。
+
+    为什么不直接调 send_dm_image：_reply 的注释写着「这里是唯一的对外动作出口，
+    预算闸与记账都放在这一处」。图片同样是不可撤销的对外动作，绕过这道口子会让
+    账本少掉一部分真实开销 —— 而账本正是「要不要继续用」的唯一依据。
+
+    上传失败不算一次发送（没出网），直接返回 False，让调用方保持文本可用。
+    """
+    from bili_digest.quality import budget as _bg
+    image = upload_bfs(cred, path)
+    if not image:
+        return False
+    if not dry:
+        _bg.check(con, actor="inbox", step="inbox_reply", inbox=1)
+    sent = send_dm_image(cred, m["talker"], image, dry, th)
+    if not dry:
+        _bg.record(con, actor="inbox", step="inbox_reply",
+                   status="ok" if sent else "fail", rows=0, reversible=False,
+                   detail="%s image" % m["msg_id"])
+    return sent
+
+
 def summarize_existing(con, bvid: str) -> tuple:
     """库里已有这条：直接取提炼结果拼回复
 
