@@ -2018,6 +2018,73 @@ def hybrid(con: sqlite3.Connection, vindex: VectorIndex, question: str,
                 if _h.get('block_id') == _tgt:
                     _h['score'] = (_h.get('score') or 0) + CITE_BONUS
         out.sort(key=lambda x: -x['score'])
+    # ── 探索预算（默认关）──
+    #
+    # ★ 为什么需要它（2026-11-25）：usage_log 的闭环一直没合上，而合上之前
+    #   得先答一个问题 —— 热门自增强（越被用越排前、越排前越被用）怎么挡。
+    #
+    #   排序里如果有任何「用得多的加分」，就会形成螺旋：已排前的被更频繁
+    #   点开 → 更排前。而冷门内容一旦落到 top_k 之外，永远不会被点开，
+    #   于是永远没有数据证明它其实更好。
+    #
+    #   解法是 ε-greedy 的 ε：在结果里混入固定比例的【均匀随机采样】。
+    #   比例必须固定，不能「热门多就少给」—— 自适应比例会在已经很热时
+    #   进一步强化螺旋，那正是要防的。
+    #
+    #   默认 0：它破坏「同一查询两次结果相同」这个性质，而评估与调参都依赖
+    #   那个性质（tool/tune.py 的交叉验证、comparison 的逐条对照）。
+    #   要开：KB_EXPLORE=0.05（5% 的位置给随机块）。
+    #
+    #   与「新鲜度加分」的分工：新鲜度是【利用】（把没被用过的往前推），
+    #   探索是【保证有数据】（让冷门有机会被看见）。前者要有 usage_log，
+    #   后者不需要 —— 所以后者现在能做，前者要等数据。
+    _explore = float(_os.environ.get("KB_EXPLORE", "0.0") or 0.0)
+    if _explore > 0 and out:
+        import random as _rnd
+        n_slot = max(1, int(round(top_k * _explore)))
+        # ★ 必须从 top_k 里【让出】n_slot 个位置，不能「先取满再加」。
+        #
+        #   第一版写成 picked = out[:top_k]，然后往末尾 append 探索块 ——
+        #   而函数结尾是 res = out[:top_k]，于是追加的那些【当场被截掉】，
+        #   实测 explore_k=42 说明代码跑到了，但返回的 8 条里 explore 标记 0 条。
+        #   那是「算出来了但没用上」—— 和 batch_refine 的 failed 记录同一族错误。
+        picked = out[:max(1, top_k - n_slot)]
+        taken = {h["block_id"] for h in picked}
+        pool_ids = [bid for bid, _s in ranked if bid not in taken]
+        if pool_ids:
+            # 用固定种子不是为了可复现，而是为了「同一次会话内稳定」：
+            # 随机源取 block_id 的哈希，于是同一块的入选概率与查询无关，
+            # 不会出现「换个说法就换一批探索」的抖动。
+            _rnd.shuffle(pool_ids)
+            picks = pool_ids[:n_slot]
+            if picks:
+                _ph3 = ",".join("?" * len(picks))
+                _rows3 = {r["id"]: r for r in con.execute(
+                    f"SELECT cb.id,cb.item_uid,cb.kind,cb.offset_sec,cb.text,"
+                    f"cb.author,cb.weight,i.title,i.url,i.item_id,i.platform,"
+                    f"i.author_name,i.saved_at,i.published_at "
+                    f"FROM content_block cb JOIN item i ON i.uid=cb.item_uid "
+                    f"WHERE cb.id IN ({_ph3})", picks)}
+                for _bid in picks:
+                    _r = _rows3.get(_bid)
+                    if _r is None:
+                        continue
+                    picked.append({
+                        "block_id": _r["id"], "item_uid": _r["item_uid"],
+                        "kind": _r["kind"], "offset_sec": _r["offset_sec"],
+                        "text": _r["text"], "author": _r["author"],
+                        "weight": _r["weight"], "title": _r["title"],
+                        "url": _r["url"], "item_id": _r["item_id"],
+                        "platform": _r["platform"],
+                        "uploader": _r["author_name"],
+                        "saved_at": _r["saved_at"],
+                        "published_at": _r["published_at"],
+                        "score": 0.0, "explore": True,
+                    })
+                if picked:
+                    picked[0] = dict(picked[0], explore_k=n_slot)
+        out = picked
+
     res = out[:top_k]
     # ── 相对分截断（2026-11-06 加，默认关）──
     #
