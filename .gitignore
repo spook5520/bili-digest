@@ -89,6 +89,8 @@ _*.py
 !**/__init__.py
 !bili_digest/__main__.py
 !bili_digest/*/__init__.py
+# Rust 加速的可选加载层：以下划线开头但属运行时必需，缺了它三个核心模块 import 失败
+!bili_digest/_native_bridge.py
 # ★ .env 的临时副本也要挡（2026-11-09）。原文只写 ".env"，
 #   而实测一个 ".env.498382069"（317 字节，2026-11-07 某个临时操作留下的）
 #   绕过了这条规则被提交进 0494ff0 —— 精确匹配挡不住带后缀的变体。
@@ -182,3 +184,8 @@ bili_digest/ingest/inbox_cli.py
 
 test_strip_locators.py
 test_inbox_commands.py
+
+# Rust 加速内核：编译产物按本机 Python ABI 生成，不入库
+bili_digest/kb_native*.pyd
+bili_digest/kb_native*.so
+bili_digest/_native/target/

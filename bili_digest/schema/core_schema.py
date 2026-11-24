@@ -96,6 +96,7 @@ BLOCK_KINDS = ("video", "up", "partition", "keyword", "tag")
 #   30+ 个既有 import 点不用改。
 from bili_digest.schema.time import now_sec  # noqa: E402,F401
 from bili_digest.schema.types import in_fts
+from bili_digest._native_bridge import NATIVE as _NATIVE  # Rust 可选加速，缺失则回落
 
 
 def make_uid(platform: str, item_id: str) -> str:
@@ -476,6 +477,8 @@ def info_len(text: str) -> int:
       而它确实有一个正面作用：把「哈」「[热]」这类纯反应弹幕挡在 FTS 外，
       减少词表噪声。**所以保留 2，但不要再声称它有「区分度」依据。**
     """
+    if _NATIVE is not None:
+        return _NATIVE.info_len(text or "")
     return len(_INFO_RE.findall(text or ""))
 
 
@@ -655,6 +658,8 @@ def block_hash(kind: str, text: str, offset_sec=None, seq=None) -> str:
     #   全库实测：用原样公式有 1866 条不符（danmaku 690 / subtitle_seg 128 /
     #   subtitle 1048），而用「整值还原 int」公式有 297050 条对上 ——
     #   所以统一到后者：整数写整数，小数保留小数。
+    if _NATIVE is not None:
+        return _NATIVE.block_hash(kind, text, offset_sec, seq)
     if offset_sec is not None:
         try:
             _f = float(offset_sec)
