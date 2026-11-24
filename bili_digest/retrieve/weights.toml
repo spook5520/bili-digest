@@ -64,6 +64,8 @@ refute_penalty = 0.30
 # 内容本身：信息密度最高，不与观众反应平权
 subtitle = 1.0
 subtitle_seg = 1.0
+# 画面描述（kb visual 给零字幕空壳视频补的结构化描述）——内容块，与字幕平权
+visual_desc = 1.0
 summary = 1.0
 key_points = 1.0
 insights = 1.0

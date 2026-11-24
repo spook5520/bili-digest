@@ -78,12 +78,15 @@ SHELF_DB = DATA_DIR / "shelf.db"        # 收藏夹同步库（bili_shelf 写入
 DIGEST_DIR = DATA_DIR / "bili-digest-out"   # 单视频采集输出
 
 # ── 嵌入模型（可配置）──
-# 默认 bge-small-zh-v1.5：实测优于 bge-base（R@1 86.0% vs 83.0%）与 Qwen3-Emb-0.6B-Q，
-# 且编码快 2 倍。C-MTEB Retrieval 榜首的 bge-base 在本场景（短文本块互匹）反而更差，
-# 因为榜单测的是「短 query → 长文档」。
-# 换模型务必改 KB_EMBED_DIM 并重建索引（维度变了，旧索引不能用）。
-EMBED_MODEL = os.environ.get("KB_EMBED_MODEL") or "BAAI/bge-small-zh-v1.5"
-EMBED_DIM = int(os.environ.get("KB_EMBED_DIM") or 512)
+# 默认 Qwen3-Embedding-0.6B-Q（1024 维）。
+# 依据：同一批 433 组 LLM 判定，排序相关性 Spearman ρ：
+#   bge-small-zh-v1.5      0.4346
+#   Qwen3-Embedding-0.6B-Q 0.5777
+#   Qwen 胜 269/423（64%），均值差 +0.1431，Wilcoxon z=9.27（显著）。
+# 代价：查询编码约 1.0s/query；首次全量重建约 15~16 小时（batch=32 实测
+# 0.237s/条 × 当前 235,419 条）。旧模型索引基线不能复用，必须 --rebuild。
+EMBED_MODEL = os.environ.get("KB_EMBED_MODEL") or "Qwen/Qwen3-Embedding-0.6B-Q"
+EMBED_DIM = int(os.environ.get("KB_EMBED_DIM") or 1024)
 MODELS_DIR = DATA_DIR / "models"
 
 # ── 晚交互重排缓存（可选功能，默认不启用）──
