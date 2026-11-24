@@ -173,6 +173,30 @@ def snapshot(full: bool = False) -> dict:
     except Exception as e:
         rows["索引一致性"] = ("FAIL", "-", "%s: %s" % (type(e).__name__, str(e)[:50]))
 
+    # ①b 字幕跨条目复用（2026-11-25）
+    #
+    # 为什么单独一项而不并进「索引一致性」：索引一致性问的是「块/向量/FTS 对不对得上」，
+    # 这条问的是「字幕是不是这条视频的」—— 两件事，混在一行里读者分不清该修哪个。
+    #
+    # 为什么它必须进 health 而不只留在 check_index：
+    # superagent 的 kb-watch 跑的是 health --json，check_index 的 main() 它看不到。
+    # 检查器写在 check_index 里、信息却只出现在 check_index 的终端输出上，
+    # 等于「看见了但没告诉那个要做决定的人」。
+    #
+    # 判据复用 ci.check_subtitle_duplicate（不重写）：同 (条数, 总字数, 末秒)
+    # 三元组出现在多个条目 —— 两条无关视频产出同一份字幕，只有拿错源这一种解释。
+    # verbose=False：这个模块的 stdout 是 JSON，任何 print 都会破坏它。
+    try:
+        _dup = ci.check_subtitle_duplicate(verbose=False)
+        _n_dup = _dup.get("涉及条目") or 0
+        rows["字幕串数据"] = (
+            "WARN" if _n_dup else "OK",
+            ("%d 条与其他条目逐字相同" % _n_dup) if _n_dup else "无跨条目重复",
+            ("抓取层给了同一份轨道；重抓或走 asr 是人的决定" if _n_dup else ""),
+        )
+    except Exception as e:
+        rows["字幕串数据"] = ("WARN", "未测", "%s: %s" % (type(e).__name__, str(e)[:40]))
+
     # ①b FTS 覆盖 —— 「索引一致性」只比 库 vs 向量，FTS 少多少都不管。
     #
     #   实测过这个缺口有多大：`seg_boundary` 写 subtitle_seg 是绕过 add_block 直接 INSERT 的，
