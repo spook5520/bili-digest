@@ -739,6 +739,12 @@ def _plan_sections(ctx: dict, provided: dict, con=None) -> list[tuple]:
     if provided.get("summary"):
         plan.append(("摘要", [provided["summary"]], "h2"))
 
+    # 画面描述：放在摘要之后、证据之前 —— 它和摘要都是「内容本身」，
+    # 而它的粒度比摘要细（kb visual 从视频帧读出来的界面文字与操作步骤）。
+    # 必须在 _append_top_comments 之前调用，否则「只有画面描述」的条目
+    # 会先被判定成「没有证据 → 退回高赞评论」，而它连评论都没有。
+    _append_visual_desc(plan, blocks)
+
     # ★ 复习段移到【文末】（2026-11-04）。
     #
     #   原设计是「先别看答案」，所以放在所有给答案的段落之前。
@@ -1026,6 +1032,36 @@ def _clip(text, limit: int = 240) -> str:
     #   不压平的话 ^id 会落在最后一行，锚到的是半句话而不是这一段。
     t = " ".join(str(text or "").split())
     return t if len(t) <= limit else t[:limit].rstrip() + "……"
+
+
+def _append_visual_desc(plan: list, blocks: list) -> bool:
+    """画面描述段（kind=visual_desc）—— 有就放，放在证据/评论之上
+
+    ★ 为什么必须有（2026-11-25）：kb visual 产出的块一直在库里、能检索到，
+      但**从不进笔记** —— _plan_sections 只处理 evidence_ids 和高赞评论，
+      而 visual_desc 既不是「被引用的证据」（derived 提炼它还没跑的条目没有 cites），
+      也不是评论。
+
+      后果最明显的是一类条目：零字幕零评论、只有视觉描述。它们的笔记
+      【看起来是空的】（只有元信息 + 一句覆盖度声明），而那 283 字描述
+      明明在库里、search 里排第一。实测 BV1JnN6eJER4 就是这种：
+      笔记 570 字节，含「画面」只因为覆盖度声明里恰好有这两个字。
+
+    放在证据段之前：它是【内容本身】（provenance=primary），
+    优先级高于「别人怎么说」（评论）与「机器推的」（摘要）。
+    """
+    vds = [b for b in blocks if b.get("kind") == "visual_desc"]
+    if not vds:
+        return False
+    lines = []
+    for b in vds:
+        # 描述本身是多行的分条文本，原样保留；只在外面加锚点便于回查
+        lines.extend(b["text"].rstrip().splitlines())
+        lines.append("")
+        lines.append("*画面描述由 kb visual 从视频帧生成（%s）%s*" % (
+            "WeMM-Video-2B", _anchor(b["id"])))
+    plan.append(("画面描述", lines, "h2"))
+    return True
 
 
 def _append_top_comments(plan: list, blocks: list, limit: int = 5) -> None:
