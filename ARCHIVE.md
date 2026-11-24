@@ -6,7 +6,7 @@
 ## 一、三条命令（跑通 = 项目还活着）
 
 `````````bash
-cd D:/prompts/bili-digest
+cd bili-digest
 python -m bili_digest status          # 一屏：覆盖/认识论/预算/一致性 + 该先做哪件
 python -m bili_digest search "任意词"  # 混合检索；--pick N 当场采纳
 python -m bili_digest health          # 一致性自检；有 FAIL 时退出码 2

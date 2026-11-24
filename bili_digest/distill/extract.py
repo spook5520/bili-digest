@@ -608,7 +608,7 @@ def _load_env_file() -> dict:
     # 搜索顺序（先命中先用）：用户配置目录 -> 包内 -> 数据目录。
     #
     # 为什么加用户配置目录：项目根那个 .env 会被执行器读到 ——
-    # 实测 worker 的 cwd 是 D:/prompts/.dsh/superagent/work/<name>，
+    # 实测 worker 的 cwd 是一个独立的临时工作目录（不在仓库内），
     # 而 ../../bili-digest/.env 相对路径与绝对路径都通（同一个 OS 用户 + danger-full-access）。
     # 里面是 KB_BILI_SESSDATA —— 能读收藏、发私信、改资料。
     #
