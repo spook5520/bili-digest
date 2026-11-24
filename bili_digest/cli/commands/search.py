@@ -320,9 +320,12 @@ def cmd_search(a) -> None:
     _SRC = getattr(a, "sources", None)
     if _SRC:
         from bili_digest.schema.types import provenance_of as _pof
+        # human（批注）只在 all 里 —— 它是人写的判断，
+        # 不属于「正文」「提炼产物」任何一档；单独成档的语义是
+        # 「我要看我自己的判断」，而现在的 CLI 没有那个用法。
         _want = {"primary": {"primary"},
                  "derived": {"primary", "context", "derived"},
-                 "all": {"primary", "context", "derived", "reaction"}}[_SRC]
+                 "all": {"primary", "context", "derived", "reaction", "human"}}[_SRC]
         _POOL_KINDS = ("subtitle_seg", "body", "meta", "summary", "key_points",
                        "insights", "audience", "seg_summary", "annotation",
                        "growth", "comment", "danmaku")

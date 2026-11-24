@@ -153,6 +153,15 @@ PROV_PRIMARY = "primary"      # 内容本身：视频说了什么
 PROV_CONTEXT = "context"      # 元信息：标题+简介+UP+时长
 PROV_REACTION = "reaction"    # 观众反应：评论、弹幕
 PROV_DERIVED = "derived"      # 提炼产物：摘要、要点、洞察、段落摘要
+# ★ 第四个来源层（2026-11-25 加）：人的判断。
+#   此前 annotation 归 derived —— 那是临时口径，语义并不贴：
+#     derived 是「机器从已抓到的文本推出来的」，而批注是人亲手写的判断。
+#     它的可信度【高于】两者：机器可能推错，源材料可能抓错，
+#     而人写了什么就是什么。
+#   为什么现在必须分开：rag_core 的 _MIX_PENALTY 会对「derived 且条目无正文」
+#     的块乘 0.5。批注若落在无正文条目上，那就会压掉「这库里唯一由人写下的东西」。
+#     当前 4 条批注都在有正文的条目上所以走不到，但那是数据的巧合，不是设计。
+PROV_HUMAN = "human"           # 人的判断：批注
 
 PROVENANCE = (PROV_PRIMARY, PROV_CONTEXT, PROV_REACTION, PROV_DERIVED)
 
@@ -197,7 +206,7 @@ _PROV_BY_KIND = {
     #   惩罚分支走不到。所以这次只把口径说清，不引入第四层 ——
     #   加一层要改 provenance_of 的所有消费点（_MIX_PENALTY / health /
     #   评估），那是另一个改动的量级。
-    "annotation": PROV_DERIVED,
+    "annotation": PROV_HUMAN,
     "growth": PROV_DERIVED,
 }
 
