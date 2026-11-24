@@ -127,6 +127,17 @@ def low_value_title(title: str | None) -> bool:
 #   两个数字永远说不清为什么对不上。visual_desc 自己产出的块不算可读内容
 #   （那是补的结果，不是源材料）。
 _READABLE_KINDS = ("subtitle", "subtitle_seg", "comment", "danmaku", "body")
+# ★ 刻意不在此列的三种，各有理由（写下来，免得下次被当成漏登记）：
+#   meta         标题+简介合成块。有它说明「抓到了条目、没抓到内容」——
+#                那恰恰是【该补画面】的情形，所以它不算可读内容。
+#   annotation   人的批注，不是视频的内容。一条只有批注的视频，
+#                画面里仍然什么都没有 —— 补画面依然有意义。
+#   visual_desc  本模块自己的产出。算进去就会形成「补过就不再是空壳」的自证循环
+#                （现在 data 里确实有 1 条只有 visual_desc 的条目，它就是因为
+#                补过才留在这里，不该再被当成有待补的空壳）。
+# 例外只有 derived 那批（summary/key_points/…）—— 它们不在此列也不该在此列：
+# 有 derived 说明抓到了内容（哪怕只是标题+评论推的），那是另一类问题
+# （质量而非缺失），由 kb_gap / rotation 管，不是画面的靶子。
 
 
 def candidates(con, limit: int = 20, include_low_value: bool = False) -> list[dict]:
