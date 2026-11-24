@@ -224,7 +224,9 @@ def render_list_card(title: str, items: Sequence[dict], *, sub: str = "",
     bv_f = _f("mono", 20)
     foot_f = _f("mono", 20)
 
-    row_h = 92
+    # 68 而不是 92：BV 号不再画进图里 —— 图片里的文字点不了，站内链接可以放在
+    # 私信正文里直接点。图上只留「序号 + 来源 + 首句」，一行一个。
+    row_h = 68
     y = PAD
     h = PAD + 44
     if sub:
@@ -254,9 +256,6 @@ def render_list_card(title: str, items: Sequence[dict], *, sub: str = "",
         d.text((PAD + 44, y + 4), _clip(d, str(it.get("tag", "")), tag_f, 190), font=tag_f, fill=LABEL)
         body_x = PAD + 44 + 200
         d.text((body_x, y + 4), _clip(d, str(it.get("text", "")), body_f, WIDTH - PAD - body_x), font=body_f, fill=TITLE)
-        bv = it.get("bv")
-        if bv:
-            d.text((PAD + 44, y + 44), bv, font=bv_f, fill=MUTED)
         y += row_h
 
     if footer:
