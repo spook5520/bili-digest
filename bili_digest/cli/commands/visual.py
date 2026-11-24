@@ -40,7 +40,28 @@ def cmd_visual(a) -> None:
             print()
             print("  单条实测约 %.0fs（模型常驻后）；全 %d 条约 %.1f 小时机时" % (
                 V.EST_SEC_PER_ITEM, len(q), len(q) * V.EST_SEC_PER_ITEM / 3600))
-            print("  下一步：kb visual <uid>（先补一条看质量），或 kb visual --queue --dry")
+            # ★ --dry 在这里必须被看见（2026-11-25 修）。
+            #
+            #   上一版把提示写成「kb visual --queue --dry」，而 --queue 分支
+            #   在本行之前就 return 了 —— --dry 从未被读取，那句提示指向一个
+            #   不存在的用法。这一类「文档承诺了、代码没实现」的坑和
+            #   fmt_hit 的兜底吐 kind 名是同一族：都只在人照着试的时候才发现。
+            if a.dry:
+                print()
+                print("  依赖检查（--dry）：")
+                for k, label in (("torch", "torch"), ("transformers", "transformers"),
+                                 ("soundfile", "soundfile"), ("scipy", "scipy"),
+                                 ("pillow", "Pillow"), ("torchvision", "torchvision"),
+                                 ("yt_dlp", "yt-dlp"), ("ffmpeg", "ffmpeg")):
+                    print("    %-14s %s" % (label, "OK" if av.get(k) else "缺"))
+                print("    %-14s %s（%.1f GB）" % ("权重", "OK" if av.get("weights") else "缺",
+                                                  av.get("weight_bytes", 0) / 1e9))
+                print("    权重目录：%s" % av.get("model_dir"))
+                if not deps_ok or not av.get("weights"):
+                    print("    装依赖：\n" + V.install_hint(av))
+            print()
+            print("  下一步：kb visual <uid>（先补一条看质量）"
+                  + ("；--dry 已显示依赖，去掉它即真跑" if a.dry else ""))
             return
 
         if a.list:
