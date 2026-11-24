@@ -163,7 +163,10 @@ def build(con, kinds=("subtitle", "subtitle_seg", "danmaku", "comment", "meta"),
 
     # ④ 写 keyword_block（tf-idf 权重）—— 按需
     #
-    # 默认不写。这张表是「词 × 块」的全量边（实测 97 万行，约 45 MB），
+    # 默认不写。这张表是「词 × 块」的全量边（实测 2026-11-25：238 万行 / 22 MB；
+    # 旧注释写的「97 万行 / 45 MB」是换嵌入模型之前的读数，块从 44.1 万涨上来后
+    # 边也跟着涨。行数涨了 2.4 倍而字节反而少了，说明旧读数那 45 MB 里
+    # 除表本身还含了别的东西 —— 所以两个新数都是当场量的）
     # 而它的三个消费者全在默认路径之外：
     #   · keywords.search 的一跳扩展   —— 只经 kw_weight>0 启用，而默认是 0
     #   · community 的共现图          —— community 表没有下游读者
@@ -282,7 +285,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="关键词二部图")
     ap.add_argument("--build", action="store_true")
     ap.add_argument("--edges", action="store_true",
-                    help="同时物化 keyword_block 边（约 97 万行 / 45 MB，"
+                    help="同时物化 keyword_block 边（约 238 万行 / 22 MB，"
                          "只在用 kw_weight 或 community 时需要）")
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("--search", help="试搜一个查询")
@@ -306,7 +309,7 @@ def main() -> int:
     if not (a.build or a.stats or a.search):
         print("  用法（至少给一个）：")
         print("    --build     重建词表与二部图（会更新 meta_kv 的 kw_block_total 基线）")
-        print("    --edges     同时物化 keyword_block 边（约 97 万行 / 45 MB）")
+        print("    --edges     同时物化 keyword_block 边（约 238 万行 / 22 MB）")
         print("    --stats     看当前词表统计")
         print("    --search X  试搜一个查询")
         con.close()
