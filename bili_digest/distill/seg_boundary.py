@@ -461,6 +461,31 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
     n_items = 0
     t0 = time.time()
 
+    # ★ 一次性嵌入全部文本（2026-11-25）。
+    #
+    #   原来在 for page_no 循环里调 _embed_dedup，也就是【每个条目的每个 P】
+    #   单独 embed 一次。7398 段 / 975 条 ≈ 7.6 段/条 —— 每次只喂 7 个文本，
+    #   ONNX 前向的固定开销完全盖过批处理收益。
+    #   实测：975 条 × 7398 段要 20~40 分钟（0.3~0.5 秒/条），改 --pause 0 不变，
+    #   所以瓶颈从来不是 pause。
+    #
+    #   改成全局一次：去重范围也跟着变大（跨条目的相同字幕只算一次），
+    #   而全库字幕本来就有 19.9% 是重复行（见 _embed_dedup 的说明）。
+    #
+    #   代价是内存：7398 段 × 384 维 × 4 字节 ≈ 11 MB，可接受。
+    _seg_index = {}          # (uid, page_no) -> (起始下标, 条数)
+    _all_texts = []
+    for _uid, _subs in all_subs.items():
+        _bp = {}
+        for _s in _subs:
+            _bp.setdefault(int(_s.get("page") or 1), []).append(_s)
+        for _pg in sorted(_bp):
+            _ps = sorted(_bp[_pg], key=lambda x: x.get("offset_sec") or 0)
+            _pt = [(x.get("text") or "").strip() for x in _ps]
+            _seg_index[(_uid, _pg)] = (len(_all_texts), len(_pt))
+            _all_texts.extend(_pt)
+    _seg_mat = _embed_dedup(_all_texts, model) if _all_texts else None
+
     for uid, subs in all_subs.items():
         # ★ 必须【按 P 分组切段】，且段的 offset 加上前面所有 P 的累计时长。
         #
@@ -479,8 +504,9 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
         segs_all = []
         for page_no in sorted(by_page):
             psubs = sorted(by_page[page_no], key=lambda x: x.get("offset_sec") or 0)
-            ptexts = [(s.get("text") or "").strip() for s in psubs]
-            pvecs = _embed_dedup(ptexts, model)
+            # 向量已在上面一次性算好，这里只按下标取（不再触发模型前向）
+            _st, _n = _seg_index.get((uid, page_no), (0, 0))
+            pvecs = _seg_mat[_st:_st + _n] if _seg_mat is not None else None
             for sg in segment_item(psubs, pvecs, pause, jump, min_chars, max_chars):
                 sg = dict(sg)
                 sg["start"] = float(sg["start"]) + acc
