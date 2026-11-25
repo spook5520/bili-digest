@@ -29,7 +29,7 @@ python -m bili_digest search "我收藏里有哪些视频讲过某个主题"
 检索全程在本地跑（本地 ONNX 嵌入模型 + 全文索引，无网络调用）。只有抓取（B站 API）
 和提炼（LLM 端点）会出网。**不需要 GPU，也不需要外部向量数据库。**
 
-## 📖 目录
+## 目录
 
 - [每条摘要都标着它建立在什么之上](#basis)
 - [它解决什么问题](#problem)
@@ -44,38 +44,28 @@ python -m bili_digest search "我收藏里有哪些视频讲过某个主题"
 - [许可与隐私](#license)
 
 <a id="basis"></a>
-## 🔍 每条摘要都标着它建立在什么之上
+## 摘要的素材来源
 
-这是这个库最该先看的一个字段。同样的 200 字摘要，从**视频原话**提炼的和从**观众评论**
-推的，可靠性差一个量级 —— 而它们读起来一模一样，光看摘要分不出来。
-
-所以每个条目都有一个 `evidence_basis`：
+每个条目记一个 `evidence_basis`，标明摘要建立在哪种素材上：
 
 | 值 | 含义 |
 |:---|:---|
 | `mixed` | 有正文也有评论 |
-| `comment-only` | 只有评论 —— 摘要从观众评论推的 |
-| `none` | 什么素材都没有（空壳） |
+| `comment-only` | 只有评论 |
+| `none` | 没有素材（空壳） |
 
-`comment-only` 的比例取决于你怎么抓：只抓评论的话它能占到多数，
-补过字幕之后会明显下降。所以这里不给数字 —— **查你自己库里的分布**：
+`comment-only` 的摘要来自观众评论，不是视频原话。链路上有两层转述：
+视频原话 → 观众用 AI 总结 → 评论 → 提炼。每层都只转述它读到的内容，
+不会有哪一层报错。比例取决于抓取方式（只抓评论时占多数），
+用 `stats --evidence` 查自己库里的分布。
 
-```bash
-python -m bili_digest stats --evidence
-```
-
-**为什么要把这件事显式标出来**：`comment-only` 的链条是
-「视频原话 → 观众用 AI 总结了一版 → 我们读评论提炼 → 你读到」。
-三层传递，每一层都忠实地转述了它读到的东西，**所以没有任何一层会报错**。
-不标出来，你会把「观众的理解」当成「视频的观点」。
-
-补正文的办法见 [补字幕](#补字幕按需-asr)：B站的 AI 字幕是**视频发布一段时间后
-才生成**的，所以入库太早会记成「无字幕」——重扫一遍接口就能补回相当一部分。
+补正文见 [补字幕](#补字幕按需-asr)：B站的 AI 字幕在视频发布一段时间后才生成，
+入库太早会记为「无字幕」，重扫一遍接口能补回一部分。
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
 <a id="problem"></a>
-## 🎯 它解决什么问题
+## 它解决什么问题
 
 | | 原生收藏夹 | 本工具 |
 |:---|:---|:---|
@@ -89,7 +79,7 @@ python -m bili_digest stats --evidence
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
 <a id="install"></a>
-## 📦 安装
+## 安装
 
 ```bash
 pip install -e .                        # 注册 kb / kb-mcp 两个命令
@@ -112,7 +102,7 @@ python -m bili_digest.quality.doctor    # 自检，会告诉你还缺什么
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
 <a id="quickstart"></a>
-## 🚀 快速开始
+## 快速开始
 
 ```bash
 # 1. 建库并导入收藏夹（此时只有标题，还不能按内容搜）
@@ -127,7 +117,7 @@ python -m bili_digest.ingest.batch_refine --batch 20 --max 60
 python -m bili_digest search "你的问题"
 ```
 
-首次搜索会下载嵌入模型（Qwen3-Embedding-0.6B-Q，约 1.1GB，含 ONNX 与分词资源），之后**离线可用**。
+首次搜索会下载嵌入模型（Qwen3-Embedding-0.6B-Q，约 1.1GB，含 ONNX 与分词资源），之后离线可用。
 
 > **`--batch` 是每批条数，`--max` 才是本次总数** —— 不配 `--max` 会一直跑到队列空。
 
@@ -155,8 +145,7 @@ $ kb search "<你的查询词>"
 
 ### 能问什么
 
-不知道能问什么，就不会问。这类库能命中的问法有个共同点：
-**问题里带具体的产品名、专有名词，或明确的对比项。**
+能命中的问法有个共同点：问题里带具体的产品名、专有名词，或明确的对比项。
 
 | 问法的形状 | 例子 |
 |:---|:---|
@@ -166,10 +155,10 @@ $ kb search "<你的查询词>"
 | 具体原理为什么 | 「某技术为什么比另一个快」 |
 | 具体故障怎么修 | 「某环境编译报错怎么解决」 |
 
-> **不给真实例子** —— 那会泄露这个库里有什么。形状对得上就够了。
+> 例子只给形状不给真实条目，那会泄露库里有什么。
 
-反过来，纯抽象问法（「什么是方法论」这种）、人物机构名通常搜不到。**而「原型链」不算**——实测它是八条查询里最相关的一个（top1/top2 都是 JS 原型链的真人讲解）。
-**那不是检索坏了，是收藏里没有系统讲过那个** ——
+反过来，纯抽象问法（「什么是方法论」这种）、人物机构名通常搜不到。「原型链」是例外：实测它是八条查询里最相关的（top1/top2 都是 JS 原型链的讲解）。
+收藏里没有系统讲过，与检索无关 ——
 这类库的素材是「别人讲过什么」，不是「知识本身」。
 
 想要跨条目问题（哪些视频讲过同一个话题、哪个 UP 讲得最全），
@@ -178,7 +167,7 @@ $ kb search "<你的查询词>"
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
 <a id="config"></a>
-## ⚙️ 配置
+## 配置
 
 两项凭据，写进 `.env` 或设为环境变量。
 
@@ -218,7 +207,7 @@ KB_LLM_KEY=<key>
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
 <a id="usage"></a>
-## 🔧 用法
+## 用法
 
 ### 命令总览
 
@@ -309,7 +298,7 @@ python -m bili_digest search "问题" --audience exclude   # 只要内容本身�
 | `summary` / `key_points` / `insights` / `seg_summary` | ✓ | 提炼产出 |
 | `annotation` | ✓ | 人工批注 |
 
-排除清单其实有**两处独立定义**，各管一个索引：
+排除清单有**两处独立定义**，各管一个索引：
 
 ```
 schema/types.py:210      NO_FTS_KINDS = frozenset({"subtitle"})   → 管【进不进 FTS】
@@ -359,7 +348,7 @@ GET https://api.bilibili.com/x/player/wbi/v2?bvid=<BV>&cid=<cid>
   空数组          真没有
 ```
 
-实测（把所有「无字幕」条目逐条重扫一遍）：**约三分之一其实有字幕**，且绝大多数是 `ai-zh`（机器翻译轨）—— 也就是说「没字幕」这个判断本身会假阴性。
+实测（把所有「无字幕」条目逐条重扫一遍）：**约三分之一有字幕**，且绝大多数是 `ai-zh`（机器翻译轨）—— 也就是说「没字幕」这个判断本身会假阴性。
 `subtitle_url` 返回的 `body[]` 每项有 `from` / `to` / `content`，
 正好是 `subtitle_seg` 切段需要的输入 —— 补回来能直接走现有链路。
 
@@ -552,7 +541,10 @@ vault 里还有一个 `_全部标签.md`：MOC 只收「成员 >= 3」的主题�
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
 <a id="how"></a>
-## 🔬 它是怎么工作的
+## 它是怎么工作的
+
+<details>
+<summary>数据流：四种来源 → shelf.db → knowledge.db</summary>
 
 ```
 收藏夹 / 稍后再看 / 合集 / 专栏
@@ -586,12 +578,18 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 | `tools/` | 标定、评估、实验 |
 | `paths.py` | 路径与配置的唯一来源 |
 
+</details>
+
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
 <a id="loop"></a>
-## 🔄 闭环：产出反过来决定抓什么
+## 闭环：产出反过来决定抓什么
 
 大部分工具是单向的：抓 → 提炼 → 存，存下来的不会再说话。这一层是反过来的那半。
+
+
+<details>
+<summary>怎么做到的：question / harvest / clues / selfheal</summary>
 
 ```bash
 kb question --add "我长期想搞清的一个问题"   # 登记长期问题
@@ -612,12 +610,12 @@ block_fts / vec_state / collection_member / lifecycle / community 各多少行�
 `--remote` 取消 B站收藏要三段：`bvid` → `x/web-interface/view` 拿 `aid` →
 `x/v3/fav/resource/deal` 传 `rid=aid` + `del_media_ids=<收藏夹 id>`。
 **`rid` 必须是数字 aid，传 BV 返回 `-400 请求错误`**（看起来像「B站不让操作」，
-其实是参数类型错）。
+是参数类型错）。
 
 登记的问题会影响抓取顺序（`batch_refine --order value` 优先抓与问题相关的那批），
 抓完再自动对照一遍，告诉你这批里有没有在回答你的问题。
 
-`kb clues` 与 `kb harvest` 的区别值得说清：harvest 从**产出**反推（哪些主题块太薄），
+`kb clues` 与 `kb harvest` 的区别：harvest 从**产出**反推（哪些主题块太薄），
 clues 从**内容里提到的 BV 号**反推（评论、简介、字幕里出现的、但你从没收藏的）。
 后者按来源分层——**第 1 层是 UP 自己在简介里引用的**（一部翻唱引的原曲、一期教程引的配套课），
 这类引用天然是单次的，所以判据不能按「被提到几次」算。实测那些「不在库的 BV」里，
@@ -626,10 +624,12 @@ UP 主动引用的、和观众评论里顺口一提的混在一起 —— 混在
 **判断标准是「值得不值得」，不是「完不完整」**：`harvest` 会明确说出哪个缺口不该补 ——
 补齐一个你不关注的薄主题，只是让图谱好看。
 
+</details>
+
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
 <a id="mcp"></a>
-## 🔌 作为 MCP 服务
+## 作为 MCP 服务
 
 `python -m bili_digest.mcp.server` 让 AI 助手直接查这个库，不用你自己复制粘贴。
 
@@ -670,7 +670,7 @@ agent 可以先 `kb_search` 找、`kb_expand` 展开前后文、`kb_item` 取整
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
 <a id="sources"></a>
-## 📊 数据来源
+## 数据来源
 
 四种 B站来源，统一写进 `shelf.db`，再由 `import_collections` 带进知识库：
 
@@ -688,7 +688,7 @@ python -m bili_digest.ingest.import_collections               # 以上四种 →
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
 <a id="license"></a>
-## ⚖️ 许可与隐私
+## 许可与隐私
 
 MIT，见 [LICENSE](./LICENSE)。
 

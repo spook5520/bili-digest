@@ -24,6 +24,12 @@ shelf-state.json
 *.db
 *.db-shm
 *.db-wal
+# 数据库的任何旁支（BROKEN / WIP / 带时间戳的备份都不算 .db 后缀，*.db 规则匹配不到）
+knowledge.db.*
+shelf.db.*
+*.db.BROKEN-*
+*.db.WIP*
+
 knowledge.db.bak-*
 knowledge.db.bak_*
 *.usearch
