@@ -35,15 +35,33 @@ def shelf_ids(con: sqlite3.Connection) -> set:
     return {r[0] for r in con.execute("select bvid from video")}
 
 
-def missing(con: sqlite3.Connection, known: set, limit: int = 0) -> list:
-    """收藏夹里本地库没有的条目，按收藏时间倒序（新的先看）。"""
+def missing(con: sqlite3.Connection, known: set, limit: int = 0, rules: dict | None = None) -> list:
+    """收藏夹里本地库没有的条目，按收藏时间倒序（新的先看）。
+
+    ★ 必须过滤 blocklist（2026-11-25 实测）：
+      `purge --up` 只删本地，不取消 B站收藏。删完之后收藏夹里还在，
+      于是这里判定「本地没有」→ 每一轮都当新增报出来 —— 删过的东西会一直回来。
+      blocklist 是唯一能表达「这条我知道，但我不要」的地方。
+      实测：删掉杀马特benben 的 7 条后，shelf-watch 一轮报了 7 条「收藏夹新增」。
+
+    用 is_blocked 而不是自己比字符串：它已经处理了 video / up / partition /
+    keyword / tag 五类规则，自己写一遍只会漏掉其中几类。
+    """
     rows = con.execute(
-        "select bvid, title, upper, pubtime, duration, fav_time from video order by fav_time desc"
+        "select bvid, title, upper, pubtime, duration, fav_time, upper_mid from video"
+        " order by fav_time desc"
     ).fetchall()
-    out = [
-        {"bvid": b, "title": t or "", "upper": u or "", "pubtime": p, "duration": d, "fav_time": f}
-        for b, t, u, p, d, f in rows if b not in known
-    ]
+    out = []
+    for b, t, u, p, d, f, mid in rows:
+        if b in known:
+            continue
+        if rules:
+            from bili_digest.schema.core_schema import is_blocked
+            hit, _why = is_blocked(rules, item_id=b, author_uid=str(mid or ""))
+            if hit:
+                continue
+        out.append({"bvid": b, "title": t or "", "upper": u or "",
+                    "pubtime": p, "duration": d, "fav_time": f})
     return out[:limit] if limit else out
 
 
@@ -63,7 +81,18 @@ def cmd_new(args) -> int:
     con = bs.connect()
     try:
         known = _kb_ids(paths.HERE / "knowledge.db")
-        found = missing(con, known, args.limit)
+        # 屏蔽规则从 knowledge.db 读（shelf.db 里没有这张表）
+        rules = None
+        try:
+            from bili_digest.schema.core_schema import load_blocklist
+            _kb = sqlite3.connect(str(paths.HERE / "knowledge.db"))
+            try:
+                rules = load_blocklist(_kb)
+            finally:
+                _kb.close()
+        except Exception:
+            rules = None
+        found = missing(con, known, args.limit, rules)
         total = con.execute("select count(*) from video").fetchone()[0]
     finally:
         con.close()

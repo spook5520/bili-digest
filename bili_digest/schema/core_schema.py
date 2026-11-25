@@ -939,8 +939,18 @@ def add_block_rule(con: sqlite3.Connection, kind: str, value: str,
 def load_blocklist(con: sqlite3.Connection) -> dict:
     """载入屏蔽规则，按类型分组；keyword 预编译成正则以便复用"""
     out = {k: [] for k in BLOCK_KINDS}
+    # ★ 用下标取值，不用 r["kind"]。
+    #
+    #   按列名取值要求连接设了 row_factory = sqlite3.Row；裸连接返回 tuple，
+    #   r["kind"] 抛 TypeError。调用方大多自己 sqlite3.connect(...) 后直接传进来，
+    #   于是这个函数【静默炸掉】—— 2026-11-25 实测：屏蔽了 7 条视频，
+    #   shelf_cli 的 missing() 仍报 7 条，因为 load_blocklist 抛异常、
+    #   被上层 except 吞成 rules=None，等于屏蔽库根本没生效。
+    #
+    #   这是同一个形状的第三次：topics.build_vocab（词表永远空）、
+    #   lifecycle 的某处、以及这里。下标不依赖任何连接配置。
     for r in con.execute("SELECT kind,value,label FROM blocklist"):
-        out[r["kind"]].append({"value": r["value"], "label": r["label"]})
+        out[r[0]].append({"value": r[1], "label": r[2]})
     compiled = []
     for e in out["keyword"]:
         try:
