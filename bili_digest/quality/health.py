@@ -455,7 +455,7 @@ def snapshot(full: bool = False) -> dict:
                              WHERE k.scope=j.scope
                                AND k.status IN ('ok','skip') AND k.ts > j.ts)
             """, (_now() - 7 * 86400,)).fetchall()
-        # ★ 按失败类型分型（2026-11-25）。
+        # ★ 分型判据与计数都在 fail_kinds() 里（模块级，单一真源）。
         #
         #   原来只报「N 条近期未修复的失败」——数字对了，但**人看不出该干什么**：
         #   超时该重试、62012 该标失效、登录态失效该人去重新授权，三者混在一个数里。
@@ -465,45 +465,16 @@ def snapshot(full: bool = False) -> dict:
         #     400/401-403/404/409/422 不重试；local-deep-research 的
         #     failure_classifier 也是先标 Temporary、显式升级才转 terminal）。
         #   这里再拆两类，因为「不可重试」里「该标失效」与「代码/输入错了」
-        #   的处置完全不同：
-        #     transient  → 退避后重试（机器可做）
-        #     gone       → 标 skip（机器可做，62012 稿件不可见属于此类）
-        #     env        → 环境/代码问题，重试无用，要人修
-        #     auth       → 登录态失效，必须人去重新授权
+        #   的处置完全不同。
         #
-        #   顺序即优先级：412 既可能是风控限流也可能是登录态过期，
-        #   先判 auth 才不会把「该重新登录」误报成「稍后重试」。
-        _KINDS = (
-            ("auth",      ("hive", "permission denied", "登录态", "unauthorized")),
-            ("gone",      ("62012", "稿件不可见", "已删除", "未能从参数", "识别 bv")),
-            # 关键词必须是【短前缀】：实测 job_log 里的 detail 会被截断，
-            # 有一条存的是 "...python.exe: No module nam"（少了 d），
-            # 用完整短语 "no module named" 匹配不上、会误落进 other。
-            # 判据要迁就已经落盘的数据，而不是要求数据保持完好。
-            ("env",       ("no module nam", "modulenotfound",
-                           "error while finding mod", "syntaxerror")),
-            ("transient", ("超时", "timeout", "412", "429", "503", "502",
-                           "connection", "reset", "precondition")),
-        )
-        cnt = {k: 0 for k, _ in _KINDS}
-        cnt["other"] = 0
-        for _sc, _de in fails:
-            low = (_de or "").lower()
-            for k, kws in _KINDS:
-                if any(w in low for w in kws):
-                    cnt[k] += 1
-                    break
-            else:
-                cnt["other"] += 1
-        n = len(fails)
-        _DO = {
-            "transient": "退避后重试",
-            "gone": "标 skip",
-            "env": "要人修",
-            "auth": "要人重新授权",
-            "other": "需人看一眼",
-        }
-        parts = ["%s %d（%s）" % (k, v, _DO[k]) for k, v in cnt.items() if v]
+        #   分出来的计数既写进 note（给人看），也由 fail_kinds 直接返回
+        #   （给 selfheal 读）—— 后者不再解析这句 note 的文案。
+        cnt = fail_kinds(con)
+        n = cnt["total"]
+        parts = ["%s %d（%s）" % (k, cnt[k], FAIL_DO[k])
+                 for k, _ in FAIL_KINDS if cnt[k]]
+        if cnt["other"]:
+            parts.append("other %d（%s）" % (cnt["other"], FAIL_DO["other"]))
         rows["抓取失败"] = ("OK" if not n else "WARN",
                             "%d 条近期未修复的失败" % n,
                             " · ".join(parts) if parts else "")
@@ -861,6 +832,79 @@ def record(con, rows: dict) -> None:
         con.commit()
     except Exception:
         pass
+
+
+# ── 抓取失败的分类：单一真源（2026-11-25）────────────────────────────
+#
+# ★ 为什么要有这个函数，而不是让 selfheal 去字符串匹配 health 的输出文案：
+#
+#   selfheal 原来靠 `if "gone " in note` 决定要不要加「标 skip」动作。
+#   而 note 是**给人看的散文** —— 文案一改、标点一动、顺序一变，
+#   匹配就失效，且**静默失效**：动作不再被触发，health 照旧 WARN，
+#   没有任何地方会报错。
+#
+#   出处：whyisthisdown.com 那篇「The Log Alerting Trap」说得最直接 ——
+#   「A log line is prose. It depends on mood, spelling, refactors,
+#     localization... Causes silent failures when strings change.」
+#   arXiv 2506.17512 也指出子串搜索对结构化字段脆弱。
+#   而 awesome-agentic-patterns 的「Agent-First Tooling and Logging」给了解法：
+#   输出要能被 agent 解析，而不是被人扫一眼。
+#
+#   所以分型结果既给人看（note），也给机器读（这里）。两处共用一份判据。
+FAIL_KINDS = (
+    # 顺序即优先级：412 既可能是风控限流也可能是登录态过期，
+    # 先判 auth 才不会把「该重新登录」误报成「稍后重试」。
+    ("auth",      ("hive", "permission denied", "登录态", "unauthorized")),
+    ("gone",      ("62012", "稿件不可见", "已删除", "未能从参数", "识别 bv")),
+    # 关键词必须是【短前缀】：实测 job_log 里的 detail 会被截断，
+    # 有一条存的是 "...python.exe: No module nam"（少了 d），
+    # 用完整短语 "no module named" 匹配不上、会误落进 other。
+    # 判据要迁就已经落盘的数据，而不是要求数据保持完好。
+    ("env",       ("no module nam", "modulenotfound",
+                   "error while finding mod", "syntaxerror")),
+    ("transient", ("超时", "timeout", "412", "429", "503", "502",
+                   "connection", "reset", "precondition")),
+)
+
+# 每类该谁动手 —— 人看 note 时直接告诉他要做什么。
+FAIL_DO = {
+    "transient": "退避后重试",
+    "gone": "标 skip",
+    "env": "要人修",
+    "auth": "要人重新授权",
+    "other": "需人看一眼",
+}
+
+
+def fail_kinds(con, window_days: int = 7) -> dict:
+    """近期未修复的抓取失败，按类型计数 —— **机器可读的单一真源**。
+
+    返回形如 {"gone": 2, "env": 1, "transient": 0, "auth": 0, "other": 0,
+              "total": 3}，键齐全（没有该类就是 0，调用方不用判 None）。
+
+    谁该用它：selfheal 决定「要不要加 mark_gone 动作」时读 gone 的计数，
+    而不是去字符串匹配 health 那句 note。
+    """
+    from bili_digest.retrieve.temporal import now_sec
+    fails = con.execute("""
+        SELECT j.detail FROM job_log j
+        WHERE j.status='fail' AND j.ts > ?
+          AND NOT EXISTS(SELECT 1 FROM job_log k
+                         WHERE k.scope=j.scope
+                           AND k.status IN ('ok','skip') AND k.ts > j.ts)
+        """, (now_sec() - window_days * 86400,)).fetchall()
+    cnt = {k: 0 for k, _ in FAIL_KINDS}
+    cnt["other"] = 0
+    for (detail,) in fails:
+        low = (detail or "").lower()
+        for k, kws in FAIL_KINDS:
+            if any(w in low for w in kws):
+                cnt[k] += 1
+                break
+        else:
+            cnt["other"] += 1
+    cnt["total"] = len(fails)
+    return cnt
 
 
 # 判据历史的最小样本数。低于它不给结论 —— 一次观察不构成「从没红过」。

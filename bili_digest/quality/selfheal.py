@@ -210,9 +210,27 @@ def plan(allow_llm: bool = False) -> list:
         #   判据从 health 那行的 note 读（"gone 2（标 skip）"）。没有 gone
         #   就绝不加这个动作 —— 否则每 6 小时跑一次什么都不改，
         #   而 WARN 照旧，等于制造一个永远失败的动作。
-        _ff = st.get("抓取失败", ("", "", ""))
-        _note = _ff[2] if len(_ff) > 2 else ""
-        if "gone " in (_note or ""):
+        # ★ 读结构化计数，不要解析 health 那句 note 的文案（2026-11-25 改）。
+        #
+        #   原来是 `if "gone " in note` —— 而 note 是给人看的散文：
+        #   文案一改、标点一动、顺序一变，判断就失效，而且是**静默失效**
+        #   （动作不再触发，health 照旧 WARN，没有任何地方报错）。
+        #
+        #   出处：whyisthisdown.com「The Log Alerting Trap」——
+        #   "A log line is prose. It depends on mood, spelling, refactors,
+        #    localization... Causes silent failures when strings change."
+        #   正解见 awesome-agentic-patterns 的 Agent-First Logging：
+        #   机器该读结构化字段，散文只留给人。
+        from bili_digest.quality.health import fail_kinds as _fk
+        from bili_digest.schema.core_schema import connect as _conn
+        _c = _conn(DB)
+        try:
+            _kinds = _fk(_c)
+        except Exception:
+            _kinds = {"gone": 0}
+        finally:
+            _c.close()
+        if _kinds.get("gone"):
             add("fetch-fail-gone", "有条目已不存在（重试无用），标 skip 让它退出 WARN",
                 ["bili_digest.quality.mark_gone", "--apply"], "约 2s", True, True)
         else:
