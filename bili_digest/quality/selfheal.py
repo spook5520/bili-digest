@@ -94,8 +94,32 @@ def preflight(argv) -> tuple[bool, str]:
         return True, ""
     try:
         import importlib.util
-        if importlib.util.find_spec(mod) is None:
+        spec = importlib.util.find_spec(mod)
+        if spec is None:
             return False, "模块不存在：%s" % mod
+        # ★ 还要查它【有没有 __main__ 块】（2026-11-25 加）。
+        #
+        #   find_spec 只回答「这个模块存在吗」，不回答「-m 跑它会发生什么」。
+        #   而动作的两种写法里，模块形式是靠 subprocess [PY, "-m"] + args 执行的 ——
+        #   模块存在但没有 `if __name__ == "__main__"` 时，Python 会把它导入一遍
+        #   就正常退出（exit 0、零输出），看起来像成功。
+        #
+        #   实测代价（本会话）：selfheal.py 自己就缺这个块，于是
+        #   `python -m bili_digest.quality.selfheal --dry` 一直是静默空转，
+        #   而我几次把它读成「计划为空 = 没东西要修」。
+        #   lateon.py 更彻底：它连 main() 都没有，压根不是可执行模块。
+        #
+        #   原先只修了「import 路径写错」那一半（见模块顶部注释），
+        #   这一半一直露着 —— 同一族病的第二种形态。
+        origin = getattr(spec, "origin", None)
+        if origin and origin.endswith(".py"):
+            try:
+                with open(origin, "r", encoding="utf-8", errors="replace") as f:
+                    if '__name__ == "__main__"' not in f.read() and \
+                       "__name__ == '__main__'" not in f.read():
+                        return False, "模块没有 __main__ 块，-m 跑它不会做任何事：%s" % mod
+            except OSError:
+                pass          # 读不到源码就放行，别把预检变成新的失败点
     except ModuleNotFoundError:
         return False, "模块不存在：%s" % mod
     except Exception as e:
@@ -152,8 +176,12 @@ def plan(allow_llm: bool = False) -> list:
             ["bili_digest.distill.seg_boundary", "--incremental"],
             "约 1-5 分钟", True, True)
     if st.get("重排缓存", ("",))[0] == "WARN":
+        # ★ 走 CLI 子命令，不要用 ["bili_digest.retrieve.lateon", "--build"]（2026-11-25 改）。
+        #   lateon.py 既没有 main() 也没有 argparse —— 那个模块根本不是可执行的，
+        #   用 -m 调它只会导入一遍就退出（exit 0、零输出）。
+        #   真正的入口是 CLI 的 `bili_digest lateon`（cli/main.py:331 → cmd_lateon）。
         add("lateon", "晚交互重排缓存缺失（可选功能）",
-            ["bili_digest.retrieve.lateon", "--build"], "数分钟", True, False)
+            ["bili_digest", "lateon"], "数分钟", True, False)
 
     # ── 审计后新接的三项（docs-指标消费审计.md）──
     #
@@ -168,8 +196,28 @@ def plan(allow_llm: bool = False) -> list:
         add("coverage", "knowledge 档有条目缺 summary（标记为该读、实际没提炼）",
             None, "需重提炼", False, False)
     if st.get("抓取失败", ("",))[0] == "WARN":
-        add("fetch-fail", "近期有未修复的抓取失败（先看是退避、登录态还是条目已删）",
-            None, "自查", True, False)
+        # ★ 只有 gone 类才自动处理（2026-11-25）。
+        #
+        #   2026-11-02 就定下「status='skip' + detail 写原因也算已处理」，
+        #   想让「62012 稿件不可见」这类永久失败退出 WARN —— 但那条规则一直
+        #   没有执行者，库里 skip 只有 1 条，gone 类照样挂着等人。
+        #
+        #   现在给它一个执行者，但**只碰 gone**：
+        #     gone（条目不存在）→ 重试一万次也一样，标 skip 就闭环
+        #     env（No module named）→ 标 skip 会把真 bug 藏起来，不能碰
+        #     auth（登录态失效）→ 机器标 skip 等于把停摆说成正常，更不能碰
+        #
+        #   判据从 health 那行的 note 读（"gone 2（标 skip）"）。没有 gone
+        #   就绝不加这个动作 —— 否则每 6 小时跑一次什么都不改，
+        #   而 WARN 照旧，等于制造一个永远失败的动作。
+        _ff = st.get("抓取失败", ("", "", ""))
+        _note = _ff[2] if len(_ff) > 2 else ""
+        if "gone " in (_note or ""):
+            add("fetch-fail-gone", "有条目已不存在（重试无用），标 skip 让它退出 WARN",
+                ["bili_digest.quality.mark_gone", "--apply"], "约 2s", True, True)
+        else:
+            add("fetch-fail", "近期有未修复的抓取失败（先看是退避、登录态还是条目已删）",
+                None, "自查", True, False)
     if st.get("索引余量", ("",))[0] == "WARN":
         add("headroom", "向量索引容量余量低于 2%（再扩会撞上 add 极慢且不报错）",
             ["bili_digest", "index", "--rebuild"], "约 20 分钟", True, False)
@@ -508,3 +556,19 @@ def _print_audit(batch: str) -> None:
         for it in items:
             print("    %s  [%s] %s" % (rule, it["level"], it["what"]))
             print("        %s" % it["evidence"])
+
+
+# ★ 必须有这个块（2026-11-25 加）。
+#
+#   此前缺它，于是 `python -m bili_digest.quality.selfheal --dry` 只是把模块
+#   导入一遍就退出：exit 0、stdout 0 字节、stderr 0 字节。
+#   而 selfheal 的动作表里有多条 ["模块路径", "--flag"] 形式的动作
+#   （keywords / lateon / seg_boundary / mark_gone），它们全靠 -m 执行 ——
+#   没有 __main__ 块就等于「preflight 说模块存在、执行时静默什么都不做」。
+#
+#   这正是本模块早就栽过的坑换了张脸：原先的形态是 import 路径写错
+#   （bili_digest.ingest.seg_boundary），当时的结论是「预检要拦在计划阶段」。
+#   但 preflight 只查 find_spec（模块存不存在），查不出「能不能 -m 跑」。
+#   所以两处都补：这里加 __main__，preflight 那边加可执行性检查。
+if __name__ == "__main__":
+    sys.exit(main())
