@@ -437,7 +437,30 @@ def run(batch: int, cooldown: int, max_total: int = 0,
     # 收尾：切段 + 建索引（顺序不能反）
     print("\n  ── 收尾 ──")
     print("  切字幕段…", refine.step_segment())
-    print("  建索引…", refine.step_index())
+    # ★ 索引失败要重试（2026-11-25）。
+    #
+    #   实测：批处理收尾时打印
+    #     {'error': 'OperationalError: database is locked'}
+    #   紧接着整体仍报「✓ 完成」，而下一行自查立刻报出
+    #   「索引库/向量/FTS 三方不一致」—— 它把自己搞坏的东西当成待修项报了出来。
+    #
+    #   SQLite 的写锁是库级的：并发的读（例如同时跑 selfheal --dry，它要跑 16 秒
+    #   的 health，会扫全库字幕指纹）在 checkpoint 时也可能让写者拿不到锁。
+    #   幂等重试是这类「可重试错误」的标准处置 —— 索引本来就是增量且幂等的。
+    _idx = {}
+    for _try in range(3):
+        _idx = refine.step_index()
+        if "error" not in _idx:
+            break
+        if "locked" not in str(_idx.get("error", "")):
+            break                      # 不是锁的问题，重试无用
+        _wait = 2 * (_try + 1)
+        print("      索引被锁，%ds 后重试（%d/3）" % (_wait, _try + 1))
+        time.sleep(_wait)
+    print("  建索引…", _idx)
+    if "error" in _idx:
+        # 静默失败比报错严重：这三个字必须显眼，否则「完成」是假的
+        print("  !! 索引未建成 —— 检索会缺这一批内容，请手动跑 kb index")
     print(f"\n  ✓ 完成。本轮处理 {processed} 条，总用时 {(time.time()-t0)/60:.1f} 分钟")
 
     # ── 自进化：收尾自查 ──
