@@ -447,15 +447,66 @@ def snapshot(full: bool = False) -> dict:
     #   而不是永远报警」的反面。所以 status='skip' + detail 写清原因也算已处理。
     try:
         from bili_digest.retrieve.temporal import now_sec as _now
-        n = _q(con, """
-            SELECT COUNT(*) FROM job_log j
+        # 注意 _q 是 fetchone()[0]（只取一个标量），所以这里必须自己 con.execute。
+        fails = con.execute("""
+            SELECT j.scope, j.detail FROM job_log j
             WHERE j.status='fail' AND j.ts > ?
               AND NOT EXISTS(SELECT 1 FROM job_log k
                              WHERE k.scope=j.scope
                                AND k.status IN ('ok','skip') AND k.ts > j.ts)
-            """, (_now() - 7 * 86400,))
+            """, (_now() - 7 * 86400,)).fetchall()
+        # ★ 按失败类型分型（2026-11-25）。
+        #
+        #   原来只报「N 条近期未修复的失败」——数字对了，但**人看不出该干什么**：
+        #   超时该重试、62012 该标失效、登录态失效该人去重新授权，三者混在一个数里。
+        #
+        #   分类沿用业界一致的 transient / permanent 二分
+        #   （maddhruv/absolute failure-patterns：503/429/超时可重试，
+        #     400/401-403/404/409/422 不重试；local-deep-research 的
+        #     failure_classifier 也是先标 Temporary、显式升级才转 terminal）。
+        #   这里再拆两类，因为「不可重试」里「该标失效」与「代码/输入错了」
+        #   的处置完全不同：
+        #     transient  → 退避后重试（机器可做）
+        #     gone       → 标 skip（机器可做，62012 稿件不可见属于此类）
+        #     env        → 环境/代码问题，重试无用，要人修
+        #     auth       → 登录态失效，必须人去重新授权
+        #
+        #   顺序即优先级：412 既可能是风控限流也可能是登录态过期，
+        #   先判 auth 才不会把「该重新登录」误报成「稍后重试」。
+        _KINDS = (
+            ("auth",      ("hive", "permission denied", "登录态", "unauthorized")),
+            ("gone",      ("62012", "稿件不可见", "已删除", "未能从参数", "识别 bv")),
+            # 关键词必须是【短前缀】：实测 job_log 里的 detail 会被截断，
+            # 有一条存的是 "...python.exe: No module nam"（少了 d），
+            # 用完整短语 "no module named" 匹配不上、会误落进 other。
+            # 判据要迁就已经落盘的数据，而不是要求数据保持完好。
+            ("env",       ("no module nam", "modulenotfound",
+                           "error while finding mod", "syntaxerror")),
+            ("transient", ("超时", "timeout", "412", "429", "503", "502",
+                           "connection", "reset", "precondition")),
+        )
+        cnt = {k: 0 for k, _ in _KINDS}
+        cnt["other"] = 0
+        for _sc, _de in fails:
+            low = (_de or "").lower()
+            for k, kws in _KINDS:
+                if any(w in low for w in kws):
+                    cnt[k] += 1
+                    break
+            else:
+                cnt["other"] += 1
+        n = len(fails)
+        _DO = {
+            "transient": "退避后重试",
+            "gone": "标 skip",
+            "env": "要人修",
+            "auth": "要人重新授权",
+            "other": "需人看一眼",
+        }
+        parts = ["%s %d（%s）" % (k, v, _DO[k]) for k, v in cnt.items() if v]
         rows["抓取失败"] = ("OK" if not n else "WARN",
-                            "%d 条近期未修复的失败" % (n or 0), "")
+                            "%d 条近期未修复的失败" % n,
+                            " · ".join(parts) if parts else "")
     except Exception as e:
         rows["抓取失败"] = ("WARN", "-", str(e)[:50])
 
