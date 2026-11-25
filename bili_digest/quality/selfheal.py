@@ -60,6 +60,49 @@ def _run(args: list, label: str, timeout: int = 900) -> tuple:
     return True, "ok"
 
 
+# ── 动作预检 ──
+#
+# 依据：本轮实测的 seg 路径错误 —— selfheal 计划里显示「(自动) seg · 约 30s」，
+# 看起来随时能修，实际每次执行都是
+#   No module named 'bili_digest.ingest.seg_boundary'
+# 而错误在 execute 里只打一个 ✗ 就过去了，于是「切段完整性」这个 WARN
+# 挂了一个多月没人察觉 —— 不是修不了，是修复命令一次都没成功过。
+#
+# 行业做法一致：arXiv 2610.33959 让 PRECHECK 在每个保留动作之前验证可执行性；
+# distr 的 pre-flight 文档写得更直接 ——「没有预检，部署会静默失败或产生难以
+# 诊断的问题」。所以检查必须发生在【计划阶段】，而不是执行阶段。
+def _action_module(argv) -> str | None:
+    """从动作 argv 中取出要检查的模块名，取不到返回 None。
+
+    项目里动作有两种写法：
+      ["bili_digest", "index"]                       CLI 子命令
+      ["bili_digest.retrieve.keywords", "--build"]   模块
+    只有后者能用 find_spec 检查；前者交给 CLI 自己报错。
+    """
+    for tok in (argv or []):
+        if not tok or tok.startswith("-"):
+            continue
+        if "." in tok and not tok.endswith(".py"):
+            return tok
+    return None
+
+
+def preflight(argv) -> tuple[bool, str]:
+    """毫秒级验证动作的模块是否存在。不起子进程、不碰 DB。"""
+    mod = _action_module(argv)
+    if not mod:
+        return True, ""
+    try:
+        import importlib.util
+        if importlib.util.find_spec(mod) is None:
+            return False, "模块不存在：%s" % mod
+    except ModuleNotFoundError:
+        return False, "模块不存在：%s" % mod
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+    return True, ""
+
+
 def plan(allow_llm: bool = False) -> list:
     """跑 health + flywheel，产出动作列表
 
@@ -71,6 +114,13 @@ def plan(allow_llm: bool = False) -> list:
     acts = []
 
     def add(aid, why, act, cost, reversible, auto) -> None:
+        # 预检：动作跑不通就别显示成「(自动)」——那会让人以为它随时能修好。
+        # 降级为人工而不是丢掉：问题还在，只是这条修不了。
+        ok, err = preflight(act)
+        if not ok:
+            act = list(act) + ["# preflight: " + err]
+            auto = False
+            why = why + "（动作不可用：" + err + "）"
         acts.append({"id": aid, "why": why, "action": act, "cost": cost,
                      "reversible": reversible, "auto": auto})
 
@@ -82,8 +132,12 @@ def plan(allow_llm: bool = False) -> list:
         add("keywords", "关键词基线与实际块数不一致（图会过期）",
             ["bili_digest.retrieve.keywords", "--build"], "约 5s", True, True)
     if st.get("切段完整性", ("",))[0] == "WARN":
+        # 模块在 distill/ 而不是 ingest/ —— 写错路径时 selfheal 只会报
+        # "No module named bili_digest.ingest.seg_boundary"，而计划里仍然显示
+        # 「(自动) seg · 约 30s」，看起来像能修，实际一次都没跑成过。
+        # 同一条命令的正确写法在 ingest_job.py:67，两处必须一致。
         add("seg", "有字幕却没有段落块",
-            ["bili_digest.ingest.seg_boundary"], "约 30s", True, True)
+            ["bili_digest.distill.seg_boundary", "--build"], "约 30s", True, True)
     if st.get("重排缓存", ("",))[0] == "WARN":
         add("lateon", "晚交互重排缓存缺失（可选功能）",
             ["bili_digest.retrieve.lateon", "--build"], "数分钟", True, False)
