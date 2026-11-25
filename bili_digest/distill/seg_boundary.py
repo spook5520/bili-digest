@@ -143,6 +143,23 @@ def _adapt_pause(subs: list[dict], pause: float) -> float:
     return max(pause, med * 1.8)
 
 
+# 每次交给 fastembed 的条数上限。256 是它自身的默认 batch_size，
+# 再大只会让 padding 后的中间张量变大，不提高吞吐。
+EMBED_CHUNK = 256
+
+# ★ 必须限制 ONNX 的线程数（2026-11-25 实测）。
+#
+#   不设 OMP_NUM_THREADS 时 ONNX Runtime 按核心数开线程，而每个线程有
+#   独立的 arena 分配器 —— 实测本机跑到 7.46 GB 峰值，系统 27.7 GB 只剩 2.3 GB，
+#   只能中途 kill，而那时 subtitle_seg 已被删到只剩 18 个（全量模式先删后建）。
+#
+#   限到 4 线程后：内存稳定在 1.67→2.46 GB（缓慢增长），代价是
+#   24s/256 条 → 全量 7398 条约 11.6 分钟；不限线程虽然快但会 OOM。
+#
+#   11.6 分钟 vs 按条目调的 30 分钟，仍是 2.6 倍收益，且内存可预测。
+EMBED_THREADS = int(_os.environ.get("KB_EMBED_THREADS", "4"))
+
+
 def _embed_dedup(texts: list, model):
     """按文本去重再嵌入，然后按原顺序映射回 —— 省的是重复行那部分计算。
 
@@ -157,6 +174,13 @@ def _embed_dedup(texts: list, model):
     （真要省空间得让多个 block_id 共享一个向量 —— 那要动 vec_state，不在本条范围。）
 
     返回 None 表示嵌入失败（调用方按「无向量」降级，行为与原来一致）。
+
+    ★ EMBED_CHUNK：必须分批交给 fastembed（2026-11-25 实测）。
+      一次把 7398 条丢进 model.embed() 会让内部中间张量失控：
+      进程内存从 2.9 GB 涨到 8 GB 且仍在爬，系统 27.7 GB 只剩 2.2 GB 空闲，
+      只能中途 kill —— 而那时 subtitle_seg 已被删到只剩 18 个。
+      按 256 条分块后单块峰值可控，总调用次数 29 次（vs 按条目调的 975 次），
+      仍然保有 30 倍以上的次数收益。
     """
     import numpy as np
     if not texts:
@@ -165,14 +189,21 @@ def _embed_dedup(texts: list, model):
     for t in texts:
         if t not in uniq:
             uniq[t] = len(uniq)
+    def _embed_chunked(seq):
+        """按 EMBED_CHUNK 分批 embed —— 一次喂太多会让 fastembed 的中间张量爆掉"""
+        out = []
+        for i in range(0, len(seq), EMBED_CHUNK):
+            out.extend(model.embed(seq[i:i + EMBED_CHUNK]))
+        return np.array(out, dtype=np.float32)
+
     if len(uniq) == len(texts):
         try:
-            return np.array(list(model.embed(texts)), dtype=np.float32)
+            return _embed_chunked(texts)
         except Exception:
             return None
     try:
         keys = list(uniq.keys())
-        uv = np.array(list(model.embed(keys)), dtype=np.float32)
+        uv = _embed_chunked(keys)
     except Exception:
         return None
     return uv[[uniq[t] for t in texts]]
@@ -381,7 +412,8 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
                            "max_chars": max_chars},
                 "note": "没有需要处理的条目"}
 
-    model = TextEmbedding(model_name=EMBED_MODEL, cache_dir=str(paths.MODELS_DIR))
+    model = TextEmbedding(model_name=EMBED_MODEL, cache_dir=str(paths.MODELS_DIR),
+                          threads=EMBED_THREADS)
 
     # 先把字幕读到内存，再删库 —— 反过来会读到空
     all_subs = {}
@@ -473,6 +505,20 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
     #   而全库字幕本来就有 19.9% 是重复行（见 _embed_dedup 的说明）。
     #
     #   代价是内存：7398 段 × 384 维 × 4 字节 ≈ 11 MB，可接受。
+    # ★★ 全量模式的已知风险（2026-11-25 实测，别再来一次）：
+    #
+    #   all_subs 已经把所有条目的字幕读进内存（207877 行），再叠加这层全局
+    #   向量矩阵，实测进程峰值 7.46 GB，系统 27.7 GB 只剩 2.3 GB —— 被迫 kill，
+    #   而全量模式是【先删后建】，kill 时 subtitle_seg 已从 7398 掉到 18。
+    #   靠 knowledge.db.bak-selfheal-20261125（14:13，seg=7398）才恢复。
+    #
+    #   限 ONNX 线程（EMBED_THREADS=4）在增量模式有效（内存 1.7→2.5 GB），
+    #   但扛不住全量的字幕本体，所以只警告不阻断 —— 真要全量请分批。
+    if len(all_subs) > 200:
+        print("  ! 全量重建 %d 条：字幕与向量会同时驻留内存（实测峰值 7.46 GB）。" % len(all_subs))
+        print("    建议改用 --incremental（只补缺段落的条目），或分批执行。")
+        print("    全量模式【先删后建】，中途失败会让 subtitle_seg 归零 —— 动手前先备份 DB。")
+
     _seg_index = {}          # (uid, page_no) -> (起始下标, 条数)
     _all_texts = []
     for _uid, _subs in all_subs.items():
