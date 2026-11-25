@@ -88,10 +88,37 @@ def poll_once(key: str):
     return code, cred
 
 
+def _env_path() -> Path:
+    """写哪 —— 必须与【读的地方】是同一个文件
+
+    ★ 2026-11-25 修：此前这里写 paths.HERE / ".env"（项目根），
+      而 extract._load_env_file() 的搜索顺序是
+        ~/.config/bili-digest/.env  →  包内  →  _DATA_DIR
+      用户配置目录**优先**（那是为了不让「顺手 cat .env」读到 SESSDATA）。
+
+      后果实测：扫码登录成功、凭据写进了项目根 .env，
+      而 load_credential() 读的是 ~/.config 那份 —— 于是「登录成功却还是旧账号」，
+      两次扫的是不同账号，读到的 mid 一直没变。
+
+      两个 .env 并存时，「写」和「读」必须指向同一个路径，否则扫码永远「只接了一半」。
+    """
+    cfg = Path.home() / ".config" / "bili-digest"
+    if cfg.exists() or not (paths.HERE / ".env").exists():
+        return cfg / ".env"
+    return paths.HERE / ".env"
+
+
 def save_env(cred: dict) -> Path:
-    p = paths.HERE / ".env"
+    p = _env_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
     lines = []
     if p.exists():
+        # 换账号前留一份：两个账号的 SESSDATA 都还有效，覆盖掉就只能重扫
+        b = p.with_suffix(".env.bak")
+        try:
+            b.write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
+        except OSError:
+            pass
         lines = [l for l in p.read_text(encoding="utf-8").splitlines()
                  if not l.startswith("KB_BILI_")]
     lines.append(f"KB_BILI_SESSDATA={cred['SESSDATA']}")
