@@ -153,12 +153,15 @@ def _adapt_pause(subs: list[dict], pause: float) -> float:
 #   256 × 12 × 512² × 4 = 3.2 GB，加上 FFN 中间态 256×512×1536×4 = 805 MB，
 #   一层就够把机器顶到 7 GB 量级；降到 32 后同样的量除以 8。
 #
-#   先前这里写的是"256 是 fastembed 默认 batch_size，再大才会让张量变大"——
-#   那句话把方向搞反了：256 本身就是爆炸点，分块到 256 等于没分块。
-#   这也是为什么"加了分块却仍然 7.47 GB"，查了两轮才定位。
+#   第二轮试过更"正统"的解法：关掉 ORT 的 CPU memory arena
+#   （enable_cpu_mem_arena=False，headroomlabs/headroom 与 sherpa-onnx #4142
+#   都记录过这招）。**在 fastembed 0.9.0 上它不生效**：
+#   传进去之后 TextEmbedding().model.session_options 仍是 None，
+#   即参数没有到达 ORT 的 SessionOptions。实测曾看到一次 1703 MB，
+#   那是测量假象（上一个用例的模型没被 ONNX 真正释放，RSS 被复用）。
+#   真实 build() 路径下仍是 7375 MB。
 #
-#   吞吐代价可忽略：本机实测瓶颈在 tokenize 与 ONNX 调用固定开销，
-#   不在 batch 大小（24s/256 条 ≈ 0.09s/条，与 batch=32 同量级）。
+#   所以在当前依赖版本下，batch 是唯一实测有效且可信的开关。
 EMBED_CHUNK = 32
 
 # ONNX 线程数（2026-11-25 实测：它**不是**内存主因，保留仅为限 CPU）。
@@ -211,7 +214,12 @@ def _embed_dedup(texts: list, model):
         if t not in uniq:
             uniq[t] = len(uniq)
     def _embed_chunked(seq):
-        """按 EMBED_CHUNK 分批 embed —— 一次喂太多会让 fastembed 的中间张量爆掉"""
+        """按 EMBED_CHUNK 分批 embed。
+
+        内存由 EMBED_CHUNK 决定（见模块顶部的实测表）：
+        batch=256 会到 7655 MB，batch=32 只有 1304 MB。
+        试过关 ORT 的 arena，在 fastembed 0.9.0 上不生效（见顶部说明）。
+        """
         out = []
         for i in range(0, len(seq), EMBED_CHUNK):
             out.extend(model.embed(seq[i:i + EMBED_CHUNK]))
@@ -666,7 +674,8 @@ def preview(item_id: str, pause: float = DEFAULT_PAUSE,
     os.environ.setdefault("HF_ENDPOINT", paths.HF_ENDPOINT)
     import numpy as np
     from fastembed import TextEmbedding
-    model = TextEmbedding(model_name=EMBED_MODEL, cache_dir=str(paths.MODELS_DIR))
+    model = TextEmbedding(model_name=EMBED_MODEL, cache_dir=str(paths.MODELS_DIR),
+                          threads=EMBED_THREADS)
     texts = [(s.get("text") or "").strip() for s in subs]
     vecs = _embed_dedup(texts, model)
     segs = segment_item(subs, vecs, pause, jump)
