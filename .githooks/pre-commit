@@ -37,11 +37,20 @@ if ! PYTHONIOENCODING=utf-8 "$PY" -m bili_digest.quality.invariants --quiet; the
     exit 1
 fi
 
-echo "  [2/2] 行为测试…"
+echo "  [2/3] tests/ 目录…"
 if ! PYTHONIOENCODING=utf-8 "$PY" -m unittest discover -s tests -q 2>&1 | tail -3; then
     echo ""
     echo "  X 行为测试失败，提交已中止。"
     echo "    看详情：python -m unittest discover -s tests -v"
+    exit 1
+fi
+
+# 根目录这两个此前被 .gitignore 排除，从未被任何检查覆盖（2026-11-25 入库）。
+# discover -s tests 扫不到根目录，所以显式列出 —— 它们加起来 30 个用例、耗时 74ms。
+echo "  [3/3] 根目录两个遗留测试…"
+if ! PYTHONIOENCODING=utf-8 "$PY" -m unittest test_strip_locators test_inbox_commands -q 2>&1 | tail -3; then
+    echo ""
+    echo "  X 根目录测试失败，提交已中止。"
     exit 1
 fi
 

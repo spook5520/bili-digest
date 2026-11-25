@@ -191,11 +191,20 @@ _vault/.obsidian/
 # 开发分析文档（不入库、不上传）
 _dev-docs/
 
-# 本机专属：依赖本地装的 superagent（bili-inbox.cmd 调它），不发布
-bili_digest/ingest/inbox_cli.py
-
-test_strip_locators.py
-test_inbox_commands.py
+# ★ inbox_cli.py 与它的测试不再排除（2026-11-25）。
+#
+#   原注释理由是「本机专属：依赖本地装的 superagent（bili-inbox.cmd 调它），不发布」。
+#   「不发布」这个目标没问题，但用 gitignore 实现它是错的：
+#
+#     · 它是 bilibili source 的入口模块，也是唯一对外通道（私信收发+图片）的实现。
+#       不在库里就意味着没有历史 —— 实测：我给分享卡片加 record_share 时，
+#       改了 3 处，git status 完全看不到它，diff 也无从谈起。
+#     · 它的兄弟 bili_inbox.py（真正的逻辑）是在库的，只把 CLI 包装层排除，没有道理。
+#     · test_inbox_commands.py 那 23 个用例同样被排除，于是这条最关键的链路
+#       既没有源文件历史，也没有测试守着。
+#
+#   要"不发布"，该在打包/发布配置里排除，而不是把源文件藏起来不让 git 看见。
+#   子模块被 superagent 调用这件事影响的是【部署方式】，不是【是否版本管理】。
 
 # Rust 加速内核：编译产物按本机 Python ABI 生成，不入库
 bili_digest/kb_native*.pyd
