@@ -1,0 +1,49 @@
+#!/bin/sh
+# 提交前检查 —— 让「约定」在提交时真的执行，而不是靠记得手动跑。
+#
+# 为什么放 .githooks/ 而不是 .git/hooks/：
+#   .git/hooks/ 不进版本库，clone 下来是空的（只有 .sample），
+#   所以那里的钩子只能在本机生效，换机器就没了。
+#   用 core.hooksPath 指向仓库内的目录，钩子本身也被版本管理。
+#   出处：safeguard.sh「Share Git hooks with your team using core.hooksPath」。
+#
+# 为什么是 #!/bin/sh：这是 Git for Windows（MSYS2）能直接执行的写法。
+#   StackOverflow 上那条提醒很实在 —— 在 Windows 上写 pre-commit.sh
+#   而不告诉系统用什么解释器，是不会跑的。sh 是 msys 自带的。
+#
+# 两项都必须秒级。hook 一旦让人等，人就会用 --no-verify 绕过，
+# 那这个钩子就成了摆设 —— 比没有更糟，因为它给人一种「有检查」的错觉。
+
+set -e
+cd "$(dirname "$0")/.." || exit 1
+
+# Python 用绝对路径：hook 运行时的 PATH 未必与登录 shell 一致。
+PY="$KB_PYTHON"
+if [ -z "$PY" ]; then
+    PY="C:/Users/spook/AppData/Local/Programs/Python/Python312/python.exe"
+fi
+
+if [ ! -x "$PY" ]; then
+    echo "  [skip] 找不到 Python（KB_PYTHON 未设置），跳过提交前检查"
+    exit 0
+fi
+
+echo "  [1/2] 不变量检查…"
+if ! PYTHONIOENCODING=utf-8 "$PY" -m bili_digest.quality.invariants --quiet; then
+    echo ""
+    echo "  X 不变量违规，提交已中止。"
+    echo "    看详情：python -m bili_digest.quality.invariants"
+    echo "    确需跳过：git commit --no-verify（先确认不是真问题）"
+    exit 1
+fi
+
+echo "  [2/2] 行为测试…"
+if ! PYTHONIOENCODING=utf-8 "$PY" -m unittest discover -s tests -q 2>&1 | tail -3; then
+    echo ""
+    echo "  X 行为测试失败，提交已中止。"
+    echo "    看详情：python -m unittest discover -s tests -v"
+    exit 1
+fi
+
+echo "  OK 提交前检查通过"
+exit 0
