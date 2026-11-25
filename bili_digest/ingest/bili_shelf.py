@@ -556,12 +556,25 @@ def list_toview(cred: dict, throttle: "Throttle | None" = None) -> list[dict]:
 
 def sync_toview(cred: dict, con: sqlite3.Connection,
                 throttle: "Throttle | None" = None) -> int:
-    """把「稍后再看」同步进 shelf.db（folder_id = -1）"""
+    """把「稍后再看」同步进 shelf.db（folder_id = -1）
+
+    ★ 多账号共用同一个 -1（2026-11-25 定：因为两个号是同一个人，内容同源，
+      不按账号拆 folder —— 拆了要改 schema，而换来的「哪条是哪个号收的」
+      对检索没有行动价值）。
+
+      但「共用」带来一个真 bug：原 upsert 用
+        media_count = excluded.media_count
+      于是第二个账号同步时，把第一个账号的计数**覆盖**成自己的——
+      实测：账号 B 4 条先写、账号 A 333 条后写，folder.media_count 变成 333，
+      而 membership 里实际有 337 条。两个数不一致，且没人会去核。
+
+      改成同步【之后】按 membership 实际行数回写 —— 那才是这个字段的定义。
+    """
     items = list_toview(cred, throttle)
     con.execute(
         "INSERT INTO folder(id,title,media_count,attr,fav_time,synced_at) "
         "VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-        "media_count=excluded.media_count, synced_at=excluded.synced_at",
+        "synced_at=excluded.synced_at",
         (TOVIEW_FOLDER_ID, "稍后再看", len(items), 0, 0, 0))
     n = 0
     for v in items:
@@ -578,11 +591,19 @@ def sync_toview(cred: dict, con: sqlite3.Connection,
             "fav_time,pubtime,duration,play,type) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (bv, v.get("title"), v.get("desc") or "",
              str(owner.get("mid") or ""), owner.get("name") or "",
+             # ↑ 注意：这是【UP 主】的 mid，不是收藏者。收藏者身份见下方 account 说明。
              add_at, v.get("ctime") or 0, v.get("duration") or 0,
              (v.get("stat") or {}).get("view") or 0, 2))
         con.execute("INSERT OR REPLACE INTO membership(folder_id,bvid,fav_time) "
                     "VALUES(?,?,?)", (TOVIEW_FOLDER_ID, bv, add_at))
         n += 1
+    # 同步后按 membership 实际行数回写 media_count：
+    # 两个账号共用一个 -1 时，各自的 len(items) 都不是这个夹的真实规模，
+    # 而 membership 行数是（同一条被两个号都收的，只存一行）。
+    total = con.execute("SELECT COUNT(*) FROM membership WHERE folder_id=?",
+                        (TOVIEW_FOLDER_ID,)).fetchone()[0]
+    con.execute("UPDATE folder SET media_count=? WHERE id=?",
+                (total, TOVIEW_FOLDER_ID))
     con.commit()
     return n
 
