@@ -69,7 +69,23 @@ def mark(con: sqlite3.Connection, apply: bool = False) -> dict:
 
 
 def main() -> int:
-    apply = "--apply" in sys.argv
+    # ★ 用 argparse 而不是 '"--apply" in sys.argv'（2026-11-25 改）。
+    #
+    #   原来是裸的字符串包含判断，于是：
+    #     · --help 不被识别，直接执行干跑（实测就是这个行为）
+    #     · 任何拼错的参数（--aply / --Apply）都被静默忽略，
+    #       程序照常干跑并打印「待标记 N 条」，看起来像成功
+    #
+    #   这正是本项目反复出现的同一族病：**静默通过、看起来在工作**。
+    #   selfheal 的动作表里它是 auto=True 的——一旦参数名漂移，
+    #   自动循环会每 6 小时"成功"地什么都不做，而 WARN 一直挂着。
+    import argparse
+    ap = argparse.ArgumentParser(
+        description="把「确实没了」的抓取失败标成 skip，让它可以退出 WARN")
+    ap.add_argument("--apply", action="store_true",
+                    help="真的写入 skip（默认干跑，只报告）")
+    a = ap.parse_args()
+    apply = a.apply
     con = sqlite3.connect(str(DB), timeout=30)
     try:
         res = mark(con, apply=apply)
