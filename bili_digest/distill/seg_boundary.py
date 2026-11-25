@@ -435,8 +435,21 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
         #     seg 被删且重建不出来。实测把 Frida 那批（70/27/42/60 段）全删光了。
         #
         #   正确做法：和 uids 分支一样，只删「本次能重建的那些条目」。
+        #
+        # ★★ 但仍删多了（2026-11-25 修）：上面那行原来是
+        #   kind IN ('subtitle_seg','subtitle') —— 连【事实层】一起删。
+        #   实测后果：subtitle 207,877 → 0、subtitle_seg 7,398 → 7、
+        #   全块 449,841 → 234,573，而退出码 0、输出只说「完成」。
+        #   第二次跑又被 417 行「一条 subtitle 都没有」的保护拒绝 ——
+        #   那个保护看着在防问题，实际在防【它自己刚删掉】的数据。
+        #
+        #   按 append-only fact + rebuildable view：
+        #     subtitle      事实（B站返回的字幕行）—— 删了只能重抓
+        #     subtitle_seg  视图（从事实切出的段）  —— 删了能重建
+        #   重建视图时删事实，等于每次重建都把上游砸掉。
+        #   drop_lines=True 仍可显式删（走下面那个 elif），但默认不删。
         for uid in all_subs:
-            _delete_blocks(con, "item_uid=? AND kind IN ('subtitle_seg','subtitle')", (uid,))
+            _delete_blocks(con, "item_uid=? AND kind='subtitle_seg'", (uid,))
         con.commit()
     elif drop_lines:
         # 增量模式：只删这些条目的原始字幕行（替代原则）
