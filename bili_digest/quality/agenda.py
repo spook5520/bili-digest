@@ -187,11 +187,17 @@ def suggest_from_log(con, min_times: int = 3, limit: int = 10) -> list:
     判据 min_times=3：问一次可能是偶然（比如我测试时连敲的「检索」18 次），
     问三次以上才说明是持续关注。
     """
+    # ★ 按归一化键分组（2026-11-25）。原来 GROUP BY question 是精确匹配，
+    #   同一件事的几种写法各占一行：实测 frida hook(23) 与 Frida hook(16)
+    #   分列两行，合计 39 次的同一件事看起来像两件。
+    #   只归一化大小写与空白，不做词集包含合并 —— 后者会把「Frida」吞进
+    #   「Frida hook 怎么用」，而这两者可能真是不同的追问。
+    _KEY = "LOWER(TRIM(REPLACE(REPLACE(question, '　', ' '), '  ', ' ')))"
     try:
         rows = con.execute(
-            "SELECT question, COUNT(*) c FROM query_log "
+            "SELECT MIN(question) AS q, COUNT(*) c FROM query_log "
             "WHERE question IS NOT NULL AND LENGTH(TRIM(question)) >= 2 "
-            "GROUP BY question HAVING c >= ? ORDER BY c DESC LIMIT ?",
+            "GROUP BY " + _KEY + " HAVING c >= ? ORDER BY c DESC LIMIT ?",
             (min_times, limit)).fetchall()
     except Exception:
         return []
@@ -202,12 +208,21 @@ def suggest_from_log(con, min_times: int = 3, limit: int = 10) -> list:
     except Exception:
         pass
 
-    # 滤掉「纯泛词的查询」—— 实测日志里「检索」出现 18 次，全是我自己测试时
-    # 连敲的，没有任何信息量。判据：去掉泛词后一个实词都不剩的，不算问题。
+    # 只滤掉【纯停用词】的查询，不套 match_content 的泛词门槛（2026-11-25 修）。
+    #
+    #   原来这里调 _content_tokens()，而它的判据是「不在 _STOP 且 df <= 100」——
+    #   那是为「判断两条内容是否相关」设计的：df 高的词让任何两条都相关，必须滤掉。
+    #   但用来判「这句话有没有信息量」就过头了：
+    #     安卓逆向 hook  ->  (空)    被滤掉
+    #   而它是 query_log 里问得最多的一条（35 次）。「安卓」「逆向」「hook」单独看
+    #   都是高频词，可组合起来正是这个人最真实的关注点 —— 滤掉它等于把这个函数
+    #   存在的理由滤掉了。
+    #
+    #   现在只挡 _STOP（「的」「怎么」「什么」这类）。像「检索」这种测试噪音会
+    #   露出来（18 次），但那是人可以一眼看穿的，比机器猜「哪个是噪音」可靠。
     out = []
     for q, c in rows:
-        core = _content_tokens(con, q)
-        if not core:
+        if not {w for w in _tokens(q) if w not in set(_STOP)}:
             continue
         out.append({"q": q, "n": c, "in_pool": q in existing})
     return out
