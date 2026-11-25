@@ -371,7 +371,27 @@ def request_json(url: str, cred: dict, method: str = "GET", data: dict | None = 
 
 # ─────────────────────── 本地库 ───────────────────────
 def connect() -> sqlite3.Connection:
-    con = sqlite3.connect(DB_PATH)
+    # ★ timeout + WAL（2026-11-25 修）。
+    #
+    #   实测：superagent 的 shelf-watch 跑 --sync 时抛
+    #     sqlite3.OperationalError: database is locked
+    #   而同一个命令手动跑却是成功的。区别是当时还有别的 python 进程
+    #   （MCP server、一个残留的 unittest）在同一个 shelf.db 上活动。
+    #
+    #   根因：sqlite3.connect 默认 timeout=5.0 秒，同时默认 journal 模式是
+    #   delete —— 写会阻塞所有读，读也会阻塞写。5 秒不够就直接抛。
+    #
+    #   WAL 正是这个场景的解：一写多读不互相阻塞，写入者只在【写入瞬间】
+    #   加排他锁。shelf.db 的访问模式就是「一个同步任务写、读几乎随时发生」，
+    #   用 delete 模式等于每次写都把所有人挡在门外。
+    #
+    #   timeout 提到 30 秒是第二道保险：WAL 下写冲突已经少很多，
+    #   但两个同步任务撞在一起仍要排队。
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+        pass          # 别的连接正在写时切不了模式，但下次会成功，不阻塞本次
     con.executescript("""
         CREATE TABLE IF NOT EXISTS folder (
             id          INTEGER PRIMARY KEY,
