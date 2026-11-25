@@ -202,7 +202,8 @@ EMBED_CHUNK = 128
 #   ★ 必须显式设（2026-11-25 查到）：该模型的 tokenizer 默认
 #   truncation.max_length = 32768，等于不截断；padding 是 pad 到批内最长。
 #   两者叠加，一条 234 字的字幕就能让整批按 234+ token 跑。
-EMBED_MAX_TOKENS = int(_os.environ.get("KB_EMBED_MAX_TOKENS", "64"))
+# ★ 单一真源在 paths.py（retrieve 侧建索引也用它），这里只做别名。
+from bili_digest.paths import EMBED_MAX_TOKENS  # noqa: E402
 
 # ONNX 线程数（2026-11-25 实测：它**不是**内存主因，保留仅为限 CPU）。
 #

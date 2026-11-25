@@ -87,6 +87,21 @@ DIGEST_DIR = DATA_DIR / "bili-digest-out"   # 单视频采集输出
 # 0.237s/条 × 当前 235,419 条）。旧模型索引基线不能复用，必须 --rebuild。
 EMBED_MODEL = os.environ.get("KB_EMBED_MODEL") or "Qwen/Qwen3-Embedding-0.6B-Q"
 EMBED_DIM = int(os.environ.get("KB_EMBED_DIM") or 1024)
+
+# ★ 嵌入截断上限（token）—— 单一真源，distill 与 retrieve 两侧共用。
+#
+#   为什么必须显式设（2026-11-25 实测）：Qwen3-Embedding 的 tokenizer
+#   默认 truncation.max_length = 32768，等于不截断；而本项目文本块长度
+#   中位数只有十几到几十字符，长尾能到几百。fastembed 又按批内最长 pad，
+#   attention 是 O(seq²) —— 一条长文本就能把整批拖慢十几倍。
+#
+#   实测（500 条真实字幕，chunk=128, threads=8）：
+#     不截断 104.3s / 4260 MB  →  截断 64  46.3s / 2404 MB
+#   建 24 万条索引时，这个差距是「20 分钟」与「6 小时」的区别。
+#
+#   64 的依据：字幕行字符长度 min=2 / 中位=12 / max=234，
+#   截断到 64 对绝大多数行零损失，而 seg 判定只看相邻句是否同段，前 64 token 足够。
+EMBED_MAX_TOKENS = int(os.environ.get("KB_EMBED_MAX_TOKENS") or 64)
 MODELS_DIR = DATA_DIR / "models"
 
 # ── 晚交互重排缓存（可选功能，默认不启用）──

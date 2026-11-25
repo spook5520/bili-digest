@@ -55,7 +55,7 @@ from bili_digest.schema.core_schema import (KIND_COMMENT, KIND_DANMAKU, KIND_MET
                          connect, now_sec)
 # 无信息块的判据定义在 core_schema（FTS 写入、检查工具都要用同一口径）
 from bili_digest.schema.core_schema import MIN_INFO_CHARS, info_len  # noqa: E402
-from bili_digest.paths import EMBED_MODEL, EMBED_DIM
+from bili_digest.paths import EMBED_MODEL, EMBED_DIM, EMBED_MAX_TOKENS
 
 # 权重的唯一来源是同目录的 weights.toml —— 本文件只读不算。
 # 缺键会抛 ConfigError，不静默回退到代码里的默认值（沉默的默认值是隐藏的第二来源）。
@@ -467,6 +467,21 @@ def deps(need_embed: bool = True):
         from bili_digest import paths as _p
         _cache["model"] = TextEmbedding(model_name=EMBED_MODEL,
                                         cache_dir=str(_p.MODELS_DIR))
+        # ★ 收紧截断上限（2026-11-25 实测，与 distill/seg_boundary 同一处发现）：
+        #   该 tokenizer 的 truncation.max_length 默认 32768，等于不截断；
+        #   而本项目所有文本块的长度中位数只有十几到几十字符，长尾却能到几百。
+        #   fastembed 按批内最长 pad，attention 又是 O(seq²)，
+        #   于是一条长文本就能把整批拖慢十几倍。
+        #
+        #   实测（500 条真实字幕，chunk=128, threads=8）：
+        #     不截断 104.3s → 截断 64 → 46.3s，且内存 4260 → 2404 MB。
+        #   建索引 24 万条时这个差距从"20 分钟"变成"6 小时"，所以必须设。
+        try:
+            _tk = getattr(_cache["model"].model, "tokenizer", None)
+            if _tk is not None:
+                _tk.enable_truncation(max_length=EMBED_MAX_TOKENS)
+        except Exception:
+            pass
     except ImportError as e:
         raise SystemExit(
             f"缺少嵌入依赖（{e}）。安装：\n"
