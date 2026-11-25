@@ -829,7 +829,7 @@ def sync_seasons(cred: dict, con: sqlite3.Connection, mids: list[str],
     一个合集动辄一两百个视频（实测有 190/218 的），所以这是【批量来源】——
     比逐个抓省得多。max_per_season>0 时每个合集只取前 N 条（试跑用）。
     """
-    stat = {"seasons": 0, "videos": 0}
+    stat = {"seasons": 0, "videos": 0, "gaps": []}
     for mid in mids:
         for s in list_up_seasons(cred, mid, throttle):
             meta = s.get("meta") or {}
@@ -846,9 +846,26 @@ def sync_seasons(cred: dict, con: sqlite3.Connection, mids: list[str],
                 (fid, meta.get("name") or str(sid), total, 0, 0, 0))
             stat["seasons"] += 1
             page, got = 1, 0
+            gaps = []
             while True:
-                arch = list_season_archives(cred, mid, sid, page,
-                                            throttle=throttle)
+                # ★ 单个合集失败不许把整个同步带崩（2026-11-25 修）。
+                #
+                #   list_season_archives 在「请求被拒」（如 code=-404）时抛
+                #   RuntimeError，而它的报错原文自己写着契约：
+                #     「不是「没有更多数据」，是请求被拒。
+                #       上游应保留已有结果并记录缺口。」
+                #   —— 但它抛了，而这里没接，于是【一个合集的 404 让整次
+                #   --sync 崩掉】，连后面的 sync_up_articles 都跑不到。
+                #   实测：合集 5190162 第一页 -404，7 个合集已抓到的
+                #   108 条因此都没有落盘。
+                #
+                #   正确做法就是它自己说的：保留已抓的、记下缺口、继续下一个。
+                try:
+                    arch = list_season_archives(cred, mid, sid, page,
+                                                throttle=throttle)
+                except Exception as e:
+                    gaps.append((sid, page, str(e)[:120]))
+                    break
                 if not arch:
                     break
                 for a in arch:
@@ -873,6 +890,8 @@ def sync_seasons(cred: dict, con: sqlite3.Connection, mids: list[str],
                 if max_per_season and got >= max_per_season:
                     break
                 page += 1
+            if gaps:
+                stat["gaps"].extend(gaps)
             # ★ 对账（2026-11-06 TAOCP 审计）：`total` 是接口自己报的条数，
             #   而 `got` 是我们真拿到的。**两者不等就是丢了** —— 而在此之前
             #   没有任何地方比过它们。
