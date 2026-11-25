@@ -187,7 +187,7 @@ def run_command(text):
     if cmd == "h":
         # highlights 要一个条目或块标识，没有默认值。
         if not arg:
-            return "用法：/h 视频号（例如 /h BV1xx411c7mD）"
+            return "用法：/h 视频号（例如 /h BVxxxxxxxxxx）"
         return "%s：\n%s" % (label, _kb("highlights", arg)[:REPLY_LIMIT])
     if cmd == "k":
         # trends 没有裸调用：--hot N 按数量，--first 词 按首发。

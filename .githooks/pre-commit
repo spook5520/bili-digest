@@ -20,7 +20,8 @@ cd "$(dirname "$0")/.." || exit 1
 # Python 用绝对路径：hook 运行时的 PATH 未必与登录 shell 一致。
 PY="$KB_PYTHON"
 if [ -z "$PY" ]; then
-    PY="C:/Users/spook/AppData/Local/Programs/Python/Python312/python.exe"
+    # 不写死用户名：用 LOCALAPPDATA，换机器 / 换账户仍然成立
+    PY="${LOCALAPPDATA:-$HOME/AppData/Local}/Programs/Python/Python312/python.exe"
 fi
 
 if [ ! -x "$PY" ]; then

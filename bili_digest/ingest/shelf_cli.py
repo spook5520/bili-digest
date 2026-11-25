@@ -42,7 +42,7 @@ def missing(con: sqlite3.Connection, known: set, limit: int = 0, rules: dict | N
       `purge --up` 只删本地，不取消 B站收藏。删完之后收藏夹里还在，
       于是这里判定「本地没有」→ 每一轮都当新增报出来 —— 删过的东西会一直回来。
       blocklist 是唯一能表达「这条我知道，但我不要」的地方。
-      实测：删掉杀马特benben 的 7 条后，shelf-watch 一轮报了 7 条「收藏夹新增」。
+      实测：删掉某个 UP 的 7 条后，shelf-watch 一轮报了 7 条「收藏夹新增」。
 
     用 is_blocked 而不是自己比字符串：它已经处理了 video / up / partition /
     keyword / tag 五类规则，自己写一遍只会漏掉其中几类。
@@ -105,7 +105,7 @@ def _triage(kb_path) -> dict:
         #   第一版报的是 cache 里 score 最低的 5 条，标题叫 cache_lowest ——
         #   但实测 cache 的分数区间是 0.1716..0.4283，DISCARD_THRESHOLD 是 0.18，
         #   也就是说那 5 条【全都高于阈值、本来就不该丢】。
-        #   其中最低的一条是「Python+Frida 雷电模拟器环境安装配置」（0.203）——
+        #   其中最低的一条是一条技术教程（0.203）——
         #   那是用户真在学的方向。
         #
         #   把「最低分」当「可清理」报出去，等于制造「有东西该删」的假象，

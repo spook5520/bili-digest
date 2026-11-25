@@ -252,11 +252,11 @@ class SearchParsing(unittest.TestCase):
 
     def test_parses_numbered_items(self):
         text = ("  混合检索 命中 2 条（top-k=2）\n"
-                "  [1] [观众评论 1 inuink] 前半句 · BV1TAtwzTE1S\n"
-                "  [2] [AI 洞察] 另一句 · BV186abzhEYy")
+                "  [1] [观众评论 1 inuink] 前半句 · BVxxxxxxxxxx\n"
+                "  [2] [AI 洞察] 另一句 · BVxxxxxxxxxx")
         items = inbox_cli.parse_search(text)
         self.assertEqual([i["n"] for i in items], [1, 2])
-        self.assertEqual(items[0]["bv"], "BV1TAtwzTE1S")
+        self.assertEqual(items[0]["bv"], "BVxxxxxxxxxx")
         self.assertEqual(items[1]["tag"], "AI 洞察")
 
     def test_continuation_line_joins_previous(self):
@@ -267,7 +267,7 @@ class SearchParsing(unittest.TestCase):
 
     def test_emoji_in_tag_is_stripped(self):
         # 👍 在没有 emoji 字形的字体里渲成方框。
-        text = "  [1] [观众评论 👍3 某人] 正文 · BV1TAtwzTE1S"
+        text = "  [1] [观众评论 👍3 某人] 正文 · BVxxxxxxxxxx"
         self.assertNotIn("👍", inbox_cli.parse_search(text)[0]["tag"])
 
 
