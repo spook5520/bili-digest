@@ -65,6 +65,68 @@ def missing(con: sqlite3.Connection, known: set, limit: int = 0, rules: dict | N
     return out[:limit] if limit else out
 
 
+def _triage(kb_path) -> dict:
+    """分级结果 —— 回答「哪些该提炼、哪些该扔」，而不是只对账。
+
+    ★ 为什么这个函数存在（2026-11-25）：
+      shelf-watch 此前的报告是「收藏夹与库一致（收藏夹 2244 条，库 2368 条）」。
+      数字没错，但**对 superagent 毫无用处** —— 它不知道哪条该动。
+      而 lifecycle 早就在算分级（KEEP_THRESHOLD=0.55 / DISCARD_THRESHOLD=0.18、
+      迟滞、成本不对称、冗余替代），结论一直躺在 lifecycle 表里没人读。
+
+      对照 MoonDigest 的定位：「收藏了却没看的视频，用 AI 帮你读完、整理好，
+      **挑出真正要看的**」。挑拣才是价值，对账不是。
+
+    返回三件事，每件都对得上一个可执行动作：
+      need_distill  knowledge 档但没有 summary → 该跑 derive
+      cache_lowest  分数最低的 cache 条目       → 该考虑清掉
+      tiers         各档条数                    → 全景
+    """
+    con = sqlite3.connect(str(kb_path), timeout=20)
+    try:
+        tiers = {r[0]: r[1] for r in
+                 con.execute("SELECT tier, COUNT(*) FROM lifecycle GROUP BY tier")}
+        # knowledge 档却没有 summary 的 —— 这是「标为该读、实际没提炼」
+        need = con.execute("""
+            SELECT COUNT(*) FROM lifecycle l
+            WHERE l.tier='knowledge'
+              AND NOT EXISTS(SELECT 1 FROM derived d
+                             WHERE d.item_uid=l.item_uid AND d.kind='summary')
+            """).fetchone()[0]
+        # cache 里分数最低的几条 —— 只是候选，不是删除指令。
+        #
+        # ★ 必须排除 canary: —— 金丝雀探针是 health 用来验「请求成功但结果空」
+        #   的那条假条目（lifecycle 里 score=0.172、tier=cache）。它天然是
+        #   最低分，会稳定排在第一位。若有人照这份清单清 cache，
+        #   第一个被删的就是它，而删掉之后 health 的金丝雀检查会静默失效
+        #   —— 那是「体检仪器把自己删了」。
+        # ★ 只报【真的低于 DISCARD_THRESHOLD】的，不要报「分数最低的几条」。
+        #
+        #   第一版报的是 cache 里 score 最低的 5 条，标题叫 cache_lowest ——
+        #   但实测 cache 的分数区间是 0.1716..0.4283，DISCARD_THRESHOLD 是 0.18，
+        #   也就是说那 5 条【全都高于阈值、本来就不该丢】。
+        #   其中最低的一条是「Python+Frida 雷电模拟器环境安装配置」（0.203）——
+        #   那是用户真在学的方向。
+        #
+        #   把「最低分」当「可清理」报出去，等于制造「有东西该删」的假象，
+        #   而人照它删就会误伤。lifecycle 的规则本来就是
+        #   「低于阈值【且】有替代才丢」，这条也得照同一套判据。
+        from bili_digest.quality.lifecycle import DISCARD_THRESHOLD as _DT
+        disc = [{"uid": r[0], "score": round(r[1] or 0, 3),
+                 "title": (r[2] or "")[:56]}
+                for r in con.execute("""
+                    SELECT l.item_uid, l.score, i.title
+                    FROM lifecycle l LEFT JOIN item i ON i.uid=l.item_uid
+                    WHERE l.score < ?
+                      AND l.item_uid NOT LIKE 'canary:%'
+                    ORDER BY l.score ASC LIMIT 10""", (_DT,))]
+        return {"tiers": tiers, "need_distill": need, "discardable": disc}
+    except Exception as e:
+        return {"error": "%s: %s" % (type(e).__name__, str(e)[:80])}
+    finally:
+        con.close()
+
+
 def cmd_new(args) -> int:
     from bili_digest.ingest import bili_shelf as bs
     from bili_digest import paths
@@ -133,13 +195,17 @@ def cmd_new(args) -> int:
         total = con.execute("select count(*) from video").fetchone()[0]
     finally:
         con.close()
-    print(json.dumps({
+    out = {
         "shelf": total,
         "known": len(known),
         "missing": len(found),
         "items": found,
         "synced": bool(args.sync),
-    }, ensure_ascii=False))
+    }
+    # --triage 才带分级（要另开 knowledge.db 查 lifecycle，默认不做无谓开销）
+    if getattr(args, "triage", False):
+        out["triage"] = _triage(paths.HERE / "knowledge.db")
+    print(json.dumps(out, ensure_ascii=False))
     return 0
 
 
@@ -150,6 +216,8 @@ def main() -> int:
     p = sub.add_parser("new", help="shelf entries the local library does not have")
     p.add_argument("--sync", action="store_true", help="refresh shelf.db first (slow: throttled)")
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--triage", action="store_true",
+                   help="附带分级结果（哪些该提炼、哪些可清）")
     p.set_defaults(func=cmd_new)
     a = ap.parse_args()
     return a.func(a) or 0
