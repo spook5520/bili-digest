@@ -121,6 +121,9 @@ def plan(allow_llm: bool = False) -> list:
             act = list(act) + ["# preflight: " + err]
             auto = False
             why = why + "（动作不可用：" + err + "）"
+        if auto and isinstance(cost, str) and ("分钟" in cost or "小时" in cost):
+            auto = False
+            why = why + "（代价 " + cost + "，改为人工确认）"
         acts.append({"id": aid, "why": why, "action": act, "cost": cost,
                      "reversible": reversible, "auto": auto})
 
@@ -163,7 +166,7 @@ def plan(allow_llm: bool = False) -> list:
     #   headroom   rebuild 约 20 分钟且重建全库索引，代价不对等
     if st.get("提炼覆盖", ("",))[0] == "WARN":
         add("coverage", "knowledge 档有条目缺 summary（标记为该读、实际没提炼）",
-            None, "需重提炼", True, False)
+            None, "需重提炼", False, False)
     if st.get("抓取失败", ("",))[0] == "WARN":
         add("fetch-fail", "近期有未修复的抓取失败（先看是退避、登录态还是条目已删）",
             None, "自查", True, False)
