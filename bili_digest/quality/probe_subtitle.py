@@ -115,7 +115,10 @@ def main() -> int:
            r["miss"], len(r["dead"]), r["err"], r["seconds"]))
     if "--json" in argv:
         out = argv[argv.index("--json") + 1]
-        json.dump(r, open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        # newline 必须显式给：Windows 上默认写 \r\n，会让这个 json
+        # 在 diff 里显示成「整文件改动」（本会话已因此踩过两次）。
+        with open(out, "w", encoding="utf-8", newline="\n") as _fh:
+            json.dump(r, _fh, ensure_ascii=False, indent=1)
         print("->", out)
     # ★ 留痕（2026-11-04 加）。
     #
