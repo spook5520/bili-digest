@@ -136,8 +136,18 @@ def plan(allow_llm: bool = False) -> list:
         # "No module named bili_digest.ingest.seg_boundary"，而计划里仍然显示
         # 「(自动) seg · 约 30s」，看起来像能修，实际一次都没跑成过。
         # 同一条命令的正确写法在 ingest_job.py:67，两处必须一致。
+        # ★ 必须用 --incremental，不能 --build（2026-11-25 改）。
+        #
+        #   这条动作要修的正是「有字幕、无段落」——那 --incremental 就是它
+        #   字面意思（只挑缺段的条目补）。而 --build 是全量模式，先删后建：
+        #   实测踩过两次，一次把 subtitle_seg 从 7398 删到 18、一次删到 7，
+        #   都是中途出问题时留下的。
+        #
+        #   让一个 6 小时一次的自动循环去跑「先删全库再重建」，
+        #   等于定时拿 7786 个段落赌一次 —— 而这个动作本来只需要补那几条。
         add("seg", "有字幕却没有段落块",
-            ["bili_digest.distill.seg_boundary", "--build"], "约 30s", True, True)
+            ["bili_digest.distill.seg_boundary", "--incremental"],
+            "约 1-5 分钟", True, True)
     if st.get("重排缓存", ("",))[0] == "WARN":
         add("lateon", "晚交互重排缓存缺失（可选功能）",
             ["bili_digest.retrieve.lateon", "--build"], "数分钟", True, False)
