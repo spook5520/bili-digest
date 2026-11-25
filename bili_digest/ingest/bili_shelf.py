@@ -231,6 +231,28 @@ def cookie(cred: dict) -> str:
 
 
 # ─────────────────────── 节流器（核心，吸收 BiliShelf）───────────────────────
+#: 单次风控退避超过这个时长就【放弃本轮】，而不是原地等。
+#:
+#: 为什么需要（2026-11-25 实测）：
+#:   risk_delay_ms 的退避是 15min 起、翻倍、封顶 2h。它是【同步 time.sleep】，
+#:   于是整个进程陪着睡 —— 实测一次 --sync 卡在 1757s（第 2 次风控，约 29 分钟）
+#:   里，期间 shelf.db 一个字节没写、superagent 面板一直显示「正在同步…」。
+#:
+#:   退避本身不能缩短（那会真被封号），但「等 29 分钟」和「等完之后还能不能
+#:   干成事」是两件事：风控计数已经翻倍，接着等大概率还会撞。
+#:   正确做法是保留已抓到的、本轮到此为止、下一轮再来 ——
+#:   而 intervalDays=1 意味着下一轮很快。
+MAX_RISK_WAIT_MS = 600_000      # 10 分钟
+
+
+class SyncPaused(RuntimeError):
+    """本轮同步被风控叫停 —— 不是失败，是「现在别继续」。
+
+    与普通 RuntimeError 区分开：调用方要能把「暂停」和「出错」分开，
+    暂停时保留进度、正常退出；出错时才报 WARN。
+    """
+
+
 class Throttle:
     """自适应节流：保证 1076 个视频的批量同步不被风控"""
 
@@ -334,6 +356,14 @@ def request_json(url: str, cred: dict, method: str = "GET", data: dict | None = 
             if riskish and throttle:
                 throttle.risk_count += 1
                 wait = throttle.risk_delay_ms()
+                if wait > MAX_RISK_WAIT_MS:
+                    # 不睡。保留已抓的，交给调用方正常收尾。
+                    print(f"  [!] 命中风控（code={code} {msg}），"
+                          f"第 {throttle.risk_count} 次，需等 {wait/1000:.0f}s"
+                          f" > {MAX_RISK_WAIT_MS/1000:.0f}s 上限 → 本轮停止（已抓到的保留）")
+                    raise SyncPaused(
+                        "风控退避 %ds 超过上限 %ds，本轮放弃"
+                        % (wait // 1000, MAX_RISK_WAIT_MS // 1000))
                 print(f"  [!] 命中风控（code={code} {msg}），"
                       f"第 {throttle.risk_count} 次，等待 {wait/1000:.0f}s")
                 time.sleep(wait / 1000)

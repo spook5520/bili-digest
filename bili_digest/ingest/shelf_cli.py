@@ -164,6 +164,7 @@ def cmd_new(args) -> int:
             bs.do_folders(cred)
             bs.do_sync(cred, None)
             _con = bs.connect()
+            paused = ""
             try:
                 _thr = bs.Throttle()
                 bs.sync_toview(cred, _con, _thr)
@@ -174,6 +175,13 @@ def cmd_new(args) -> int:
                 if mids:
                     bs.sync_up_articles(cred, _con, mids, _thr)
                     bs.sync_seasons(cred, _con, mids, max_per_season=50, throttle=_thr)
+            except bs.SyncPaused as e:
+                # ★ 风控暂停不是失败（2026-11-25）。已抓到的都已 commit，
+                #   本轮到此为止，下一轮（intervalDays=1）继续。
+                #   如果不区分，superagent 会把它当 error 报红，
+                #   而实际只是「B站让我们歇会儿」。
+                paused = str(e)
+                print("  [paused] " + paused, file=_sys.stderr)
             finally:
                 _con.close()
 
@@ -202,6 +210,8 @@ def cmd_new(args) -> int:
         "items": found,
         "synced": bool(args.sync),
     }
+    if args.sync:
+        out["paused"] = paused
     # --triage 才带分级（要另开 knowledge.db 查 lifecycle，默认不做无谓开销）
     if getattr(args, "triage", False):
         out["triage"] = _triage(paths.HERE / "knowledge.db")
