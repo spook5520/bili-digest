@@ -1,0 +1,73 @@
+# 换行符规范 —— 让 LF 成为仓库事实，而不是靠每个人记得
+#
+# 为什么需要（2026-11-25，本仓库实测踩了两次）：
+#
+#   在 Windows 上用 Python 写文件时，io.open(p, 'w') 默认写 \r\n。
+#   于是「改一行」会变成「整个文件 509 行全部重写」：
+#     selfheal.py  509 insertions / 506 deletions  （实际只改 3 行）
+#     budget.py    439 insertions / 354 deletions  （实际只改 10 行）
+#   两次都得手动转回 LF 再 amend。
+#
+#   这不该靠记性。GitHub 官方文档说得很清楚：提交 .gitattributes 后，
+#   它【覆盖 core.autocrlf 设置，对所有仓库贡献者生效】。
+#   而 PEP 8 明确要求 Python 源文件用 LF，所以 *.py 单独钉死。
+#
+# 出处：
+#   · GitHub Docs — Configuring Git to handle line endings
+#   · un/itu/genie-ai 的 .gitattributes：「Python — PEP 8 requires LF」
+#   · pup-pack/pup-clean：「All professional GitHub repositories SHOULD
+#     include .gitattributes」，理由是让 Windows/macOS/Linux/CI 的
+#     line endings、diff、文件分类保持一致
+#
+# ★ 为什么不跑 git add --renormalize .
+#
+#   那份标准做法（Perpetua-Tools 的 wiki 也这么写）会一次性把全库规范化，
+#   但本仓库里 paths.py 等文件的历史内容本身就是 CRLF，renormalize 会产出
+#   一个「整库重写」的提交，把真实改动淹没在里面 —— 而那正是这个文件要防的事。
+#
+#   渐进做法：eol=lf 在【git add 时】就把 CRLF 转成 LF 存进索引，
+#   所以任何文件【下次被改动时】会自动规范化，不需要一次性大提交。
+#   存量 CRLF 留在历史里，无害；一旦有人碰它就归正。
+
+# 默认：自动识别文本文件，入库一律 LF
+* text=auto eol=lf
+
+# Python 源码：PEP 8 要求 LF，显式钉死（防止被 text=auto 判成非文本时漏掉）
+*.py text eol=lf
+
+# 会被直接执行的脚本：必须 LF，CRLF 会让 shebang 失效
+*.sh   text eol=lf
+*.bash text eol=lf
+
+# Windows 批处理：必须 CRLF，反过来会坏
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+
+# 这些不该被当成文本处理（避免 Git 试图规范化二进制）
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.webp  binary
+*.ico   binary
+*.pdf   binary
+*.zip   binary
+*.gz    binary
+*.7z    binary
+*.usearch binary
+*.db    binary
+*.db-wal binary
+*.db-shm binary
+*.pyd   binary
+*.so    binary
+*.dll   binary
+*.exe   binary
+
+# 这两个文件行尾敏感（diff 会因 CRLF 变成「整文件改动」）
+*.md   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.sql  text eol=lf
