@@ -82,16 +82,36 @@ def cmd_new(args) -> int:
         #   实证：shelf.db 的 membership 里没有任何 folder_id=-1 的行，
         #   而 -1 就是「稍后再看」的固定 id —— 说明稍后再看从未被同步过。
         #
-        #   三个来源都要覆盖，它们是不同的意图强度：
-        #     收藏夹    「我存了，可能看」   → do_sync
+        #   四个来源都要覆盖，它们是不同的意图强度：
+        #     收藏夹    「我存了，可能看」   → do_sync（folder_id 为正）
         #     稍后再看  「我打算看，还没看」 → sync_toview（folder_id=-1）
-        #     私信视频  「别人发我的」       → 由 inbox_cli 提取 BV，不走这里
+        #     视频合集  「同一个 UP 的系列」 → sync_seasons（folder_id 为负的合集 id）
+        #     专栏      「我读过的长文」     → sync_up_articles（folder_id=-2）
+        #     私信视频  「别人发我的」       → inbox_cli.record_share（folder_id=-3）
+        #
+        #   后两个此前【没有任何调用方】：sync_seasons 在 bili_shelf.py:824、
+        #   sync_up_articles 在 :687，而 build_context_index.py:158 那句
+        #   「收藏夹 / 稍后再看 / 视频合集 / 专栏四种来源」里，后两种一直是空的。
+        #
+        #   ★ UP 名单从库里已有的 upper_mid 取，而不是另外维护一份：
+        #     库里的视频是用户自己收的，出现次数即「关注度」，这比让用户再填一次
+        #     名单更准。只取前 TOP_UPS 个 —— 全集可能上千个 UP，全跑一遍
+        #     会把一次同步变成几十分钟的节流请求。
+        TOP_UPS = 30
         with contextlib.redirect_stdout(_sys.stderr):
             bs.do_folders(cred)
             bs.do_sync(cred, None)
             _con = bs.connect()
             try:
-                bs.sync_toview(cred, _con, bs.Throttle())
+                _thr = bs.Throttle()
+                bs.sync_toview(cred, _con, _thr)
+                mids = [str(r[0]) for r in _con.execute(
+                    "SELECT upper_mid, COUNT(*) n FROM video "
+                    "WHERE upper_mid IS NOT NULL AND upper_mid > 0 "
+                    "GROUP BY upper_mid ORDER BY -n LIMIT ?", (TOP_UPS,))]
+                if mids:
+                    bs.sync_up_articles(cred, _con, mids, _thr)
+                    bs.sync_seasons(cred, _con, mids, max_per_season=50, throttle=_thr)
             finally:
                 _con.close()
 
