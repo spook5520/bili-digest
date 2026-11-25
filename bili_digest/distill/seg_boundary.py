@@ -186,6 +186,24 @@ def _adapt_pause(subs: list[dict], pause: float) -> float:
 #   32 那个值是上一轮只盯着内存定下的，代价是 30% 的额外耗时，已纠正。
 EMBED_CHUNK = 128
 
+# ★ 截断长度 —— 真正决定内存与耗时的是它，不是 batch（2026-11-25 实测）。
+#
+#   字幕行的字符长度方差极大：实测 500 条里 min=2、中位=12、max=234。
+#   fastembed 会把整批 pad 到批内最长，attention 又是 O(seq²)，于是
+#   一条长字幕就能把整批的成本放大近 20 倍，且 ONNX 的 arena 一旦按
+#   最长序列分配就不释放 —— 峰值 4248 MB 就是这么来的（分桶只能缓解批内
+#   padding，救不了峰值，实测 CPU 872s 仍跑不完 500 条）。
+#
+#   而中位数只有 12 字符。截断到 64 对绝大多数行零损失，
+#   却让 seq 从 234 级降到 64 级：(234/64)² ≈ 13 倍的 attention 减免。
+#   超长行被截断后语义向量仍由前 64 token 决定 —— 对"判断这句和上句
+#   是不是同一个语义段"这个用途，前 64 token 已经足够。
+#
+#   ★ 必须显式设（2026-11-25 查到）：该模型的 tokenizer 默认
+#   truncation.max_length = 32768，等于不截断；padding 是 pad 到批内最长。
+#   两者叠加，一条 234 字的字幕就能让整批按 234+ token 跑。
+EMBED_MAX_TOKENS = int(_os.environ.get("KB_EMBED_MAX_TOKENS", "64"))
+
 # ONNX 线程数（2026-11-25 实测：它**不是**内存主因，保留仅为限 CPU）。
 #
 #   曾经认为"每个线程一套 arena 分配器，本机 9~16 核就是 9~16 份，所以 7.47 GB"。
@@ -204,6 +222,21 @@ EMBED_THREADS = int(_os.environ.get("KB_EMBED_THREADS", "8"))
 #   必须在 import onnxruntime 之前生效，所以放在模块级而不是构造 TextEmbedding 时。
 #   注意它只影响线程数，**不影响内存峰值**（那由 EMBED_CHUNK 决定，见上）。
 _os.environ.setdefault("OMP_NUM_THREADS", str(EMBED_THREADS))
+
+
+def _apply_truncation(model) -> None:
+    """把 tokenizer 的截断上限压到 EMBED_MAX_TOKENS。
+
+    tokenizers 的 enable_truncation 是原地改配置，所以对复用的 model 只调一次即可。
+    失败时静默跳过：不同版本的 tokenizer 接口可能不同，截断只是优化，
+    拿不到它也不该让切段整体失败。
+    """
+    try:
+        tk = getattr(getattr(model, "model", None), "tokenizer", None)
+        if tk is not None:
+            tk.enable_truncation(max_length=EMBED_MAX_TOKENS)
+    except Exception:
+        pass
 
 
 def _embed_dedup(texts: list, model):
@@ -236,15 +269,32 @@ def _embed_dedup(texts: list, model):
         if t not in uniq:
             uniq[t] = len(uniq)
     def _embed_chunked(seq):
-        """按 EMBED_CHUNK 分批 embed。
+        """按长度排序后分批 embed —— 分桶（length bucketing）。
 
-        内存由 EMBED_CHUNK 决定（见模块顶部的实测表）：
-        batch=256 会到 7655 MB，batch=32 只有 1304 MB。
-        试过关 ORT 的 arena，在 fastembed 0.9.0 上不生效（见顶部说明）。
+        ★ 为什么要排序（2026-11-25 实测，这是最大的一个坑）：
+
+          fastembed 会把**整批 pad 到批内最长那条**，而 attention 是 O(seq²)。
+          字幕长度跨度极大（实测 2~234 字符），所以只要一批里混进一条长字幕，
+          整批 128 条都按它的长度算 —— 一条长的拖慢一整批。
+
+          实测同一个调用 embed(128)：
+            全部是 29 字符的短句      → 10.2s
+            全是同一条真实长字幕      → 57.5s
+          只因为长度不同就差 5.6 倍，内容本身不参与计算。
+
+          按长度排序后，每批内部长度相近，pad 浪费被压到最小，
+          而输出顺序用索引映射还原，调用方无感知。
+
+        内存同理：长序列的 attention 矩阵是 128 × heads × seq² × 4 B，
+        seq 从 150 涨到 400 就是 7 倍 —— 这也是 4455 MB 峰值的来源。
         """
-        out = []
-        for i in range(0, len(seq), EMBED_CHUNK):
-            out.extend(model.embed(seq[i:i + EMBED_CHUNK]))
+        order = sorted(range(len(seq)), key=lambda i: len(seq[i]))
+        out = [None] * len(seq)
+        for i in range(0, len(order), EMBED_CHUNK):
+            idx = order[i:i + EMBED_CHUNK]
+            vecs = list(model.embed([seq[j] for j in idx]))
+            for j, v in zip(idx, vecs):
+                out[j] = v
         return np.array(out, dtype=np.float32)
 
     if len(uniq) == len(texts):
@@ -465,6 +515,7 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
 
     model = TextEmbedding(model_name=EMBED_MODEL, cache_dir=str(paths.MODELS_DIR),
                           threads=EMBED_THREADS)
+    _apply_truncation(model)
 
     # 先把字幕读到内存，再删库 —— 反过来会读到空
     all_subs = {}
@@ -698,6 +749,7 @@ def preview(item_id: str, pause: float = DEFAULT_PAUSE,
     from fastembed import TextEmbedding
     model = TextEmbedding(model_name=EMBED_MODEL, cache_dir=str(paths.MODELS_DIR),
                           threads=EMBED_THREADS)
+    _apply_truncation(model)
     texts = [(s.get("text") or "").strip() for s in subs]
     vecs = _embed_dedup(texts, model)
     segs = segment_item(subs, vecs, pause, jump)
