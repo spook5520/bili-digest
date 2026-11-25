@@ -367,6 +367,32 @@ def snapshot(full: bool = False) -> dict:
     except Exception as e:
         rows["提炼覆盖"] = ("WARN", "-", str(e)[:50])
 
+    # ⑤c 产出缺口：harvest 从产出反推的缺口，接进体检
+    #
+    # 为什么放在 health 而不是让人去敲 kb harvest：
+    # harvest 的判断是这套系统里最接近「该做什么」的一层 —— 它会区分
+    # 「缺口」和「状态」，还会明说「142 条独特内容不该修」。
+    # 但它是独立命令，kb-watch 跑的是 health，于是这套结论从未进过通知通道。
+    # 实测 gaps() 只要 0.25s，接进来的代价可以忽略。
+    #
+    # 只取带 hint 的两类（值得补的主题 / 可修的孤点）：
+    # 积压是状态不是缺口，空壳属于积压，独特内容明确写着不该修。
+    try:
+        from bili_digest.quality import harvest as _hv
+        _gaps = _hv.gaps(con)
+        _act = [g for g in _gaps
+                if g.get("kind") in ("值得补的主题", "可修的孤点") and g.get("hint")]
+        if _act:
+            rows["产出缺口"] = (
+                "WARN",
+                " · ".join(str(g["what"])[:28] for g in _act)[:70],
+                " | ".join(str(g["hint"])[:60] for g in _act)[:120],
+            )
+        else:
+            rows["产出缺口"] = ("OK", "无可派动作的缺口", "")
+    except Exception as e:
+        rows["产出缺口"] = ("WARN", "-", "%s: %s" % (type(e).__name__, str(e)[:40]))
+
     # ⑤b 空壳归因：487 条没有内容块的条目，到底卡在哪
     #
     # 为什么必须分开算：三种情况的处置完全不同 ——
