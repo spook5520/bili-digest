@@ -204,6 +204,8 @@ EMBED_CHUNK = 128
 #   两者叠加，一条 234 字的字幕就能让整批按 234+ token 跑。
 # ★ 单一真源在 paths.py（retrieve 侧建索引也用它），这里只做别名。
 from bili_digest.paths import EMBED_MAX_TOKENS  # noqa: E402
+from bili_digest.schema.core_schema import add_block  # noqa: E402
+
 
 # ONNX 线程数（2026-11-25 实测：它**不是**内存主因，保留仅为限 CPU）。
 #
@@ -668,30 +670,31 @@ def build(pause: float = DEFAULT_PAUSE, jump: float = DEFAULT_JUMP,
             acc += pdur
         segs = segs_all
         for sg in segs:
-            # 指纹走 core_schema.block_hash（全项目唯一实现）。
-            # ★ 必须把 offset_sec 一起传：该函数公式是 `kind|offset|seq|text`，
-            #   而这里写入的 offset_sec 是 sg["start"]。此前没传，于是 hash 里是
-            #   "None"、库里却存着真实时间 —— 两者不符，同一文本换个写法就会被
-            #   当成新块（唯一索引按 (item,kind,hash) 判重）。库里 729 条走的都是
-            #   「带真实 offset」的算法，所以这里是漏传，不是约定不同。
-            h = block_hash("subtitle_seg", sg["text"], sg["start"])
-            cur = con.execute(
-                "INSERT INTO content_block(item_uid,kind,offset_sec,text,"
-                "author,weight,hash,created_at,extras,info_len) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (uid, "subtitle_seg", sg["start"], sg["text"], None, None, h, ts,
-                 json.dumps({"page": sg.get("page")}, ensure_ascii=False),
-                 __import__("bili_digest.schema.core_schema", fromlist=["x"]).info_len(sg["text"])))
-            # ★ 必须同时写 FTS —— 这条 INSERT 是绕过 add_block 直接写的，
-            #   所以不会自动进 FTS。实测代价：1716 个 subtitle_seg 不在 block_fts 里
-            #   （占当时全部 seg 的 34%），它们只能走向量路，字面搜索完全命中不到。
-            #   而这个库的术语档 R@10 只有 0.50、本来就依赖字面路——补上是必要的。
-            from bili_digest.schema.core_schema import index_block as _ib
-            try:
-                _ib(con, cur.lastrowid, sg["text"], uid, "subtitle_seg")
-            except Exception:
-                pass          # 索引失败不该让切段整体失败（同 add_block 的约定）
-            made += 1
+            # ★ 走 add_block，不要手写 INSERT（2026-11-25 改）。
+            #
+            #   这里原本是手写 INSERT + 手动补 FTS，三处隐患：
+            #   1. 不是 INSERT OR IGNORE —— 同一段重跑会抛 IntegrityError，
+            #      把整次切段打断（唯一索引按 (item,kind,hash) 判重）。
+            #   2. 手动补 FTS 只是「补上了这一张」，向量那张它管不到；
+            #      而且当年首版根本没补，实测 1716 个 seg 不在 block_fts 里
+            #      （占当时全部 seg 的 34%），它们只能走向量路、字面搜索命中不到。
+            #   3. 每次迭代都 __import__ 一次 core_schema，纯浪费。
+            #
+            #   add_block 已经把这些都做对了：INSERT OR IGNORE、info_len 只算一次、
+            #   按 in_fts(kind) 决定写不写 FTS。而 subtitle_seg 不在 NO_FTS_KINDS
+            #   （那里只有 subtitle），所以 FTS 会被正确写入。
+            #
+            #   这正是 rag_core.py:330 那句「同一件事两处各判各的，正是这个项目
+            #   栽过五次的坑」的第六次 —— 修法是收敛到唯一入口，不是再补一处。
+            #
+            #   hash 由 add_block 内部用 block_hash(kind, text, offset_sec, seq) 算，
+            #   公式是 `kind|offset|seq|text`，所以 offset_sec 必须传 sg["start"]：
+            #   此前漏传会让 hash 里是 "None"，同一文本换个写法就被当成新块。
+            bid = add_block(con, uid, "subtitle_seg", sg["text"],
+                            offset_sec=sg["start"],
+                            extras={"page": sg.get("page")})
+            if bid is not None:
+                made += 1
         n_items += 1
     con.commit()
 
