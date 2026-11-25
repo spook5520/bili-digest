@@ -995,6 +995,72 @@ def is_blocked(con_or_rules, *, item_id: str = None, author_uid: str = None,
     return False, ""
 
 
+# ── job_log.status 的语义分组：单一真源（2026-11-25）──────────────────
+#
+# ★ 为什么需要这层：job_log.status 这个列里塞着【三种不同语义】的值 ——
+#
+#     ok / fail     动作的结果        （fetch、refine、index 跑完是成是败）
+#     skip          动作的主动跳过    （条目已失效，不再试）
+#     blocked       预算拦截          （budget.py 写的，动作【没执行】）
+#     warn          健康检查的采样    （health.record 每轮重写一行）
+#
+#   它们共用一个列，于是每个消费方都得自己挑子集：
+#     budget  要「尝试过哪些」   → ('ok','fail','skip')
+#     health  要「哪些算修好了」 → ('ok','skip')
+#     selfheal 要「真执行过哪些」 → ('ok','fail')
+#
+#   四处各挑各的，每处局部都对，但【同一判断在多处写死】—— 实测
+#   ('ok','skip') 这个子集在 health.py 出现两次（456、894）、mark_gone.py 一次。
+#   改口径时必须同时改三处，漏一处就静默不一致，而三处都不会报错。
+#
+#   这正是本项目栽过五次的同一种病（NO_FTS_KINDS / _EXCLUDED 各判各的、
+#   vec_state 与索引文件各记各的）。所以收敛成常量。
+#
+# ★ 为什么不是给表加 kind 列：ECS（Elastic Common Schema）的分类字段设计
+#   把 event.kind（是什么）与 event.outcome（结果如何）拆成两列，是更干净的做法，
+#   也是这里的正确长期方向 —— blocked 与 warn 本质上属于 kind 而非 outcome。
+#   但 job_log 已有两万余行历史，加列要迁移、要回填、要改所有写入点，
+#   属于需要单独出方案的改动。常量化是【不改数据即可消除重复】的那一步。
+#
+#   kind 现在可以从现有字段无歧义派生，需要时用 job_kind_sql() ——
+#   留了这个函数，就是为了让「将来加列」时判据不用再想一遍。
+
+#: 视为「这件事已经处理完了」—— 成功，或明确判定不必再试。
+STATUS_REPAIRED = ("ok", "skip")
+
+#: 视为「动作真的跑过」—— 不管成败。blocked 不算：它没执行。
+STATUS_EXECUTED = ("ok", "fail")
+
+#: 视为「尝试过一次」—— 含主动跳过（跳过也是一次决定）。blocked 不算。
+STATUS_ATTEMPTED = ("ok", "fail", "skip")
+
+
+def status_in(values) -> str:
+    """把状态元组变成 SQL 的 IN 列表，如 ('ok','skip')。
+
+    集中生成而不是各处手写字符串：值都来自模块常量、不含用户输入，
+    所以直接内联；真出现意外字符时这里就抛，而不是变成注入面。
+    """
+    for v in values:
+        if not isinstance(v, str) or not v.replace("_", "").isalnum():
+            raise ValueError("非法的 status 值：%r" % (v,))
+    return "(" + ",".join("'%s'" % v for v in values) + ")"
+
+
+def job_kind_sql(alias: str = "") -> str:
+    """派生「这一行的类别」的 SQL 表达式 —— 与 status 正交的维度。
+
+    用途：想按类别筛时用它，而不是靠 status 的取值去反推类别。
+      sample   健康检查采样（step 以 'health:' 开头）
+      blocked  预算拦截
+      action   其余（真的动作）
+    """
+    p = (alias + ".") if alias else ""
+    return ("CASE WHEN %(p)sstep LIKE 'health:%%' THEN 'sample' "
+            "WHEN %(p)sstatus='blocked' THEN 'blocked' "
+            "ELSE 'action' END" % {"p": p})
+
+
 def log_job(con: sqlite3.Connection, scope: str, step: str,
             status: str, detail: str = None, actor: str = None,
             rows: int = None, seconds: float = None,

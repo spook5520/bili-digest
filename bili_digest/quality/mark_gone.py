@@ -27,8 +27,13 @@ import sqlite3
 import sys
 
 from bili_digest.paths import DB
-from bili_digest.schema.core_schema import log_job
 from bili_digest.retrieve.temporal import now_sec
+from bili_digest.schema.core_schema import (
+    STATUS_REPAIRED, log_job, status_in,
+)
+
+# 「已修好」的状态子集，由 core_schema 统一维护 —— 不在各处写死。
+_SA = status_in(STATUS_REPAIRED)
 
 # 与 health._KINDS 的 gone 一族保持一致（短前缀，理由见 health 里那段注释：
 # job_log 的 detail 会被截断，"no module named" 存进去可能只剩 "no module nam"）。
@@ -39,12 +44,12 @@ WINDOW_DAYS = 7
 
 def find_gone(con: sqlite3.Connection, window_days: int = WINDOW_DAYS) -> list:
     """找出「7 天内失败、之后没成功过、且属于 gone 类」的 scope。"""
-    rows = con.execute("""
+    rows = con.execute(f"""
         SELECT j.scope, j.detail, j.ts FROM job_log j
         WHERE j.status='fail' AND j.ts > ?
           AND NOT EXISTS(SELECT 1 FROM job_log k
                          WHERE k.scope=j.scope
-                           AND k.status IN ('ok','skip') AND k.ts > j.ts)
+                           AND k.status IN {_SA} AND k.ts > j.ts)
         ORDER BY j.ts DESC
         """, (now_sec() - window_days * 86400,)).fetchall()
     out = []

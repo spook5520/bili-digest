@@ -33,6 +33,12 @@ import sys
 
 from bili_digest import paths
 from bili_digest.paths import DB, VEC
+from bili_digest.schema.core_schema import STATUS_REPAIRED, status_in
+
+# 「已修好」的状态子集（成功，或明确判定不必再试），由 core_schema 统一维护。
+# 不在各处写死 ('ok','skip') —— 它原先在本文件出现两次、mark_gone.py 一次，
+# 改口径时要同时改三处，漏一处就静默不一致，而三处都不会报错。
+_SA = status_in(STATUS_REPAIRED)
 
 
 def _q(con, sql, args=()) -> object:
@@ -448,12 +454,12 @@ def snapshot(full: bool = False) -> dict:
     try:
         from bili_digest.retrieve.temporal import now_sec as _now
         # 注意 _q 是 fetchone()[0]（只取一个标量），所以这里必须自己 con.execute。
-        fails = con.execute("""
+        fails = con.execute(f"""
             SELECT j.scope, j.detail FROM job_log j
             WHERE j.status='fail' AND j.ts > ?
               AND NOT EXISTS(SELECT 1 FROM job_log k
                              WHERE k.scope=j.scope
-                               AND k.status IN ('ok','skip') AND k.ts > j.ts)
+                               AND k.status IN {_SA} AND k.ts > j.ts)
             """, (_now() - 7 * 86400,)).fetchall()
         # ★ 分型判据与计数都在 fail_kinds() 里（模块级，单一真源）。
         #
@@ -886,12 +892,12 @@ def fail_kinds(con, window_days: int = 7) -> dict:
     而不是去字符串匹配 health 那句 note。
     """
     from bili_digest.retrieve.temporal import now_sec
-    fails = con.execute("""
+    fails = con.execute(f"""
         SELECT j.detail FROM job_log j
         WHERE j.status='fail' AND j.ts > ?
           AND NOT EXISTS(SELECT 1 FROM job_log k
                          WHERE k.scope=j.scope
-                           AND k.status IN ('ok','skip') AND k.ts > j.ts)
+                           AND k.status IN {_SA} AND k.ts > j.ts)
         """, (now_sec() - window_days * 86400,)).fetchall()
     cnt = {k: 0 for k, _ in FAIL_KINDS}
     cnt["other"] = 0

@@ -38,7 +38,11 @@ import time
 
 from bili_digest import paths
 from bili_digest.paths import DB
-from bili_digest.schema.core_schema import now_sec
+from bili_digest.schema.core_schema import STATUS_ATTEMPTED, now_sec, status_in
+
+# 「尝试过一次」的状态子集（含主动跳过；blocked 不算，它没执行）。
+# 由 core_schema 统一维护，不在各处写死。
+_SAT = status_in(STATUS_ATTEMPTED)
 
 PREFIX = "budget:"          # meta_kv 的键前缀，便于 --reset 一次清干净
 
@@ -145,12 +149,12 @@ def usage(con, since: int = None) -> dict:
     since = since or day_start()
     u = dict((k, 0.0) for k, _n, _d, _m in DIMENSIONS)
     try:
-        row = con.execute("""
+        row = con.execute(f"""
             SELECT
               -- 「抓取」按动作算：refine 是「抓取+提炼」一体，也计入抓取条数；
               -- 只认 '%fetch%' 会漏掉 42 条成功的 refine（step 名不统一造成的口径洞）
               SUM(CASE WHEN (step LIKE '%fetch%' OR step IN ('refine','import'))
-                        AND status IN ('ok','fail','skip')
+                        AND status IN {_SAT}
                        THEN 1 ELSE 0 END),
               SUM(COALESCE(rows, 0)),
               SUM(CASE WHEN step LIKE 'refine%' OR step LIKE 'derive%'

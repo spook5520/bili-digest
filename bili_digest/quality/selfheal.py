@@ -31,6 +31,10 @@ import time
 
 from bili_digest import paths
 from bili_digest.paths import DB
+from bili_digest.schema.core_schema import STATUS_EXECUTED, status_in
+
+# 「动作真的跑过」的状态子集（不论成败；blocked 不算，它没执行）。
+_SE = status_in(STATUS_EXECUTED)
 
 PY = sys.executable
 ROOT = paths.HERE
@@ -375,7 +379,7 @@ def audit(con, batch: str = None) -> list:
 
     actual = {r[0] for r in con.execute(
         "SELECT step FROM job_log WHERE actor='selfheal' AND scope=? "
-        "AND status IN ('ok','fail')", (b,))}
+        "AND status IN " + _SE, (b,))}
 
     extra = actual - planned
     if extra:
