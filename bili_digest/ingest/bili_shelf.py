@@ -540,6 +540,22 @@ def sync_folder(cred: dict, con: sqlite3.Connection, folder: dict,
 # 复用 folder/video/membership 三张表，来源天然可区分（folder_id = -1）。
 TOVIEW_FOLDER_ID = -1
 
+# 「私信发来的视频」的固定 folder id（2026-11-25 加）。
+#
+# ★ 为什么需要它：私信里的分享卡片此前【被直接丢弃】—— inbox_cli 的注释写着
+#   「A share card is somebody forwarding a video, not asking the agent for work;
+#    keep it out of the event stream so it never becomes a Trigger」。
+#   那个判断对了一半：它确实不是「请求」，所以不该产生 Trigger；
+#   但它同时是【视频来源】—— 别人发给我、我大概想看的视频。
+#   丢掉它等于把三个来源里的一个整个删了（另两个是收藏夹和稍后再看）。
+#
+#   所以分开处理：不产生 Trigger（判断是对的），但要记进 shelf（判断漏的）。
+#
+# ★ 为什么用 -3：-1 是稍后再看、-2 是专栏，都是既有约定。
+#   负数 id 是「B站没有对应收藏夹、但确实是视频来源」的那一类，
+#   沿用它保持同一套心智，也不用改 schema。
+SHARE_FOLDER_ID = -3
+
 
 def list_toview(cred: dict, throttle: "Throttle | None" = None) -> list[dict]:
     """取「稍后再看」列表（/x/v2/history/toview）
@@ -552,6 +568,38 @@ def list_toview(cred: dict, throttle: "Throttle | None" = None) -> list[dict]:
     if d.get("code") != 0:
         raise SystemExit(f"取稍后再看失败：{d.get('code')} {d.get('message')}")
     return ((d.get("data") or {}).get("list")) or []
+
+
+def record_share(con: sqlite3.Connection, bvid: str, title: str = "",
+                 upper: str = "", ts: int = 0) -> bool:
+    """把一条「私信发来的视频」记进 shelf —— 只记来源，不产生 Trigger。
+
+    返回 True 表示新插入；已存在返回 False（幂等，私信会重复拉取同一段历史）。
+
+    ★ 与 sync_toview / sync_folder 的区别：这里没有网络请求，也不写 video 的
+      完整元数据（只有 BV、标题、UP 名）。后续 refine 抓取时会补齐 ——
+      shelf 的职责是「知道有这个视频」，不是「存它的全部字段」。
+    """
+    if not bvid:
+        return False
+    now = ts or int(time.time())
+    con.execute(
+        "INSERT INTO folder(id,title,media_count,attr,fav_time,synced_at) "
+        "VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+        "synced_at=excluded.synced_at",
+        (SHARE_FOLDER_ID, "私信发来", 0, 0, 0, now))
+    cur = con.execute(
+        "INSERT OR IGNORE INTO video(bvid,title,upper,fav_time,fetched_at) "
+        "VALUES(?,?,?,?,?)", (bvid, title[:200], upper[:80], now, now))
+    if cur.rowcount == 0:
+        return False
+    con.execute("INSERT OR IGNORE INTO membership(folder_id,bvid) VALUES(?,?)",
+                (SHARE_FOLDER_ID, bvid))
+    con.execute(
+        "UPDATE folder SET media_count=(SELECT COUNT(*) FROM membership "
+        "WHERE folder_id=?) WHERE id=?", (SHARE_FOLDER_ID, SHARE_FOLDER_ID))
+    con.commit()
+    return True
 
 
 def sync_toview(cred: dict, con: sqlite3.Connection,

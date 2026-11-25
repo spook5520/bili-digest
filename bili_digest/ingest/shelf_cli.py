@@ -75,8 +75,25 @@ def cmd_new(args) -> int:
         import contextlib
         import sys as _sys
         cred = bs.load_credential()
+        # ★ --sync 必须真的同步内容，不能只刷文件夹元数据（2026-11-25 修）。
+        #
+        #   原先这里只调 do_folders()，而它只做 list_folders + 写 folder 表 ——
+        #   一个视频都不拉。于是这个开关名叫 sync，实际只是刷新"每个收藏夹有几个"。
+        #   实证：shelf.db 的 membership 里没有任何 folder_id=-1 的行，
+        #   而 -1 就是「稍后再看」的固定 id —— 说明稍后再看从未被同步过。
+        #
+        #   三个来源都要覆盖，它们是不同的意图强度：
+        #     收藏夹    「我存了，可能看」   → do_sync
+        #     稍后再看  「我打算看，还没看」 → sync_toview（folder_id=-1）
+        #     私信视频  「别人发我的」       → 由 inbox_cli 提取 BV，不走这里
         with contextlib.redirect_stdout(_sys.stderr):
             bs.do_folders(cred)
+            bs.do_sync(cred, None)
+            _con = bs.connect()
+            try:
+                bs.sync_toview(cred, _con, bs.Throttle())
+            finally:
+                _con.close()
 
     con = bs.connect()
     try:
