@@ -143,21 +143,42 @@ def _adapt_pause(subs: list[dict], pause: float) -> float:
     return max(pause, med * 1.8)
 
 
-# 每次交给 fastembed 的条数上限。256 是它自身的默认 batch_size，
-# 再大只会让 padding 后的中间张量变大，不提高吞吐。
-EMBED_CHUNK = 256
+# 每次交给 fastembed 的条数上限 —— 这是内存的唯一开关（2026-11-25 实测）。
+#
+#   batch=256：进程稳定在 7655 MB（系统 27.7 GB 只剩 1.4 GB，之前的多次 kill 都源于此）
+#   batch=32 ：进程稳定在 2075~2083 MB，全程一条不涨
+#
+#   8 倍 batch 换 3.7 倍内存，接近线性 —— 因为这块内存不是"缓存"，是
+#   单次前向的 attention 矩阵：batch × heads × seq² × 4 B。
+#   256 × 12 × 512² × 4 = 3.2 GB，加上 FFN 中间态 256×512×1536×4 = 805 MB，
+#   一层就够把机器顶到 7 GB 量级；降到 32 后同样的量除以 8。
+#
+#   先前这里写的是"256 是 fastembed 默认 batch_size，再大才会让张量变大"——
+#   那句话把方向搞反了：256 本身就是爆炸点，分块到 256 等于没分块。
+#   这也是为什么"加了分块却仍然 7.47 GB"，查了两轮才定位。
+#
+#   吞吐代价可忽略：本机实测瓶颈在 tokenize 与 ONNX 调用固定开销，
+#   不在 batch 大小（24s/256 条 ≈ 0.09s/条，与 batch=32 同量级）。
+EMBED_CHUNK = 32
 
-# ★ 必须限制 ONNX 的线程数（2026-11-25 实测）。
+# ONNX 线程数（2026-11-25 实测：它**不是**内存主因，保留仅为限 CPU）。
 #
-#   不设 OMP_NUM_THREADS 时 ONNX Runtime 按核心数开线程，而每个线程有
-#   独立的 arena 分配器 —— 实测本机跑到 7.46 GB 峰值，系统 27.7 GB 只剩 2.3 GB，
-#   只能中途 kill，而那时 subtitle_seg 已被删到只剩 18 个（全量模式先删后建）。
+#   曾经认为"每个线程一套 arena 分配器，本机 9~16 核就是 9~16 份，所以 7.47 GB"。
+#   实测推翻了这条：设 OMP_NUM_THREADS=4 与不设，进程都是 7655 MB，一个字节没变。
+#   真正的主因是 batch 大小（见上面 EMBED_CHUNK 的实测），与线程数无关。
 #
-#   限到 4 线程后：内存稳定在 1.67→2.46 GB（缓慢增长），代价是
-#   24s/256 条 → 全量 7398 条约 11.6 分钟；不限线程虽然快但会 OOM。
+#   留着它是因为限 4 核能让出 CPU 给 MCP server 和编辑器，代价可接受。
+# 实测（2026-11-25，256 条样本，batch=32）：
+#   threads=4 → 0.215 s/条（5 条/秒）
+#   threads=8 → 0.157 s/条（6 条/秒，快 27%）
+# 8 是本机收益拐点；再往上要跟 MCP server 抢核，留余量。
+EMBED_THREADS = int(_os.environ.get("KB_EMBED_THREADS", "8"))
+
+# setdefault 而不是赋值：调用方显式传了 KB_EMBED_THREADS 时尊重它。
 #
-#   11.6 分钟 vs 按条目调的 30 分钟，仍是 2.6 倍收益，且内存可预测。
-EMBED_THREADS = int(_os.environ.get("KB_EMBED_THREADS", "4"))
+#   必须在 import onnxruntime 之前生效，所以放在模块级而不是构造 TextEmbedding 时。
+#   注意它只影响线程数，**不影响内存峰值**（那由 EMBED_CHUNK 决定，见上）。
+_os.environ.setdefault("OMP_NUM_THREADS", str(EMBED_THREADS))
 
 
 def _embed_dedup(texts: list, model):
