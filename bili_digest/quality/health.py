@@ -378,7 +378,7 @@ def snapshot(full: bool = False) -> dict:
         rows["提炼覆盖"] = (
             "OK" if not _todo else "WARN",
             "%d 条有素材却没提炼" % _todo,
-            "跑 kb derive --tier knowledge" if _todo else "",
+            "要跑 kb derive --tier knowledge" if _todo else "",
         )
     except Exception as e:
         rows["提炼覆盖"] = ("WARN", "-", str(e)[:50])
