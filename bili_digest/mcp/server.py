@@ -966,7 +966,7 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
         query: 检索问题或关键词
         top_k: 返回条数（默认 8）
         item_uid: 限定单个条目，如 bilibili:BV1xxxxx
-        kinds: 限定内容块类型，逗号分隔，可选 subtitle/danmaku/comment/meta
+        kinds: 限定内容块类型，逗号分隔（subtitle_seg/seg_summary/summary/key_points/insights/audience/subtitle/danmaku/comment/meta）。省略时不硬过滤 —— 由检索按疑问类型软加权，「怎么做」类会偏向步骤块；硬过滤会误杀教程视频的 summary。要精确控制就显式指定，例如只看提炼产物：summary,key_points,insights
         since: 起始时间，如 7d / 30d / last_week / 2026-01-01
         until: 结束时间，省略表示到现在
         time_field: 按哪个时间过滤，saved_at(收藏时间) 或 published_at(发布时间)
