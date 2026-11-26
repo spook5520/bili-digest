@@ -127,14 +127,23 @@ def _remember_cite_hashes(con, uid: str, cites) -> int:
             ids.append(i)
     if not ids:
         return 0
+    # 主键是 (block_id, hash)，不是 block_id 单独一个。
+    #
+    # 为什么（2026-11-27）：content_block.id 会被复用，同一个 id 先后指向不同的块。
+    # 原来只按 block_id 存，INSERT OR REPLACE 让新块的哈希直接顶掉旧的 —— 等到
+    # fix_cites 拿指纹去回查，读到的是「新块自己」，于是判「指针没坏」而一个都修不了
+    # （实测指纹命中 0 处，而它本应是四种证据里最可靠的一种）。
+    # 复合主键保住历史：一个 id 指向过的每个块各留一行。
     con.execute("CREATE TABLE IF NOT EXISTS cite_hash ("
-                "block_id INTEGER PRIMARY KEY, item_uid TEXT, hash TEXT, created_at INTEGER)")
+                "block_id INTEGER, item_uid TEXT, hash TEXT, created_at INTEGER, "
+                "PRIMARY KEY (block_id, hash))")
     n = 0
     ph = ",".join("?" * len(ids))
     for bid, kind, off, seq, text in con.execute(
             "SELECT id, kind, offset_sec, seq, text FROM content_block WHERE id IN (%s)" % ph,
             ids):
-        con.execute("INSERT OR REPLACE INTO cite_hash VALUES(?,?,?,?)",
+        # OR IGNORE：同一个 (id, hash) 记一次就够，历史上不同的哈希各自保留。
+        con.execute("INSERT OR IGNORE INTO cite_hash VALUES(?,?,?,?)",
                     (bid, uid, _bh(kind, text, off, seq), now_sec()))
         n += 1
     con.commit()

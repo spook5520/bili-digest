@@ -67,12 +67,20 @@ def _blocks(con, uid: str) -> list:
 
 
 def _hash_map(con) -> dict:
-    """旧块 id → 当时记下的内容哈希。cite_hash 只有两千多行，一次读进内存。"""
+    """旧块 id → 它先后指向过的每一个内容哈希。
+
+    一个 id 可以有多条：content_block.id 会被复用，同一个号先后代表不同的块。
+    只留最新一条的话，指着旧块的引用拿到的就是新块自己的哈希，看上去「指针没坏」，
+    实际指向错了地方 —— 指纹这条证据因此一条都修不了（实测 0 处）。
+    """
+    out = {}
     try:
-        return {r[0]: r[1] for r in con.execute(
-            "SELECT block_id,hash FROM cite_hash WHERE hash IS NOT NULL AND hash != ''")}
+        for bid, h in con.execute(
+                "SELECT block_id,hash FROM cite_hash WHERE hash IS NOT NULL AND hash != ''"):
+            out.setdefault(bid, []).append(h)
     except Exception:
         return {}   # 老库没这张表时退化成原来的引文-only 行为
+    return out
 
 
 def _block_index(blocks) -> tuple:
@@ -99,15 +107,22 @@ def _hash_candidate(by_hash, by_id, hash_map, cid, q):
     None（没有该 hash 证据，或命中不唯一，交给引文回查）。
     不按块 id 去重就没法判断唯一性 —— 同一段文本可能被拆成多个块。
     """
-    h = hash_map.get(cid)
-    if not h:
+    hs = hash_map.get(cid)
+    if not hs:
         return None, None
     cur = by_id.get(cid)
-    if cur is not None and cur.get("hash") == h:
-        # 指针没坏：id 还在、内容也没变。hash 没带来新信息 —— 此时若
-        # q 对不上，说明引文本来就来自别处，hash 也救不了；若 q 为空，
-        # 那是「无从验证」而非「可修复」。别把它算成战果。
+    cur_hash = cur.get("hash") if cur else None
+    # 排除当前块自己的哈希：它证明的是「这个 id 现在就是这块」，不是「当初指的是哪块」。
+    # 留着它会把「指针恰好指对」和「指针曾被复用」混成一种情况，前者因此永远挡住后者。
+    candidates = [h for h in hs if h != cur_hash]
+    if not candidates:
         return None, None
+    h = candidates[0]
+    for cand in candidates:
+        ids = by_hash.get(cand) or set()
+        if len(ids) == 1:
+            h = cand
+            break
     ids = by_hash.get(h) or set()
     if len(ids) != 1:
         return None, None
