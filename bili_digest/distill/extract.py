@@ -1428,14 +1428,36 @@ def extract_item(con, uid: str, force: bool = False,
 
 
 def get_derived(con, uid: str) -> dict:
-    """读回某条目的提炼结果"""
+    """读回某条目的提炼结果
+
+    cites 里每条 dict 型引用补一个 verified：带 quote 的为 True，只有 id 的为 False。
+
+    为什么在读取端补（2026-11-27）：库里现存 3047 条旧格式引用（只有 id、没有原文），
+    它们无从验证也无从修复 —— 重提炼实测只救回 4 条（试了 94 条，其余素材不足或超时）。
+    写入端补不上，那就让读的人看见：哪条能查回原文，哪条只是一个可能指错的指针。
+
+    纯 int 的引用保持原样，不转成 dict：下游 fc._id_of / fc._quote_of 两种形态都认，
+    改形态只会多一处漂移的风险，换不来额外信息（是不是 dict，本身就是答案）。
+    """
     out = {}
     for r in con.execute("SELECT kind,content,evidence FROM derived WHERE item_uid=?",
                          (uid,)):
         try:
-            out[r["kind"]] = json.loads(r["content"])
+            v = json.loads(r["content"])
         except Exception:
             out[r["kind"]] = r["content"]
+            continue
+        if isinstance(v, list):
+            for it in v:
+                if not isinstance(it, dict):
+                    continue
+                cs = it.get("cites")
+                if not isinstance(cs, list):
+                    continue
+                for c in cs:
+                    if isinstance(c, dict) and "verified" not in c:
+                        c["verified"] = bool(str(c.get("quote") or "").strip())
+        out[r["kind"]] = v
     return out
 
 
