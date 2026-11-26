@@ -118,8 +118,11 @@ def _triage(kb_path) -> dict:
                     SELECT l.item_uid, l.score, i.title
                     FROM lifecycle l LEFT JOIN item i ON i.uid=l.item_uid
                     WHERE l.score < ?
+                      AND l.tier != 'discarded'
                       AND l.item_uid NOT LIKE 'canary:%'
                     ORDER BY l.score ASC LIMIT 10""", (_DT,))]
+        # 已丢弃的不再催：它们已经过了这道闸，报出来是重复劳动（实测那 7 条
+        # 一直在 discarded 档，却天天出现在「低于丢弃阈值」里）。
         # 判卷：gate 的四档结论比「各档多少条」有用 —— 后者只说有多少，前者说其中多少条站得住。
         # 只读（apply 要人点头），并且包在 try 里：判卷比计数慢，它失败不该让整份 triage 丢掉。
         try:
