@@ -38,7 +38,7 @@ def cmd_gate(a) -> None:
 
         r = G.plan(con, a.tier)
         print("  规则版本 %s · %s 档 %d 条" % (r["rule_version"], r["tier"], r["total"]))
-        for k in ("validated", "provisional", "reject", "manual"):
+        for k in ("validated", "provisional", "reject", "unverified", "manual"):
             if r["verdicts"].get(k):
                 print("    %-12s %3d" % (k, r["verdicts"][k]))
         for tag, key in (("回 raw 的原因", "reject"), ("降 provisional 的原因", "provisional")):

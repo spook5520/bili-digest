@@ -163,7 +163,11 @@ def judge(m: dict) -> list:
     if m.get("cites", 0) == 0:
         fails.append(("traceability", g["level"], "没有引用"))
     elif m.get("with_quote", 0) == 0:
-        fails.append(("traceability", g["level"], "引用无 quote，不可验证"))
+        # 旧格式（cites 只有 id 没有 quote）：信息当初就没写进库，无从验证也无从修复。
+        # 注释已写明「它量的是提炼批次，不是可信度」—— 把格式欠账记成内容问题，
+        # 会让重新提炼之前的每一条都被误降级。单独归为 unverified：仍留 knowledge，
+        # 不参与降级，等 --force 重新提炼补齐。
+        fails.append(("traceability", "unverified", "引用无 quote（旧格式，无从验证）"))
     elif (m.get("ok_rate") or 0) < g["min_ok_rate"]:
         fails.append(("traceability", g["level"],
                       "可回查率 %.2f < %.2f" % (m["ok_rate"] or 0, g["min_ok_rate"])))
@@ -191,8 +195,11 @@ def evaluate(con, tier: str = "knowledge") -> list:
             verdict = "manual"
         elif any(f[1] == "hard" for f in fails):
             verdict = "reject"
-        elif fails:
+        elif any(f[1] == "soft" for f in fails):
             verdict = "provisional"
+        elif fails:
+            # 只剩 unverified：格式欠账，不是内容问题。不写库，只在汇报里单列。
+            verdict = "unverified"
         else:
             verdict = "validated"
         out.append({"uid": uid, "metrics": m, "fails": fails,
