@@ -120,7 +120,23 @@ def _triage(kb_path) -> dict:
                     WHERE l.score < ?
                       AND l.item_uid NOT LIKE 'canary:%'
                     ORDER BY l.score ASC LIMIT 10""", (_DT,))]
-        return {"tiers": tiers, "need_distill": need, "discardable": disc}
+        # 判卷：gate 的四档结论比「各档多少条」有用 —— 后者只说有多少，前者说其中多少条站得住。
+        # 只读（apply 要人点头），并且包在 try 里：判卷比计数慢，它失败不该让整份 triage 丢掉。
+        try:
+            from bili_digest.quality.gate import plan as _gate_plan
+            # gate 按列名读行（row["verdict"]），这条连接默认给的是元组 —— 不设 row_factory
+            # 会抛 TypeError，而 try 会把整个判卷吞成 {}（实测踩过）。用完还原，
+            # 别的读者仍按位置取。
+            saved_factory = con.row_factory
+            con.row_factory = sqlite3.Row
+            try:
+                verdicts = _gate_plan(con, "knowledge").get("verdicts") or {}
+            finally:
+                con.row_factory = saved_factory
+        except Exception:
+            verdicts = {}
+        return {"tiers": tiers, "need_distill": need, "discardable": disc,
+                "verdicts": verdicts}
     except Exception as e:
         return {"error": "%s: %s" % (type(e).__name__, str(e)[:80])}
     finally:
