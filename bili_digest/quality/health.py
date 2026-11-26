@@ -735,14 +735,22 @@ def snapshot(full: bool = False) -> dict:
             _d["runs"] += _n
             if (_status or "").lower() not in ("ok", "pass", "✓"):
                 _d["bad"] += _n
-        _silent = [k.split(":", 1)[1] for k, d in _agg.items() if d["runs"] >= 5 and d["bad"] == 0]
-        _stuck = [k.split(":", 1)[1] for k, d in _agg.items() if d["runs"] >= 5 and d["bad"] == d["runs"]]
-        _live = len([k for k, d in _agg.items() if d["runs"] >= 5]) - len(_silent) - len(_stuck)
+        # 把自己排除在外（2026-11-27）：这项检查报告的是「别的检查有没有变化」，
+        # 而它自己的结论几乎总是 WARN（库里总有几项长期为真），于是它必然把自己
+        # 算进「永远WARN」——一个自指的噪音位，每轮都占着一个名额。
+        _self = 'health:检查存活'
+        _seen = [k for k, d in _agg.items() if d["runs"] >= 5 and k != _self]
+        _silent = [k.split(":", 1)[1] for k in _seen if _agg[k]["bad"] == 0]
+        _stuck = [k.split(":", 1)[1] for k in _seen if _agg[k]["bad"] == _agg[k]["runs"]]
+        _live = len(_seen) - len(_silent) - len(_stuck)
         _detail = "永远OK %d · 永远WARN %d · 有变化 %d" % (len(_silent), len(_stuck), _live)
         if _silent:
             _detail += "（永远OK: %s）" % "、".join(_silent[:3])
         if _stuck:
-            _detail += "（永远WARN: %s）" % "、".join(_stuck[:2])
+            # 全部列出，不只前两个（2026-11-27）：这 6 项是「判据永远为真」的常态项，
+            # 名字本身就是结论 —— 看到「内容层密度、表示一致性」就知道不用天天查，
+            # 看到一个新名字才知道该动。只报数量等于每天重新问一遍「是哪 6 个」。
+            _detail += "（永远WARN: %s）" % "、".join(_stuck)
         # 永远不变的那几项不携带信息 —— 无论红还是绿。
         rows["检查存活"] = ("OK" if not (_silent or _stuck) else "WARN", _detail,
                           "永远OK 可能是判据写宽或读不到；永远WARN 可能是判据永远为真")
