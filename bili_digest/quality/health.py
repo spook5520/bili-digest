@@ -96,6 +96,16 @@ def shell_stats(con) -> dict:
         len(recent_never), len(stale_never), len(failed))
     if other:
         note += " · 其它 %d" % other
+    # 动作词必须写进 detail，否则这条永远推不出去。
+    #
+    # 2026-11-27 实测：9 项检查里只推 2 项（字幕串数据、主题具体度），而这一项
+    # 「待办 1458」是唯一「做了有回报」的——≤1 年且从未尝试，触达率 31.8%/9.6%——
+    # 却因为数字写在 value 里被静默。actionable() 只看 title + detail，
+    # 而 detail 原来只有数字，一个动作词都没有。
+    #
+    # 含义相反的照抄最糟：这里不是「有人做错了什么」，是「排队就有」。
+    if recent_never:
+        note += " · 要重抓才有的读（受风控约束，一晚几十条）"
     return {"total": total, "empty": len(empty), "never": len(never),
             "recent_never": len(recent_never), "stale_never": len(stale_never),
             "failed": len(failed), "other": other, "pct": pct, "note": note}
