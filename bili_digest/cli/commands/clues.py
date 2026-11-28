@@ -90,7 +90,7 @@ def cmd_clues(a) -> None:
     _exp = getattr(a, "export", None)
     if _exp:
         _rows = []
-        for _bv, _hits in sorted(missing.items(), key=lambda kv: -len(kv[1])):
+        for _bv, _hits in sorted(missing.items(), key=lambda kv: (-len(kv[1]), kv[0])):
             _ks = {k for _u, k in _hits}
             _t = 1 if "meta" in _ks else (
                 2 if (_ks & {"key_points", "summary", "insights"}) else 3)
@@ -130,7 +130,12 @@ def cmd_clues(a) -> None:
             print("   第 %d 层 %-22s %4d 个" % (t, label, len(tiers[t])))
     print()
 
-    show = [(t, x) for t in (1, 2, 3) if (tier in (0, t)) for x in sorted(tiers[t], key=lambda y: -y[1])]
+    # ★ 同分时按 BV 排（2026-11-28）。只有 -y[1] 一个键时，同分的项保持 dict 插入顺序，
+    #   而插入顺序取决于 content_block 的扫描顺序 —— 没有 ORDER BY，SQLite 每次可能不同。
+    #   实测连跑三次 clues，前 5 条的第 5 位在 BV1v7Z3YVEC6 / BV1iifDYtEsP 之间摇摆，
+    #   前 4 条顺序也在变。discover 按 maxItems=5 截断后算签名，集合一变签名就变，
+    #   于是每 6 小时报一次几乎相同的候选。BV 是天然唯一键，用它把顺序钉死。
+    show = [(t, x) for t in (1, 2, 3) if (tier in (0, t)) for x in sorted(tiers[t], key=lambda y: (-y[1], y[0]))]
     if not show:
         print("  这一层没有候选。")
         con.close()
