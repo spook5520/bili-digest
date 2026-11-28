@@ -367,6 +367,8 @@ def main() -> int:
                         "转写可能慢 20~80%%）")
     p.add_argument("--no-index", action="store_true", help="只写块，不建向量索引")
     p.add_argument("--dry", action="store_true", help="只看时长/估算/依赖，不下载不转写")
+    p.add_argument("--json", action="store_true",
+                   help="机器可读输出（配合 --queue / --list）；给 Agent 或编排器消费")
     p.set_defaults(fn=cmd_asr)
 
     p = sub.add_parser("visual",

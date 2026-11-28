@@ -22,6 +22,29 @@ def cmd_asr(a) -> None:
     try:
         av = A.available()
 
+        # 机器可读分支：编排器要的是「该转哪几条、每条多大代价」，不是一张给人看的表。
+        # 只加 --json 而不是另开一个子命令 —— 判据和排序都在下面的 queue()/candidates() 里，
+        # 复制一份出来就会在改判据时分叉。
+        if a.json:
+            import json as _json
+            if a.list:
+                rows = A.candidates(con, limit=a.limit,
+                                    hi=int((a.max_minutes or 30) * 60))
+                print(_json.dumps({"mode": "list", "n": len(rows), "items": rows},
+                                  ensure_ascii=False))
+            else:
+                max_sec = None if a.all else (a.max_minutes or 30) * 60
+                q = A.queue(con, limit=a.limit, max_sec=max_sec)
+                keep = ("uid", "title", "duration_sec", "eff_sec", "est_min",
+                        "tier", "n_danmaku", "n_comment")
+                print(_json.dumps({
+                    "mode": "queue", "n": q["n"],
+                    "total_min": round(q["total_min"], 1),
+                    "audio_sec": q["audio_sec"],
+                    "items": [{k: r.get(k) for k in keep} for r in q["items"]],
+                }, ensure_ascii=False))
+            return
+
         if a.queue:
             max_sec = None if a.all else (a.max_minutes or 30) * 60
             q = A.queue(con, limit=a.limit, max_sec=max_sec)
