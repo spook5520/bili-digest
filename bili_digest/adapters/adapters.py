@@ -488,6 +488,16 @@ class ZhihuAdapter(Adapter):
         # 会得到 'zhihu:https://zhuanlan.zhihu.com/p/551340932'，里面带 :// 与 /，
         # 实测已写成过一条这样的脏记录。url 字段另存完整链接。
         slug = self._slug(url)
+        # ★ 发布时间与作者从抓取器的 md 头里取（2026-11-28 修）。
+        #   这两行是 zhihu-scraper render.py:637-640 写的：
+        #     > 作者：xxx
+        #     > 发布时间：2024-01-15
+        #   而 _strip_front 会把以 ">" 开头的行当元信息丢掉 —— 所以必须在这之前读。
+        #
+        #   原来硬编码 published_at: 0，后果实测：zhihu:p/551340932 的时间显示成 "?"，
+        #   且 trends.first_mention 按 published_at 排序时它永远排最前（0 最小），
+        #   把「谁最早讲了这个」答成最早入库的那条。全库 published_at=0 共 4 条。
+        _author, _pub = self._meta_from_text(text)
         item = {
             "uid": "zhihu:" + slug,
             "platform": "zhihu",
@@ -495,8 +505,8 @@ class ZhihuAdapter(Adapter):
             "title": title,
             "url": url,
             "author_uid": "",
-            "author_name": "",
-            "published_at": 0,
+            "author_name": _author,
+            "published_at": _pub,
             "duration_sec": None,
             "language": "zh",
             "extras": {"source": "zhihu-scraper", "body_chars": len(body)},
@@ -526,6 +536,33 @@ class ZhihuAdapter(Adapter):
                     "c" if "/column/" in parsed.path else "z")))
         tail = parsed.path.rstrip("/").rsplit("/", 1)[-1]
         return f"{kind}/{tail}"
+
+    @staticmethod
+    def _meta_from_text(text: str) -> tuple[str, int]:
+        """从抓取器写的 md 头里取 (作者, 发布时间戳)
+
+        格式由 zhihu-scraper/render.py 决定：
+            > 作者：张三
+            > 发布时间：2024-01-15
+        取不到就返回 ("", 0) —— 0 会让 _fmt_date 显示 "?"，那是诚实的结果，
+        比编一个当前时间好。
+        """
+        import datetime as _dt
+        import re as _re
+        head = text[:2000]
+        author = ""
+        m = _re.search(r"^>\s*作者[：:]\s*(.+?)\s*$", head, _re.M)
+        if m:
+            author = m.group(1)[:60]
+        pub = 0
+        m = _re.search(r"^>?\s*发布时间[：:]\s*(\d{4})-(\d{2})-(\d{2})", head, _re.M)
+        if m:
+            try:
+                pub = int(_dt.datetime(int(m.group(1)), int(m.group(2)),
+                                       int(m.group(3))).timestamp())
+            except ValueError:
+                pub = 0
+        return author, pub
 
     @staticmethod
     def _strip_front(text: str) -> str:
@@ -577,8 +614,71 @@ class ZhihuAdapter(Adapter):
         raise NotImplementedError("zhihu-scraper 不支持作者主页，因此无法枚举投稿。")
 
 
+def _strip_douyin_body(text: str) -> str:
+    """去掉笔记正文里的标题行与裸 URL。
+
+    标题已在 frontmatter，URL 已是 source_url；留着它们只会让同一句话在检索里
+    出现两次，而且标题行的信息量远低于正文。
+    """
+    keep: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            keep.append("")
+            continue
+        if s.startswith("#"):
+            continue
+        if s.startswith(("http://", "https://")) and " " not in s:
+            continue
+        keep.append(line)
+    out: list[str] = []
+    for line in keep:
+        if line == "" and out and out[-1] == "":
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def _read_douyin_md(path: Path) -> dict | None:
+    """把一篇采集器笔记读成适配器要的记录。
+
+    frontmatter 是固定的 key: "value" 九行，为它引 yaml 依赖不划算，逐行解析即可；
+    值两侧的引号要剥掉，否则标题会带引号进 title。
+    """
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if not text.startswith("---"):
+        raise ValueError("没有 frontmatter")
+    end = text.find("\n---", 3)
+    if end < 0:
+        raise ValueError("frontmatter 未闭合")
+    front, body = text[3:end], text[end + 4:]
+    meta: dict[str, str] = {}
+    for line in front.splitlines():
+        if ":" not in line:
+            continue
+        k, _, v = line.partition(":")
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        meta[k.strip()] = v
+    aid = meta.get("aweme_id", "").strip()
+    if not aid:
+        return None
+    title = meta.get("title", "").strip()
+    return {
+        "aweme_id": aid,
+        "title": title,
+        "desc": title,
+        "author": {"nickname": meta.get("author", "").strip()},
+        "url": meta.get("source_url", "").strip(),
+        "observed_at": meta.get("observed_at", "").strip(),
+        "body": _strip_douyin_body(body),
+        "source": "douyin-md",
+    }
+
+
 class DouyinAdapter(Adapter):
-    """抖音：只读 JSONL，不做采集。
+    """抖音：只读 JSONL 或采集器的 Markdown 目录，不做采集。
 
     ★ 为什么不在这里抓（2026-11-28 决定）：
       抖音 Web 要 a_bogus 签名 + 设备指纹，硬逆接口既脆弱又违规。可行路线是真实
@@ -611,11 +711,44 @@ class DouyinAdapter(Adapter):
         self._by_id: dict[str, dict] = {}
         path = (cred or {}).get("input")
         if path:
-            self._load(Path(path))
+            p = Path(path)
+            # 两种输入：外部采集器的 JSONL，或 douyin-favorites-to-knowledge 产出的
+            # Markdown 目录。后者字段更少（没有播放量、没有评论），但那是现成的，
+            # 不需要中间再转一道 —— 少一道转换就少一个失败点。
+            if p.is_dir():
+                self._load_md_dir(p)
+            else:
+                self._load(p)
+
+    def _load_md_dir(self, root: Path) -> None:
+        """读 douyin-favorites-to-knowledge 的 Markdown 目录。
+
+        frontmatter 带 aweme_id / title / author / source_url / observed_at，
+        正文是「原始材料」。字段比 JSONL 契约少：没有 statistics 与 comments，
+        所以 meta 块权重为空而不是 0 —— 没数据 ≠ 0 播放。
+        """
+        files = sorted(root.glob("*.md"))
+        if not files:
+            raise RuntimeError(f"抖音 Markdown 目录里没有 .md：{root}")
+        skipped = 0
+        for f in files:
+            try:
+                rec = _read_douyin_md(f)
+            except (OSError, ValueError):
+                skipped += 1
+                continue
+            if rec:
+                self._by_id[rec["aweme_id"]] = rec
+            else:
+                skipped += 1
+        if not self._by_id:
+            raise RuntimeError(
+                f"抖音 Markdown 目录里没有可解析的笔记：{root}（{len(files)} 个 .md 全部跳过）")
+        self._md_skipped = skipped
 
     def _load(self, path: Path) -> None:
         if not path.is_file():
-            raise RuntimeError(f"抖音 JSONL 不存在：{path}")
+            raise RuntimeError(f"抖音数据不存在：{path}")
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             line = line.strip()
             if not line or line.startswith("#"):
@@ -647,8 +780,8 @@ class DouyinAdapter(Adapter):
             "uid": f"douyin:{aid}",
             "platform": "douyin",
             "item_id": aid,
-            "title": (rec.get("desc") or "").strip()[:120] or f"抖音 {aid}",
-            "url": f"https://www.douyin.com/video/{aid}",
+            "title": (rec.get("title") or rec.get("desc") or "").strip()[:120] or f"抖音 {aid}",
+            "url": rec.get("url") or f"https://www.douyin.com/video/{aid}",
             "author_uid": str(author.get("uid") or ""),
             "author_name": author.get("nickname") or "",
             "published_at": rec.get("create_time") or 0,
@@ -667,11 +800,17 @@ class DouyinAdapter(Adapter):
             out.append({"kind": KIND_META, "text": desc, "offset_sec": None,
                         "seq": 0, "author": None,
                         "weight": stats.get("play_count")})
+        # Markdown 输入带整篇正文；JSONL 通常没有。正文与 desc 重复时就不再单列一块，
+        # 否则同一段话进两次检索。
+        body = (rec.get("body") or "").strip()
+        if body and body != desc:
+            out.append({"kind": KIND_BODY, "text": body, "offset_sec": None,
+                        "seq": len(out), "author": None, "weight": None})
         transcript = (rec.get("transcript") or "").strip()
         if transcript:
             out.append({"kind": KIND_SUBTITLE, "text": transcript, "offset_sec": None,
-                        "seq": 1, "author": None, "weight": None})
-        seq = 2
+                        "seq": len(out), "author": None, "weight": None})
+        seq = len(out)
         for c in (rec.get("comments") or []):
             text = (c.get("text") or "").strip()
             if not text:

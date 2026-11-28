@@ -112,5 +112,74 @@ class TestDouyinBoundary(unittest.TestCase):
                 call()
 
 
+class TestDouyinMarkdownDir(unittest.TestCase):
+    """采集器产出的 Markdown 目录 —— 现成输入，不必中间再转一道 JSONL。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        (self.dir / "collection-111.md").write_text(
+            '---\n'
+            'aweme_id: "111"\n'
+            'title: "标题一"\n'
+            'author: "某作者"\n'
+            'source_url: "https://www.douyin.com/video/111"\n'
+            'observed_at: "2026-11-28T12:45:41+00:00"\n'
+            'tags: []\n'
+            'source: "collection"\n'
+            'transcript_status: "not_requested"\n'
+            '---\n\n'
+            '# 标题一\n\n## 原始材料\n\n### 原始描述\n\n标题一\n\n'
+            '## Source\n\nhttps://www.douyin.com/video/111\n',
+            encoding="utf-8")
+        (self.dir / "collection-222.md").write_text(
+            '---\n'
+            'aweme_id: "222"\n'
+            'title: "标题二"\n'
+            'author: "另一作者"\n'
+            'source_url: "https://www.douyin.com/video/222"\n'
+            '---\n\n'
+            '# 标题二\n\n## 原始材料\n\n### 原始描述\n\n'
+            '这是一段比标题长得多的正文，讲了华容道的状态空间图。\n',
+            encoding="utf-8")
+        (self.dir / "broken.md").write_text("没有 frontmatter", encoding="utf-8")
+        self.a = DouyinAdapter({"input": str(self.dir)})
+
+    def tearDown(self):
+        for f in self.dir.iterdir():
+            f.unlink()
+        self.dir.rmdir()
+
+    def test_reads_both_notes_and_skips_broken(self):
+        self.assertEqual(len(self.a._by_id), 2)
+        self.assertEqual(self.a._md_skipped, 1)
+
+    def test_frontmatter_quotes_are_stripped(self):
+        it = self.a.fetch_item("111")
+        self.assertEqual(it["title"], "标题一")          # 不是 '"标题一"'
+        self.assertEqual(it["author_name"], "某作者")
+        self.assertEqual(it["url"], "https://www.douyin.com/video/111")
+
+    def test_body_repeated_from_title_yields_only_meta(self):
+        # 正文与标题重复时不再单列 body，否则同一句话进两次检索。
+        kinds = [b["kind"] for b in self.a.fetch_blocks("111")]
+        self.assertEqual(kinds, ["meta"])
+
+    def test_real_body_becomes_a_body_block(self):
+        bl = self.a.fetch_blocks("222")
+        self.assertEqual([b["kind"] for b in bl], ["meta", "body"])
+        self.assertIn("华容道", bl[1]["text"])
+        self.assertNotIn("## ", bl[1]["text"])           # 标题行被剥掉
+        self.assertNotIn("https://", bl[1]["text"])      # 裸 URL 被剥掉
+
+    def test_empty_directory_refuses_loudly(self):
+        empty = Path(tempfile.mkdtemp())
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                DouyinAdapter({"input": str(empty)})
+            self.assertIn("没有 .md", str(ctx.exception))
+        finally:
+            empty.rmdir()
+
+
 if __name__ == '__main__':
     unittest.main()
