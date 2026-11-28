@@ -556,6 +556,20 @@ def kb_ask(question: str, top_k: int = 8, with_web: bool = False) -> str:
 
     con = _con()
     try:
+        # ★ 标识符（UID / BV）先接管 —— 必须【在检索之前】（2026-11-28 加）。
+        #
+        #   实测：问「收藏夹有 UID:1703875863 的视频吗」，语义检索返回 3 条无关
+        #   视频（MC 光影 → 收藏夹整理工具 → QQ 登录），verdict 却是 "yes"
+        #   （理由是「top1 命中 3/5 个实义词」）—— 数字串没有语义，检索只能找到
+        #   「碰巧共现」的块。而精确 SQL 命中的 2 条，一条都没进候选。
+        #
+        #   同一问题更早的一次答「没有」，依据是当时只有 1296 条 item 的部分索引。
+        #   所以这条路径除了精确匹配，还必须带 coverage（条数 + 同步时间），
+        #   让「没有」有边界。见 bili_digest/retrieve/identifiers.py。
+        from bili_digest.retrieve import identifiers as _idf
+        _ident = _idf.answer(con, question)
+        if _ident is not None:
+            return _jsonl(_ident)
         vi = _get_index()
         # ★ 走 retrieve(block) 而不是 rc.hybrid（2026-11-04 改）。
         #
@@ -978,6 +992,22 @@ def kb_search(query: str, top_k: int = 8, item_uid: "str | None" = None,
     """
     from bili_digest.retrieve import rag_core as rc
     from bili_digest.retrieve import temporal as tp
+
+    # ★ 标识符（UID / BV）先接管 —— 与 kb_ask 同一判据（2026-11-28 加）。
+    #   检索层对数字/ID 只能给「碰巧共现」的块，那不是「就是这个 UP / 这条视频」。
+    #   调用方传了 item_uid 时以调用方为准，不在这里改写范围。
+    #   先 parse 再开连接：普通查询不该为这条路径多开一次 sqlite。
+    if not item_uid:
+        from bili_digest.retrieve import identifiers as _idf
+        if _idf.parse_identifier(query):
+            _c = _con()
+            try:
+                _ident = _idf.answer(_c, query)
+            finally:
+                _c.close()
+            if _ident is not None:
+                _ident["query"] = query
+                return _jsonl(_ident)
 
     # ── 条目级 / 主题级：交给统一入口做聚合 ──
     if granularity in ("item", "topic"):

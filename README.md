@@ -665,6 +665,13 @@ agent 可以先 `kb_search` 找、`kb_expand` 展开前后文、`kb_item` 取整
 | `kb_stats` | 规模与覆盖统计 |
 | `kb_annotate` | 读写「我的思考」批注（省略 text 为只读） |
 
+> **UID / BV 号这类标识符不走检索**：`kb_ask` / `kb_search` 在检索之前就按
+> `item.author_uid` / `item.item_id` 精确匹配（再对 `shelf.db` 的 `upper_mid` /
+> `bvid` 交叉一次），结论同时带覆盖度（条目数 + 收藏夹同步时间）。
+> 数字串没有语义，交给向量检索只会召回「碰巧共现」的块 —— 实测问
+> 「收藏夹有 UID:1703875863 的视频吗」，语义路径返回 3 条无关视频且判「够」，
+> 而精确匹配的 2 条一条都没进候选。
+
 > **弹幕密度（判「在叫好还是争论」）不在这个表里** —— 它只有 CLI 入口
 > （`kb highlights <uid>`），`mcp/server.py` 里那个同名函数没有注册成 MCP 工具。
 
