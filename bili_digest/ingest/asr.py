@@ -710,12 +710,15 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
     这些数字就是这条路成败的判据（CPU 转写速度），不要替换成估算。
     """
     out = {"uid": item_uid, "ok": False}
-    item = con.execute("SELECT item_id, title, duration_sec FROM item WHERE uid=?",
+    item = con.execute("SELECT item_id, title, duration_sec, url FROM item WHERE uid=?",
                        (item_uid,)).fetchone()
     if not item:
         out["error"] = f"库里没有这条：{item_uid}"
         return out
-    item_id, title, dur = item[0], (item[1] or ""), (item[2] or 0)
+    # url 必须一起取：download_audio 的兜底按 paths.PLATFORM 拼地址，而那是全局的
+    # bilibili，于是抖音条目会被拼成 bilibili.com/video/<抖音id>，yt-dlp 报
+    # Unsupported URL —— 看着像「抖音下载不了」，实际地址根本不是抖音的。
+    item_id, title, dur, item_url = item[0], (item[1] or ""), item[2], item[3]
     out["title"] = title
     out["duration_sec"] = dur
 
@@ -762,7 +765,7 @@ def asr_item(con, item_uid: str, *, model: str = DEFAULT_MODEL,
         out["download"] = {"path": src, "seconds": 0.0, "reused": True}
     else:
         log(f"  [1/4] 下音频 {item_id} …")
-        d = download_audio(item_id)
+        d = download_audio(item_id, url=item_url)
         out["download"] = d
         log(f"        {d['bytes'] / 1048576:.1f} MB · {d['seconds']:.1f}s"
             + ("（复用已有）" if d.get("reused") else ""))
