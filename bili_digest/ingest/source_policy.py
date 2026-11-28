@@ -1,36 +1,37 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""来源准入 —— 哪些 shelf 来源允许进知识库、报成「收藏新增」。
+"""来源准入 —— 搬运 UP 的合集不进知识库。
 
 用户规则（2026-11-28）：
 
     「请制定这类搬运视频全部禁止收藏和进库的规则」
     「原来如此那你只需要避免这类合集进库」
+    「合集不进库不进是哪些？你一刀切了吗」
 
-背景（live 库实测）：某搬运 UP 的内容在库里 834 条，其中只有 3 条在用户的
-默认收藏夹，其余 831 条全部来自「合集」整包同步。也就是说，把内容灌进库的
-不是用户的收藏动作，而是合集同步 —— 合集是 UP 的整季投稿包，不是
-「我决定要留」。
+第一版按「所有合集都不进库」实现，用户随即追问是否一刀切 —— 确实切宽了：
+live 库有 228 个有内容的合集，其中 200 个是音乐 / 游戏 / 原创向
+（合集·摇滚/乐队、合集·电音、合集·我的世界…），只有搬运 UP 的 28 个是该挡的。
+所以判据从「来源类型」收窄成「来源类型 + 搬运特征」：
 
-所以规则落在【来源层】而不是内容层：
+    搬运特征：标题以「| 原频道名」结尾 ——
+    搬运号把原标题译成中文、用竖线接原频道，如
+        「Windows 软件冰山图 | Bog」
+        「生命不能承受之重! 制作一套超重的钨金属套装 | NileBlue」
+    实测（2026-11-28，live shelf.db）：该 UP 1020 条里 850 条命中（83.3%），
+    其余 40 个 UP 最高 1.8%（327247876 的 132 条里 2 条）。
+    所以「一个 UP 的 shelf 内容 >= 50% 命中、且样本 >= 8 条」判为搬运 UP。
 
-    允许进库的来源：
-        收藏夹（正 id）· 稍后再看（-1）· 专栏（-2）· 私信发来（-3）
-    不允许：
-        合集（season，-(1000000 + season_id)）—— 不写 knowledge.db，
-        也不进「本地库还没有」队列。
+规则：
+    搬运 UP 的合集不进 knowledge.db、不进「收藏新增」队列；
+    其他 UP 的合集照旧导入；
+    用户亲手收藏的条目（收藏夹 / 稍后再看 / 专栏 / 私信）无论作者是谁
+    都照常导入 —— 包括那 3 条（其中 1 条同时挂在搬运 UP 的合集下）。
 
-为什么不做「内容判搬运」（读简介找 YouTube 链接 / 转载署名）：
-  · 合集同步写进 shelf 的 video.intro 是空串（sync_seasons 只拿标题与统计），
-    import 时没有简介可读；
-  · 逐条抓简介再判，是把一个结构问题变成 N 次网络请求，还会因简介里
-    顺口提一句 YouTube 而误杀原创；
-  · 而合集与其它来源在 shelf.db 里本来就有明确的结构差别（folder_id 符号），
-    用它做判据不需要猜。
-
-用户亲手收藏的条目不受影响：它带收藏夹 membership，即使同时也挂在某个
-合集下，仍按收藏处理 —— 实测那 3 条正是「收藏 + 合集」双挂。
+已知局限（诚实说）：标题不带「| 原频道」后缀的搬运内容识别不到。这是启发式，
+不是保证；发现漏网时补一条规则即可，不把判据写死成某个 mid 的拉黑。
 """
+
+import re
 
 # folder_id 约定（shelf.db.folder / membership）。
 #
@@ -45,6 +46,17 @@ SEASON_ID_BASE = -1_000_000
 
 _INGEST_IDS = (TOVIEW_FOLDER_ID, ARTICLES_FOLDER_ID, SHARE_FOLDER_ID)
 
+# 搬运判定：标题末尾的「| 原频道名」。
+#
+# 要求竖线后是拉丁字母开头的 3~30 字符频道名，所以正常的「中文 | 中文」
+# 副标题不会命中；而搬运号几乎都用这个格式标注原频道。
+_MIRROR_TITLE = re.compile(
+    r"[|｜]\s*[A-Za-z][A-Za-z0-9 .'&+_\-]{2,30}\s*$")
+
+# 一个 UP 被判为搬运的最少样本与命中比例（依据见模块说明的实测分离度）。
+MIRROR_MIN_VIDEOS = 8
+MIRROR_RATIO = 0.5
+
 
 def _as_int(folder_id) -> int | None:
     try:
@@ -57,16 +69,17 @@ def is_season_folder(folder_id) -> bool:
     """folder_id 是否属于合集（season）。
 
     合集 id 在 folder 表里是 -(1000000 + season_id)，season_id >= 1，
-    所以实际取值为 -1000001 及以下。用 <= 兜住 -1000000 这个空位。
+    所以实际取值为 -1000001 及以下。用 <= 兜住 -1000000 这个空位；
+    早期实现用过 -(10000000 + season_id)，也一并覆盖。
     """
     fid = _as_int(folder_id)
     return fid is not None and fid <= SEASON_ID_BASE
 
 
 def is_ingest_source(folder_id) -> bool:
-    """该 folder 是否允许进库 / 报成「收藏新增」。
+    """该 folder 是否属于「非合集」的常规来源（收藏夹 / 稍后再看 / 专栏 / 私信）。
 
-    合集与未知的负 id 都不算 —— 合集是 UP 的整季包，不是用户的收藏动作。
+    合集不在这里判断 —— 合集看搬运特征（见 mirror_ups）。
     """
     fid = _as_int(folder_id)
     if fid is None:
@@ -74,6 +87,40 @@ def is_ingest_source(folder_id) -> bool:
     if fid in _INGEST_IDS:
         return True
     return fid >= FAVORITES_MIN
+
+
+def looks_mirror_title(title: str) -> bool:
+    """标题是否带搬运号常用的「| 原频道名」后缀。"""
+    return bool(_MIRROR_TITLE.search((title or "").strip()))
+
+
+def is_mirror_up(titles) -> bool:
+    """一组该 UP 的标题里，搬运格式是否占多数（样本太少不判）。"""
+    n = hit = 0
+    for t in titles:
+        n += 1
+        if looks_mirror_title(t):
+            hit += 1
+    return n >= MIRROR_MIN_VIDEOS and hit / n >= MIRROR_RATIO
+
+
+def mirror_ups(con) -> set[str]:
+    """shelf 库里判为搬运的 UP mid 集合。
+
+    只看 video 表（shelf 同步得到的事实），不看知识库 —— 这样即使某条
+    还没入库，也能参与判定。
+    """
+    agg: dict[str, list[int]] = {}
+    for mid, title in con.execute(
+            "SELECT upper_mid, title FROM video "
+            "WHERE upper_mid IS NOT NULL AND upper_mid != ''"):
+        key = str(mid)
+        rec = agg.setdefault(key, [0, 0])   # [总条数, 命中条数]
+        rec[0] += 1
+        if looks_mirror_title(title):
+            rec[1] += 1
+    return {mid for mid, (n, hit) in agg.items()
+            if n >= MIRROR_MIN_VIDEOS and hit / n >= MIRROR_RATIO}
 
 
 def source_kind(folder_id) -> str:

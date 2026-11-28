@@ -548,7 +548,7 @@ vault 里还有一个 `_全部标签.md`：MOC 只收「成员 >= 3」的主题�
 <summary>数据流：B站来源 → shelf.db → knowledge.db（合集不进库）</summary>
 
 ```
-收藏夹 / 稍后再看 / 专栏 / 私信（合集只同步进 shelf.db，不进库）
+收藏夹 / 稍后再看 / 专栏 / 私信（搬运 UP 的合集只同步进 shelf.db，不进库）
         │  bili_shelf sync          （只拿标题与元数据）
         ▼
     shelf.db ──import_collections──▶ knowledge.db
@@ -563,12 +563,16 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 两个库分工：`shelf.db` 存「我收藏了什么」（来自 B站，可重新同步），
 `knowledge.db` 存「内容讲了什么」（抓取 + 提炼的产物，不可重建）。
 
-**合集不是收藏**：UP 的视频合集是整季投稿包，`sync_seasons` 会把它同步进
-`shelf.db`（这是 B站 的事实），但 `import_collections` 不把合集来源写进
-`knowledge.db`，`shelf_cli` 也不把它报成「收藏新增」。判据是 folder_id
-（收藏夹正 id / 稍后再看 -1 / 专栏 -2 / 私信 -3 才允许进库），定义只在
-`bili_digest/ingest/source_policy.py` 一处；用户亲手收藏的条目即使也挂在
-某个合集下，仍按收藏入库。
+**搬运 UP 的合集不进库**：UP 的视频合集是整季投稿包，`sync_seasons` 会把它
+同步进 `shelf.db`（这是 B站 的事实）。合集本身不是收藏动作，所以不进库的判据
+不是「是合集就挡」，而是「搬运 UP 的合集才挡」——把全部合集都挡会误伤音乐 /
+游戏 / 原创向的合集（live 库实测 228 个有内容的合集里，只有 28 个属于搬运 UP）。
+
+搬运判据在 `bili_digest/ingest/source_policy.py`（唯一真源）：一个 UP 的 shelf
+内容里，标题以「| 原频道名」结尾（搬运号译名 + 竖线接原频道的固定格式）的占比
+>= 50% 且样本 >= 8 条，判为搬运 UP。实测分离度很干净（该 UP 1020 条命中 850 条，
+83.3%；其余 40 个 UP 最高 1.8%）。`import_collections` 与 `shelf_cli` 都按这个
+判据执行；用户亲手收藏的条目无论作者是谁都照常进库（那 3 条正是如此）。
 
 代码收在单一包 `bili_digest/` 下，按职责分层：
 
@@ -681,8 +685,8 @@ agent 可以先 `kb_search` 找、`kb_expand` 展开前后文、`kb_item` 取整
 ## 数据来源
 
 B站来源统一写进 `shelf.db`；其中收藏夹 / 稍后再看 / 专栏 / 私信由
-`import_collections` 带进知识库，合集不进 —— 合集是 UP 的整季投稿包，
-不是「我收藏了」，判据见 `source_policy.py`。
+`import_collections` 带进知识库，搬运 UP 的合集不进（其他 UP 的合集照常），
+判据见 `source_policy.py`。
 
 ```bash
 python -m bili_digest.ingest.bili_shelf sync                  # 收藏夹

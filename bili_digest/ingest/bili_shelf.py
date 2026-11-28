@@ -885,9 +885,9 @@ def sync_seasons(cred: dict, con: sqlite3.Connection, mids: list[str],
     比逐个抓省得多。max_per_season>0 时每个合集只取前 N 条（试跑用）。
 
     ★ 同步进 shelf 不等于进库（2026-11-28）：合集是 UP 的整季投稿包，
-      不是用户的收藏。import_collections 与 shelf_cli.missing 都按
-      source_policy 跳过合集来源；只在合集里的视频不会写进 knowledge.db，
-      也不会被报成「收藏新增」。
+      不是用户的收藏。搬运 UP 的合集会被 import_collections 与
+      shelf_cli.missing 按 source_policy 跳过（其他 UP 的合集照常导入）；
+      只在搬运合集里的视频不会写进 knowledge.db，也不会被报成「收藏新增」。
     """
     stat = {"seasons": 0, "videos": 0, "gaps": []}
     for mid in mids:

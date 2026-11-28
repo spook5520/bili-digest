@@ -14,10 +14,13 @@ import_collections —— 把 shelf.db 的收藏关系导入 knowledge.db
   shelf.db.video        →  knowledge.db.item（补元数据，含收藏时间）
   shelf.db.membership   →  knowledge.db.collection_member
 
-★ 合集（season）来源不进库（2026-11-28）：
-  合集是 UP 的整季投稿包，由 sync_seasons 整包写进 shelf，不是用户的收藏
-  动作。判据与理由见 source_policy：合集来源不建 collection、不导入成员，
-  只在合集里的视频也就不会被建 item。用户同时收藏过的条目照常导入。
+★ 搬运 UP 的合集不进库（2026-11-28）：
+  合集是 UP 的整季投稿包，不是用户的收藏动作；而把整季灌进来的正是合集。
+  第一版挡了全部合集，用户追问「你一刀切了吗」—— 实测库里 228 个有内容的
+  合集里只有搬运 UP 的 28 个该挡（音乐 / 游戏 / 原创向的合集照常要）。
+  所以只跳过【搬运 UP】的合集：判据见 source_policy.mirror_ups
+  （标题「| 原频道名」占比；live 实测搬运 UP 83.3%，其他 UP 最高 1.8%）。
+  用户同时收藏过的条目照常导入。
 
 幂等：全部用 INSERT ... ON CONFLICT，重复执行不产生副本。
 """
@@ -42,7 +45,7 @@ if sys.platform == "win32":
 HERE = Path(__file__).parent
 
 from bili_digest.schema.core_schema import connect, make_uid, now_sec, upsert_item
-from bili_digest.ingest.source_policy import is_ingest_source
+from bili_digest.ingest import source_policy as sp
 
 
 
@@ -54,16 +57,28 @@ def import_collections(verbose=True) -> dict:
     kb = connect(KB)
 
     stat = {"folders": 0, "videos": 0, "members": 0,
-            "season_folders": 0, "season_members": 0}
+            "mirror_seasons": 0, "mirror_members": 0}
+
+    # 搬运 UP 的合集 = 要跳过的那批。合集代表 UP 取成员最多的那个
+    # （合集属于创建者，理论上只有一个 mid；取多数是防脏数据）。
+    mirror = sp.mirror_ups(sh)
+    season_up = {}
+    for fid, mid, _n in sh.execute(
+            "SELECT m.folder_id, v.upper_mid, COUNT(*) AS n "
+            "FROM membership m JOIN video v ON v.bvid = m.bvid "
+            "WHERE m.folder_id <= ? "
+            "GROUP BY m.folder_id, v.upper_mid ORDER BY n DESC",
+            (sp.SEASON_ID_BASE,)):
+        season_up.setdefault(fid, mid)
+    mirror_seasons = {fid for fid, mid in season_up.items()
+                      if mid is not None and str(mid) in mirror}
 
     # 1) 收藏夹
     for f in sh.execute("SELECT id,title,media_count,attr,fav_time,synced_at FROM folder"):
-        # ★ 合集不是收藏（2026-11-28）：它是 UP 的整季投稿包，由 sync_seasons
-        #   整包写进 shelf。把它当收藏导入，等于替用户把整季搬运内容收进库
-        #   —— 实测某搬运 UP 834 条里 831 条是这么来的，用户只收藏过 3 条。
-        #   判据见 source_policy（收藏夹 / 稍后再看 / 专栏 / 私信允许进库）。
-        if not is_ingest_source(f["id"]):
-            stat["season_folders"] += 1
+        # ★ 只挡搬运 UP 的合集（2026-11-28）：合集是 UP 的整季投稿包，
+        #   用户没点过收藏；但音乐 / 游戏 / 原创向的合集用户要看，不能一刀切。
+        if f["id"] in mirror_seasons:
+            stat["mirror_seasons"] += 1
             continue
         cid = make_uid(PLATFORM, str(f["id"]))
         kb.execute("""
@@ -83,10 +98,10 @@ def import_collections(verbose=True) -> dict:
         "play,danmaku,cover,attr,type FROM video")}
 
     for m in sh.execute("SELECT folder_id,bvid,fav_time FROM membership"):
-        # 合集来源的关系跳过；只在合集里的视频因此也不会被建 item。
+        # 搬运 UP 的合集成员跳过；只在合集里的视频因此也不会被建 item。
         # 用户真收藏过的条目（同时挂在收藏夹）走另一条 membership，照常导入。
-        if not is_ingest_source(m["folder_id"]):
-            stat["season_members"] += 1
+        if m["folder_id"] in mirror_seasons:
+            stat["mirror_members"] += 1
             continue
         v = vids.get(m["bvid"])
         if not v:
@@ -118,9 +133,10 @@ def import_collections(verbose=True) -> dict:
     if verbose:
         print(f"  导入收藏夹 {stat['folders']} 个，视频 {stat['videos']} 个，"
               f"收藏关系 {stat['members']} 条")
-        if stat["season_folders"] or stat["season_members"]:
-            print(f"  跳过合集 {stat['season_folders']} 个、合集来源关系 "
-                  f"{stat['season_members']} 条（合集不是收藏，不进库）")
+        if stat["mirror_seasons"] or stat["mirror_members"]:
+            print(f"  跳过搬运 UP 的合集 {stat['mirror_seasons']} 个、"
+                  f"合集来源关系 {stat['mirror_members']} 条"
+                  f"（判据见 source_policy；其他合集照常导入）")
         n_mem = kb.execute("SELECT COUNT(*) FROM collection_member").fetchone()[0]
         n_item = kb.execute("SELECT COUNT(*) FROM item").fetchone()[0]
         print(f"  knowledge.db 现状：item {n_item}，collection_member {n_mem}")
