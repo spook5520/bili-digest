@@ -184,6 +184,10 @@ def cmd_new(args) -> int:
             bs.do_sync(cred, None)
             _con = bs.connect()
             paused = ""
+            # 合集对账缺口。sync_seasons 只有在 max_per_season=0 时才会比对
+            # 「接口声明的 total」与「实际拿到的 got」，并把差异记进 stat["gaps"]；
+            # 那些条目此前只 print 到 stderr，而 superagent 成功时丢弃 stderr。
+            gaps = []
             try:
                 _thr = bs.Throttle()
                 bs.sync_toview(cred, _con, _thr)
@@ -193,7 +197,22 @@ def cmd_new(args) -> int:
                     "GROUP BY upper_mid ORDER BY -n LIMIT ?", (TOP_UPS,))]
                 if mids:
                     bs.sync_up_articles(cred, _con, mids, _thr)
-                    bs.sync_seasons(cred, _con, mids, max_per_season=50, throttle=_thr)
+                    # ★ max_per_season 必须是 0（2026-11-28）。
+                    #
+                    #   它原本传 50，而 sync_seasons 里 if max_per_season and got >=
+                    #   max_per_season: break —— 第一页（约 60 条）就触发截断。更糟的是
+                    #   对账那行是 if total and not max_per_season and got < total，条件
+                    #   互斥，所以「声明 885 实有 60」从来不会被报出来。
+                    #
+                    #   下一轮也不会补：sync_seasons 里 page, got = 1, 0 无断点续传，
+                    #   每轮从第一页重来，INSERT OR REPLACE 写回同一批。实测 207 个合集
+                    #   全部精确停在 60，私人收藏 885 条只进来 60（6.8%），古风蓮蓮 217
+                    #   条一条没有。
+                    #
+                    #   慢的部分由 SyncPaused 兜底：已抓的都已 commit，风控暂停时本轮
+                    #   到此为止，下一轮接着拉。
+                    _seasons = bs.sync_seasons(cred, _con, mids, max_per_season=0, throttle=_thr)
+                    gaps.extend((_seasons or {}).get("gaps") or [])
             except bs.SyncPaused as e:
                 # ★ 风控暂停不是失败（2026-11-25）。已抓到的都已 commit，
                 #   本轮到此为止，下一轮（intervalDays=1）继续。
@@ -231,6 +250,8 @@ def cmd_new(args) -> int:
     }
     if args.sync:
         out["paused"] = paused
+        # 前 5 个缺口足够说明问题，全量会让一次 JSON 输出变成几百行。
+        out["gaps"] = [{"season": g[0], "page": g[1], "error": g[2]} for g in gaps[:5]]
     # --triage 才带分级（要另开 knowledge.db 查 lifecycle，默认不做无谓开销）
     if getattr(args, "triage", False):
         out["triage"] = _triage(paths.HERE / "knowledge.db")
