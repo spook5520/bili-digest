@@ -4,7 +4,8 @@
 
 分工：
   · 联网同步收藏夹到 shelf.db 由 bili_shelf.do_folders 负责（带自适应节流）
-  · 本模块只做**比对**：shelf.db 有、knowledge.db 没有的，就是落后于收藏夹的部分
+  · 本模块只做**比对**：shelf.db 里允许进库的来源（见 source_policy）、
+  knowledge.db 没有的，就是落后于收藏夹的部分；合集不算。
 
 用法：
   python -m bili_digest.ingest.shelf_cli new            # 只比对，不联网
@@ -36,7 +37,15 @@ def shelf_ids(con: sqlite3.Connection) -> set:
 
 
 def missing(con: sqlite3.Connection, known: set, limit: int = 0, rules: dict | None = None) -> list:
-    """收藏夹里本地库没有的条目，按收藏时间倒序（新的先看）。
+    """非合集来源里本地库没有的条目，按收藏时间倒序（新的先看）。
+
+    ★ 合集不进这个队列（2026-11-28）：只认允许进库的来源
+      （收藏夹 / 稍后再看 / 专栏 / 私信）。合集是 UP 的整季投稿包，
+      由 sync_seasons 整包写进 shelf —— 它不是「我收藏了」，
+      所以既不进库，也不该在这里被当成「收藏新增」报出来。
+      实测：某搬运 UP 在 shelf 里 1020 条，用户默认收藏夹只有 3 条，其余
+      全部来自合集；此前它们被逐条报成「收藏新增」并触发入库工单。
+      判据见 source_policy（唯一真源），不在本函数里另写一套。
 
     ★ 必须过滤 blocklist（2026-11-25 实测）：
       `purge --up` 只删本地，不取消 B站收藏。删完之后收藏夹里还在，
@@ -47,6 +56,11 @@ def missing(con: sqlite3.Connection, known: set, limit: int = 0, rules: dict | N
     用 is_blocked 而不是自己比字符串：它已经处理了 video / up / partition /
     keyword / tag 五类规则，自己写一遍只会漏掉其中几类。
     """
+    from bili_digest.ingest.source_policy import is_ingest_source
+
+    # 有允许进库的 membership 的 bvid —— 合集与未知负 id 不算。
+    ingest_bvids = {r[0] for r in con.execute("select distinct bvid, folder_id from membership")
+                    if is_ingest_source(r[1])}
     rows = con.execute(
         "select bvid, title, upper, pubtime, duration, fav_time, upper_mid from video"
         " order by fav_time desc"
@@ -54,6 +68,8 @@ def missing(con: sqlite3.Connection, known: set, limit: int = 0, rules: dict | N
     out = []
     for b, t, u, p, d, f, mid in rows:
         if b in known:
+            continue
+        if b not in ingest_bvids:
             continue
         if rules:
             from bili_digest.schema.core_schema import is_blocked

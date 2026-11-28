@@ -545,10 +545,10 @@ vault 里还有一个 `_全部标签.md`：MOC 只收「成员 >= 3」的主题�
 ## 它是怎么工作的
 
 <details>
-<summary>数据流：四种来源 → shelf.db → knowledge.db</summary>
+<summary>数据流：B站来源 → shelf.db → knowledge.db（合集不进库）</summary>
 
 ```
-收藏夹 / 稍后再看 / 合集 / 专栏
+收藏夹 / 稍后再看 / 专栏 / 私信（合集只同步进 shelf.db，不进库）
         │  bili_shelf sync          （只拿标题与元数据）
         ▼
     shelf.db ──import_collections──▶ knowledge.db
@@ -562,6 +562,13 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 
 两个库分工：`shelf.db` 存「我收藏了什么」（来自 B站，可重新同步），
 `knowledge.db` 存「内容讲了什么」（抓取 + 提炼的产物，不可重建）。
+
+**合集不是收藏**：UP 的视频合集是整季投稿包，`sync_seasons` 会把它同步进
+`shelf.db`（这是 B站 的事实），但 `import_collections` 不把合集来源写进
+`knowledge.db`，`shelf_cli` 也不把它报成「收藏新增」。判据是 folder_id
+（收藏夹正 id / 稍后再看 -1 / 专栏 -2 / 私信 -3 才允许进库），定义只在
+`bili_digest/ingest/source_policy.py` 一处；用户亲手收藏的条目即使也挂在
+某个合集下，仍按收藏入库。
 
 代码收在单一包 `bili_digest/` 下，按职责分层：
 
@@ -673,7 +680,9 @@ agent 可以先 `kb_search` 找、`kb_expand` 展开前后文、`kb_item` 取整
 <a id="sources"></a>
 ## 数据来源
 
-四种 B站来源，统一写进 `shelf.db`，再由 `import_collections` 带进知识库：
+B站来源统一写进 `shelf.db`；其中收藏夹 / 稍后再看 / 专栏 / 私信由
+`import_collections` 带进知识库，合集不进 —— 合集是 UP 的整季投稿包，
+不是「我收藏了」，判据见 `source_policy.py`。
 
 ```bash
 python -m bili_digest.ingest.bili_shelf sync                  # 收藏夹

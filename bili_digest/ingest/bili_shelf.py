@@ -53,6 +53,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from bili_digest.paths import SHELF_DB as DB_PATH
+# folder_id 的语义（收藏夹 / 稍后再看 / 专栏 / 私信 / 合集）只在 source_policy
+# 定义一处；这里 import 名字，是为了让它继续能按旧名访问（多处写入点在用）。
+from bili_digest.ingest.source_policy import (  # noqa: E402
+    ARTICLES_FOLDER_ID, SEASON_ID_BASE, SHARE_FOLDER_ID, TOVIEW_FOLDER_ID)
 
 # 在 import 时改全局输出流是副作用，而且不所有流都有 reconfigure ——
 # 被 redirect_stdout 换成 StringIO（测试）或接进管道时，这里会直接抛。
@@ -588,7 +592,7 @@ def sync_folder(cred: dict, con: sqlite3.Connection, folder: dict,
 #   稍后再看 = 「我打算看的」（还没看，意图更弱）
 # 两者都该进库，但不该混成一堆 —— 所以给稍后再看一个固定的负数 id，
 # 复用 folder/video/membership 三张表，来源天然可区分（folder_id = -1）。
-TOVIEW_FOLDER_ID = -1
+# 取值定义在 source_policy（与合集 / 专栏 / 私信同一处），这里不再重复赋值。
 
 # 「私信发来的视频」的固定 folder id（2026-11-25 加）。
 #
@@ -603,8 +607,7 @@ TOVIEW_FOLDER_ID = -1
 #
 # ★ 为什么用 -3：-1 是稍后再看、-2 是专栏，都是既有约定。
 #   负数 id 是「B站没有对应收藏夹、但确实是视频来源」的那一类，
-#   沿用它保持同一套心智，也不用改 schema。
-SHARE_FOLDER_ID = -3
+#   沿用它保持同一套心智，也不用改 schema。取值见 source_policy。
 
 
 def list_toview(cred: dict, throttle: "Throttle | None" = None) -> list[dict]:
@@ -713,8 +716,8 @@ def sync_toview(cred: dict, con: sqlite3.Connection,
 #   2=视频 · 21=专栏 · 24=影视，库里已有 2 与 24 两种）。
 # bvid 列存 "cv<cvid>" —— 它本就是文本主键，前缀可辨形态。
 ARTICLE_TYPE = 21
-# 专栏在 folder 表里的归属 id（与稍后再看 -1、合集 <-1000000 都不冲突）
-ARTICLES_FOLDER_ID = -2
+# 专栏在 folder 表里的归属 id（与稍后再看 -1、合集 <-1000000 都不冲突）。
+# 取值定义在 source_policy。
 
 
 def list_up_articles(cred: dict, mid: str, ps: int = 30,
@@ -804,8 +807,10 @@ def fetch_article_text(cred: dict, cvid: str,
 # 而 season_id 是 7 位（1851693）。但为了绝不含糊（且避开稍后再看占用的 -1），
 # 在 folder 表里统一用 -(1000000 + season_id) 作为 id：
 #   -1000001 → season_id 1
-#   -11851693 → season_id 1851693
-SEASON_ID_BASE = -1000000
+#   -2851693 → season_id 1851693
+# 早期实现用过 -(10000000 + season_id)，所以库里还留着 -10652871 这类旧 id；
+# 两者都 <= -1000000，source_policy.is_season_folder 一并覆盖。
+# 取值定义在 source_policy（合集不是收藏，见那里的准入规则）。
 
 
 def seasons_folder_id(season_id) -> int:
@@ -878,6 +883,11 @@ def sync_seasons(cred: dict, con: sqlite3.Connection, mids: list[str],
 
     一个合集动辄一两百个视频（实测有 190/218 的），所以这是【批量来源】——
     比逐个抓省得多。max_per_season>0 时每个合集只取前 N 条（试跑用）。
+
+    ★ 同步进 shelf 不等于进库（2026-11-28）：合集是 UP 的整季投稿包，
+      不是用户的收藏。import_collections 与 shelf_cli.missing 都按
+      source_policy 跳过合集来源；只在合集里的视频不会写进 knowledge.db，
+      也不会被报成「收藏新增」。
     """
     stat = {"seasons": 0, "videos": 0, "gaps": []}
     for mid in mids:
