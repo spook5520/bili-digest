@@ -706,6 +706,11 @@ python -m bili_digest fetch --platform douyin --input D:/prompts/douyin-kb 75876
 `DouyinAdapter` 的 docstring）。Markdown 的字段比 JSONL 少——没有播放量、没有评论——
 所以 meta 块的权重为空而不是 0：没数据不等于 0 播放。
 
+**采集器的 `--max-items` 默认 200，是硬截断而不是保护阈值**：`browser_collector.py`
+里是 `while len(collected) < max_items`，到数即停，不报错、不提示还有后续。第一次同步
+因此只拿到 233 条中的前 200 条，剩下的 33 条要等下一次同步才补上。首次跑建议直接
+`--max-items 2000`，它会翻到 `has_more` 为假才结束。
+
 抖音没有弹幕，`KIND_DANMAKU` 永不出现。转写复用本项目的 `faster-whisper-small`
 （`models/faster-whisper`，`DOUYIN_ASR_MODEL_DIR` 指过去即可），不为同一份权重再存一遍；
 抖音音频同样由采集器取（它带登录态，`kb asr --audio` 接受那个文件）。
