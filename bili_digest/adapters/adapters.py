@@ -636,7 +636,11 @@ def import_item(con: sqlite3.Connection, adapter: Adapter, item_id: str,
 
     n_blocks = 0
     if fetch_content:
-        for b in adapter.fetch_blocks(meta["item_id"]):
+        # ★ 用调用方给的 item_id，不是 meta["item_id"]（2026-11-28）。
+        #   meta["item_id"] 是归一后的存储标识（知乎是 'p/551340932'），
+        #   而取内容的接口要的是可请求的标识（知乎要完整 URL）。bilibili 两者
+        #   同为 BV 号所以一直没暴露；知乎第一次真跑就炸在第二次调用上。
+        for b in adapter.fetch_blocks(item_id):
             if is_blocked(rules, text=b.get("text"))[0]:
                 continue
             # ★ 必须把 page 带进块的 extras —— 否则切段层永远分不清 P 边界。

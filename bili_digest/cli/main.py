@@ -52,7 +52,7 @@ from bili_digest.cli.commands.search import cmd_search
 from bili_digest.cli.commands.fetch import cmd_fetch, cmd_import, cmd_discover, cmd_refine
 from bili_digest.cli.commands.distill import cmd_derive, cmd_synth
 from bili_digest.cli.commands.inspect import cmd_graph, cmd_health, cmd_stats, cmd_expand, cmd_browse, cmd_weekly, cmd_quiz, cmd_rot, cmd_highlights, cmd_popularity, cmd_trends
-from bili_digest.cli.commands.admin import cmd_why, cmd_harvest, cmd_bases, cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_zhihu, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
+from bili_digest.cli.commands.admin import cmd_why, cmd_harvest, cmd_bases, cmd_selfheal, cmd_moc, cmd_init, cmd_block, cmd_retier, cmd_question, cmd_mark, cmd_pick, cmd_note, cmd_index, cmd_adapter, cmd_blocksuggest, cmd_lateon, cmd_weights, cmd_annotate
 from bili_digest.cli.commands.asr import cmd_asr
 from bili_digest.cli.commands.visual import cmd_visual
 from bili_digest.cli.commands.budget import cmd_budget
@@ -477,9 +477,6 @@ def main() -> int:
     p.add_argument("--full", action="store_true", help="加依赖自检与登录态（会出网）")
     p.set_defaults(fn=cmd_health)
     sub.add_parser("adapter", help="列出平台适配器").set_defaults(fn=cmd_adapter)
-    _zh = sub.add_parser("zhihu", help="抓一条知乎并入库（文章/回答/问题/专栏/视频）")
-    _zh.add_argument("url", nargs="?", help="知乎链接；留空打印用法")
-    _zh.set_defaults(fn=cmd_zhihu)
 
     a = ap.parse_args()
 

@@ -47,7 +47,11 @@ def cmd_fetch(a) -> None:
     for raw in a.ids:
         # 两种写法都认（裸 BV 号 / bilibili:BVxxx）—— 前缀不能进 API 请求，
         # 否则 bvid=bilibili:BVxxx 会得到 -400「请求错误」（实测）。
-        iid = cs.bare_id(raw)
+        #
+        # ★ URL 例外（2026-11-28）：bare_id 按冒号切分，'https://zhuanlan.zhihu.com/p/1'
+        #   会变成 '//zhuanlan.zhihu.com/p/1'（实测）。知乎这类平台以完整 URL 为标识，
+        #   剥前缀等于把链接毁掉，抓取必然 404。
+        iid = raw if raw.startswith(("http://", "https://")) else cs.bare_id(raw)
         try:
             r = adapters.import_item(con, ad, iid, fetch_content=not a.meta_only)
             print(f"  {iid}: {r}")
