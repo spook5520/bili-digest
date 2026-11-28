@@ -686,10 +686,29 @@ python -m bili_digest.ingest.import_collections               # 以上四种 →
 **知乎**是第五种，走单条抓取而不是批量同步 —— 它没有可同步的收藏夹（上游 zhihu-scraper 明确不支持）：
 
 ```bash
-python -m bili_digest zhihu "https://zhuanlan.zhihu.com/p/123456"
+# 走通用 fetch 入口，用 --platform 指定平台（没有单独的 zhihu 子命令）
+python -m bili_digest fetch --platform zhihu "https://zhuanlan.zhihu.com/p/123456"
 ```
 
 支持 `zhuanlan.zhihu.com/p/` 文章、`zhihu.com/answer/` 回答、`question/` 问题、`column/` 专栏、`zvideo/` 视频。输入必须是完整 URL：`answer_id` 与 `article_id` 同为数字且分属不同域，拿到裸数字无法判定指向哪一种页面，猜错就是抓到别人的内容。
+
+**抖音**也是单条抓取，但它没有可粘的 URL —— 收藏由外部采集器扒下来。采集与入库分开：
+抖音 Web 要 `a_bogus` 签名加设备指纹，硬逆接口既脆弱又要跟着改，所以采集交给能扫码登录的
+浏览器工具（douyin-favorites-to-knowledge），每条收藏写成一篇 Markdown 笔记；适配器只解析，
+不联网、不开浏览器、不带 Playwright 依赖。
+
+```bash
+# 一句一条：aweme_id 就是抖音作品 id
+python -m bili_digest fetch --platform douyin --input D:/prompts/douyin-kb 7587646483529272585
+```
+
+`--input` 既接受采集器的 Markdown 目录，也接受外部工具导出的 JSONL（契约见
+`DouyinAdapter` 的 docstring）。Markdown 的字段比 JSONL 少——没有播放量、没有评论——
+所以 meta 块的权重为空而不是 0：没数据不等于 0 播放。
+
+抖音没有弹幕，`KIND_DANMAKU` 永不出现。转写复用本项目的 `faster-whisper-small`
+（`models/faster-whisper`，`DOUYIN_ASR_MODEL_DIR` 指过去即可），不为同一份权重再存一遍；
+抖音音频同样由采集器取（它带登录态，`kb asr --audio` 接受那个文件）。
 
 `python -m bili_digest import --digest <目录>` 是另一回事：它导入旧的
 `bili-digest-out/` 单视频产物，不读 `shelf.db`。
