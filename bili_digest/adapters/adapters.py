@@ -33,6 +33,7 @@ import sys as _sys
 from bili_digest import paths  # noqa: E402,F401
 
 
+import json
 import sqlite3
 import sys
 from pathlib import Path
@@ -576,10 +577,135 @@ class ZhihuAdapter(Adapter):
         raise NotImplementedError("zhihu-scraper 不支持作者主页，因此无法枚举投稿。")
 
 
+class DouyinAdapter(Adapter):
+    """抖音：只读 JSONL，不做采集。
+
+    ★ 为什么不在这里抓（2026-11-28 决定）：
+      抖音 Web 要 a_bogus 签名 + 设备指纹，硬逆接口既脆弱又违规。可行路线是真实
+      Chrome 发请求（dsh-douyinxiaoqi 走这条，MediaCrawler 用 Playwright + CDP 走
+      另一条），两者都需要扫码登录、必须 headed、必须低频。
+
+      把浏览器塞进主项目会让 kb 的每次安装都背上 Playwright。所以采集与入库解耦：
+      外部工具产出 JSONL，本适配器只负责解析入库。主依赖不变，token 只花在提炼阶段。
+
+    ★ JSONL 契约（本项目定义，不绑定某个采集器的输出）：
+      每行一个 JSON 对象，必需 aweme_id；其余字段缺了就当没有，不猜：
+        aweme_id     字符串，抖音作品 id（item_id 就是它）
+        desc         视频描述/文案 → KIND_META
+        author       {"uid": "...", "nickname": "..."}
+        create_time  unix 秒
+        duration     毫秒
+        statistics   {"play_count": N, "digg_count": N}，play_count 用作 meta 块权重
+        transcript   转写文本（faster-whisper 之类产出）→ KIND_SUBTITLE
+        comments     [{"text": "...", "user": "...", "digg_count": N}] → KIND_COMMENT
+
+      抖音没有弹幕，所以 kinds 里永远不会有 KIND_DANMAKU。
+
+    cred 传 {"input": "<jsonl 路径>"}；不传则 fetch_item 一律报错而不是返回空。
+    """
+    platform = "douyin"
+    implemented = True
+
+    def __init__(self, cred: dict | None = None):
+        super().__init__(cred)
+        self._by_id: dict[str, dict] = {}
+        path = (cred or {}).get("input")
+        if path:
+            self._load(Path(path))
+
+    def _load(self, path: Path) -> None:
+        if not path.is_file():
+            raise RuntimeError(f"抖音 JSONL 不存在：{path}")
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise RuntimeError(f"抖音 JSONL 第 {n} 行不是合法 JSON：{e}") from None
+            aid = str(rec.get("aweme_id") or rec.get("item_id") or "").strip()
+            if not aid:
+                raise RuntimeError(f"抖音 JSONL 第 {n} 行缺 aweme_id")
+            self._by_id[aid] = rec
+
+    def _one(self, item_id: str) -> dict:
+        aid = str(item_id).strip()
+        rec = self._by_id.get(aid)
+        if rec is None:
+            if not self._by_id:
+                raise RuntimeError(
+                    "抖音适配器没有数据：get_adapter('douyin', {'input': '<jsonl 路径>'})")
+            raise KeyError(f"JSONL 里没有 {aid}（共 {len(self._by_id)} 条）")
+        return rec
+
+    def fetch_item(self, item_id: str) -> dict:
+        rec = self._one(item_id)
+        aid = str(rec.get("aweme_id") or rec.get("item_id")).strip()
+        author = rec.get("author") or {}
+        return {
+            "uid": f"douyin:{aid}",
+            "platform": "douyin",
+            "item_id": aid,
+            "title": (rec.get("desc") or "").strip()[:120] or f"抖音 {aid}",
+            "url": f"https://www.douyin.com/video/{aid}",
+            "author_uid": str(author.get("uid") or ""),
+            "author_name": author.get("nickname") or "",
+            "published_at": rec.get("create_time") or 0,
+            "duration_sec": (rec.get("duration") or 0) // 1000 if rec.get("duration") else None,
+            "language": "zh",
+            "extras": {"statistics": rec.get("statistics") or {},
+                       "source": "douyin-jsonl"},
+        }
+
+    def fetch_blocks(self, item_id: str) -> list[dict]:
+        rec = self._one(item_id)
+        stats = rec.get("statistics") or {}
+        out: list[dict] = []
+        desc = (rec.get("desc") or "").strip()
+        if desc:
+            out.append({"kind": KIND_META, "text": desc, "offset_sec": None,
+                        "seq": 0, "author": None,
+                        "weight": stats.get("play_count")})
+        transcript = (rec.get("transcript") or "").strip()
+        if transcript:
+            out.append({"kind": KIND_SUBTITLE, "text": transcript, "offset_sec": None,
+                        "seq": 1, "author": None, "weight": None})
+        seq = 2
+        for c in (rec.get("comments") or []):
+            text = (c.get("text") or "").strip()
+            if not text:
+                continue
+            out.append({"kind": KIND_COMMENT, "text": text, "offset_sec": None,
+                        "seq": seq, "author": c.get("user") or None,
+                        "weight": c.get("digg_count")})
+            seq += 1
+        return out
+
+    def search(self, query: str, page: int = 1) -> list[dict]:
+        raise NotImplementedError(
+            "抖音适配器只读 JSONL，不联网搜索。要按关键词找，用采集器产出 JSONL 再入库。")
+
+    def list_collections(self) -> list[dict]:
+        raise NotImplementedError(
+            "抖音收藏要真实 Chrome 读收藏页，不属于本适配器。"
+            "采集器导出 JSONL 后用 kb fetch --platform douyin --input 入库。")
+
+    def fetch_collection(self, collection_id, page=1):
+        raise NotImplementedError("同上：收藏由采集器负责。")
+
+    def list_followings(self, uid: str = "", limit: int = 50) -> list[dict]:
+        raise NotImplementedError("抖音关注列表需要登录态，不属于本适配器。")
+
+    def list_uploads(self, author_uid: str, page: int = 1) -> list[dict]:
+        raise NotImplementedError("抖音作者主页需要登录态，不属于本适配器。")
+
+
 ADAPTERS = {
     "bilibili": BilibiliAdapter,
     "youtube": YouTubeAdapter,
     "zhihu": ZhihuAdapter,
+    "douyin": DouyinAdapter,
 }
 
 

@@ -43,7 +43,10 @@ def cmd_fetch(a) -> None:
         return
     from bili_digest.adapters import adapters
     con = db_of(a)
-    ad = adapters.get_adapter(a.platform)
+    # --input：只读型平台（douyin）的采集器产出 JSONL，适配器据此入库。
+    # 采集与入库解耦：浏览器自动化留在外部工具里，主依赖不含 Playwright。
+    src = getattr(a, "input", None)
+    ad = adapters.get_adapter(a.platform, {"input": src} if src else None)
     for raw in a.ids:
         # 两种写法都认（裸 BV 号 / bilibili:BVxxx）—— 前缀不能进 API 请求，
         # 否则 bvid=bilibili:BVxxx 会得到 -400「请求错误」（实测）。

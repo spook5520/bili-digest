@@ -116,6 +116,8 @@ def main() -> int:
     p.add_argument("ids", nargs="*",
                    help="BV 号或 bilibili:BVxxx 两种写法都行")
     p.add_argument("--platform", default="bilibili")
+    p.add_argument("--input", default=None,
+                   help="只读平台的 JSONL 路径（douyin 用；采集器产出）")
     p.add_argument("--meta-only", action="store_true", help="只取元数据不抓内容")
     p.add_argument("--queue", action="store_true",
                    help="只看抓取队列（不抓）：前 N 条 + 为什么是它们 + 预估耗时")
