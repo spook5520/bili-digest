@@ -39,7 +39,7 @@ from bili_digest.paths import DB  # noqa: E402
 
 
 def ingest(bv_list: list, tag: str, tag_kind: str, cooldown: int,
-           verbose: bool = True) -> dict:
+           verbose: bool = True, platform: str = "bilibili") -> dict:
     """逐条入库 + 打 tag
 
     流程（照 discover.py 的模式）：
@@ -57,7 +57,9 @@ def ingest(bv_list: list, tag: str, tag_kind: str, cooldown: int,
     # 走注册表而不是直构 —— 同文件 discover.py 已是正确写法，这里是遗漏。
     # 直构 BilibiliAdapter 会绕过 get_adapter 的平台分派，将来接第二个平台时静默拿错。
     from bili_digest.adapters.adapters import get_adapter
-    adapter = get_adapter("bilibili")
+    # ★ platform 由调用方传入（2026-11-28）。写死 "bilibili" 正是上面注释警告的
+    #   「将来接第二个平台时静默拿错」—— 而这行本身就是那处遗漏。
+    adapter = get_adapter(platform)
     con = connect(DB)
     con.row_factory = __import__("sqlite3").Row
     ok = fail = skipped = 0
@@ -166,6 +168,7 @@ def main() -> int:
     ap.add_argument("--tag-kind", default="system")
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 条（0=全部）")
     ap.add_argument("--cooldown", type=int, default=12, help="每条间隔秒数")
+    ap.add_argument("--platform", default="bilibili", help="平台（bilibili / zhihu / ...）")
     ap.add_argument("--edges-only", action="store_true")
     a = ap.parse_args()
 
@@ -176,7 +179,7 @@ def main() -> int:
     print(f"═══ 入库 {len(bvs)} 条（tag={a.tag}）═══")
 
     if not a.edges_only:
-        r = ingest(bvs, a.tag, a.tag_kind, a.cooldown)
+        r = ingest(bvs, a.tag, a.tag_kind, a.cooldown, platform=a.platform)
         print(f"\n  入库完成: 成功 {r['ok']} · 失败 {r['fail']}")
 
     # 建边

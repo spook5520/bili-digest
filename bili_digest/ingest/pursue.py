@@ -113,6 +113,7 @@ def main() -> int:
     ap.add_argument("--budget", type=int, default=60, help="发现阶段最多请求数")
     ap.add_argument("--rounds", type=int, default=3, help="发现阶段展开轮数")
     ap.add_argument("--cooldown", type=int, default=12, help="入库阶段每条间隔秒")
+    ap.add_argument("--platform", default="bilibili", help="平台（bilibili / zhihu / ...）")
     ap.add_argument("--levels", default="AB", help="入库哪些级别（默认 AB）")
     ap.add_argument("--dry-run", action="store_true", help="只发现，不入库")
     ap.add_argument("--skip-distill", action="store_true")
@@ -228,7 +229,7 @@ def main() -> int:
     from bili_digest.ingest import refine
     from bili_digest.adapters.adapters import get_adapter
     # 走注册表（同 ingest_chain / discover）—— 直构会绕过平台分派。
-    adapter = get_adapter("bilibili")
+    adapter = get_adapter(a.platform)
     ok = fail = 0
     for n, (bv, lv) in enumerate(new, 1):
         try:
