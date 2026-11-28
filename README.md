@@ -220,6 +220,7 @@ KB_LLM_KEY=<key>
 |  | `refine` | 重抓并按新提示词重提炼一条 |
 |  | `discover` | 按关键词搜索并采纳进库（会先过积压护栏） |
 |  | `adapter` | 看有哪些平台适配器（bilibili / YouTube / 知乎） |
+|  | `zhihu` | 抓一条知乎并入库（文章 / 回答 / 问题 / 专栏 / 视频） |
 | 检索与阅读 | `search` | 混合检索（向量 + 全文 + RRF），支持粒度/时间/观众过滤 |
 |  | `expand` | 从命中块展开上下文（粗索引 → 细证据） |
 |  | `asr` | 给没字幕的条目转写（按需、默认限 30 分钟） |
@@ -568,7 +569,7 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 | :--- | :--- |
 | `cli/` `mcp/` | 两个入口：命令行（`cli/commands/` 按职责分组）与 MCP server |
 | `schema/` | 通用 schema（平台无关）与 uid 约定 |
-| `adapters/` | 平台适配：B站 / YouTube / 知乎 |
+| `adapters/` | 平台适配：B站全量；知乎支持单条抓取（文章/回答/问题/专栏/视频），搜索与收藏夹上游不提供；YouTube 仍为占位（`kb adapter` 会标明） |
 | `ingest/` | 抓取、入库、批量编排、迁移 |
 | `distill/` | LLM 提炼：摘要 / 要点 / 主题 / 洞察 / 评分 |
 | `retrieve/` | 检索内核：向量 + 全文 + RRF 融合 + 重排 |
@@ -681,6 +682,14 @@ python -m bili_digest.ingest.bili_shelf seasons --up <MID>    # 某 UP 的视频
 python -m bili_digest.ingest.bili_shelf articles --up <MID>   # 某 UP 的专栏
 python -m bili_digest.ingest.import_collections               # 以上四种 → knowledge.db（幂等）
 ```
+
+**知乎**是第五种，走单条抓取而不是批量同步 —— 它没有可同步的收藏夹（上游 zhihu-scraper 明确不支持）：
+
+```bash
+python -m bili_digest zhihu "https://zhuanlan.zhihu.com/p/123456"
+```
+
+支持 `zhuanlan.zhihu.com/p/` 文章、`zhihu.com/answer/` 回答、`question/` 问题、`column/` 专栏、`zvideo/` 视频。输入必须是完整 URL：`answer_id` 与 `article_id` 同为数字且分属不同域，拿到裸数字无法判定指向哪一种页面，猜错就是抓到别人的内容。
 
 `python -m bili_digest import --digest <目录>` 是另一回事：它导入旧的
 `bili-digest-out/` 单视频产物，不读 `shelf.db`。

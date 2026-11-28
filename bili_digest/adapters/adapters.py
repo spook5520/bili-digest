@@ -36,6 +36,9 @@ from bili_digest import paths  # noqa: E402,F401
 import sqlite3
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
+import tempfile
+import subprocess
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8")
@@ -58,6 +61,13 @@ SUB_WINDOW_SEC = 30        # 字幕合并窗口：单条太碎，合并后语义
 class Adapter:
     """平台适配器基类（契约）"""
     platform = "generic"
+    # ★ 实现类显式置 True。占位类不实例化能力探测：cmd_adapter 过去先调
+    #   get_adapter()，而基类没有 __init__ 会先抛 TypeError，被通用 except
+    #   吞成「需要凭证」，真正写的「占位（接口已定）」分支永远走不到。
+    implemented = False
+
+    def __init__(self, cred: dict | None = None):
+        self.cred = cred
 
     def fetch_item(self, item_id: str) -> dict:
         raise NotImplementedError
@@ -102,6 +112,7 @@ class BilibiliAdapter(Adapter):
     """
 
     platform = "bilibili"
+    implemented = True
 
     def __init__(self, cred: dict | None = None):
         from bili_digest.ingest import fetcher as bd
@@ -401,28 +412,146 @@ class YouTubeAdapter(Adapter):
 
 
 class ZhihuAdapter(Adapter):
-    """知乎：item_id = answer_id / article_id
+    """知乎：item_id 是完整 URL（文章 / 回答 / 问题 / 专栏 / 视频任一种）
 
-    差异点：
-      · 内容主体是正文（KIND_BODY），无时间轴
-      · 评论层级深，需要递归展开
+    ★ 能力边界（2026-11-28 读 zhihu-scraper v4.0.0 源码确认）：
+      上游支持 zhuanlan.zhihu.com/p/<id>、zhihu.com/answer/<id>、
+      zhihu.com/question/<id>、zhihu.com/column/<token>、zhihu.com/zvideo/<id>；
+      明确不支持【作者主页、搜索结果、想法、收藏夹、盐选】。
+
+      因此 search / list_collections / fetch_collection / list_followings /
+      list_uploads 五个方法在上游就不存在。这里不返回空列表假装成功 ——
+      空列表会让调用方以为「这个账号没有收藏」，而真相是「这个平台不提供」。
+      抛 NotImplementedError 并写明原因，错误才能传到位。
+
+      为什么不用纯数字 id：answer_id 与 article_id 都是数字且不同域，
+      拿到 '123456' 无法判定它指向哪一种页面，猜错就是抓到别人的内容。
+      要 URL，不是刁难，是唯一无歧义的输入。
     """
     platform = "zhihu"
+    implemented = True
 
-    def fetch_item(self, item_id):
-        raise NotImplementedError("知乎适配器待实现")
+    # zhihu-scraper 独立仓库，与本项目同级于 _archive/。
+    SCRAPER = Path(__file__).resolve().parents[2] / "_archive" / "zhihu-scraper"
+    TIMEOUT = 300
 
-    def fetch_blocks(self, item_id):
-        raise NotImplementedError
+    def __init__(self, cred: dict | None = None):
+        super().__init__(cred)
+        self._cache: dict[str, tuple[dict, list[dict]]] = {}
 
-    def search(self, query, page=1):
-        raise NotImplementedError
+    # ── 内部 ──────────────────────────────────────────────
+    def _fetch_once(self, item_id: str) -> tuple[dict, list[dict]]:
+        """抓一次，返回 (item, blocks)；同一 URL 只抓一次。"""
+        url = self._require_url(item_id)
+        if url in self._cache:
+            return self._cache[url]
+        if not self.SCRAPER.is_dir():
+            raise RuntimeError(f"找不到知乎抓取器：{self.SCRAPER}")
+        with tempfile.TemporaryDirectory(prefix="zhihu-") as tmp:
+            out = Path(tmp)
+            proc = subprocess.run(
+                ["uv", "run", "zhihu", "fetch", "--no-media", "--browser", "always",
+                 "-o", str(out), url],
+                cwd=str(self.SCRAPER), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=self.TIMEOUT)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(f"知乎抓取失败（exit {proc.returncode}）：{err[:200]}")
+            mds = sorted(out.rglob("*.md"))
+            if not mds:
+                raise RuntimeError("知乎抓取成功但没有产出 .md —— 检查 --no-media 与页面类型")
+            md = mds[0]
+            # 目录名就是 safe_filename(标题)，比解析正文首行可靠。
+            title = md.parent.name or md.stem
+            text = md.read_text(encoding="utf-8", errors="replace")
+        body = self._strip_front(text)
+        item = {
+            "uid": "zhihu:" + self._slug(url),
+            "platform": "zhihu",
+            "item_id": url,
+            "title": title,
+            "url": url,
+            "author_uid": "",
+            "author_name": "",
+            "published_at": 0,
+            "duration_sec": None,
+            "language": "zh",
+            "extras": {"source": "zhihu-scraper", "body_chars": len(body)},
+        }
+        blocks = [{"kind": KIND_BODY, "text": body, "offset_sec": None,
+                   "seq": 0, "author": None, "weight": None}] if body.strip() else []
+        self._cache[url] = (item, blocks)
+        return item, blocks
 
-    def list_collections(self):
-        return []
+    @staticmethod
+    def _require_url(item_id: str) -> str:
+        s = (item_id or "").strip()
+        if not s.startswith("http"):
+            raise ValueError(
+                f"知乎适配器要完整 URL，收到的是 {s[:40]!r}。"
+                "纯数字无法区分 answer_id 与 article_id，猜错会抓到别的页面。")
+        if "zhihu.com" not in s:
+            raise ValueError(f"不是知乎链接：{s[:60]}")
+        return s
+
+    @staticmethod
+    def _slug(url: str) -> str:
+        parsed = urlparse(url)
+        kind = "q" if "/question/" in parsed.path else (
+            "a" if "/answer/" in parsed.path else (
+                "p" if "/p/" in parsed.path else (
+                    "c" if "/column/" in parsed.path else "z")))
+        tail = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+        return f"{kind}/{tail}"
+
+    @staticmethod
+    def _strip_front(text: str) -> str:
+        """去掉抓取器加在正文前的元信息（标题行、来源链接、时间戳等）。"""
+        lines = text.splitlines()
+        out, seen_blank = [], False
+        for line in lines:
+            stripped = line.strip()
+            if not out:
+                # 跳过开头连续的标题/链接/空行
+                if not stripped or stripped.startswith("#") or stripped.startswith("[") \
+                        or stripped.startswith(">") or stripped.startswith("来源") \
+                        or stripped.startswith("作者") or stripped.startswith("发布"):
+                    continue
+            if not stripped:
+                if not seen_blank:
+                    out.append("")
+                    seen_blank = True
+                continue
+            seen_blank = False
+            out.append(line)
+        return "\n".join(out).strip()
+
+    # ── Adapter 契约 ──────────────────────────────────────
+    def fetch_item(self, item_id: str) -> dict:
+        return self._fetch_once(item_id)[0]
+
+    def fetch_blocks(self, item_id: str) -> list[dict]:
+        return self._fetch_once(item_id)[1]
+
+    def search(self, query: str, page: int = 1) -> list[dict]:
+        raise NotImplementedError(
+            "zhihu-scraper 不提供搜索：它只能抓已知 URL 的单页。"
+            "要按关键词找知乎内容，先在浏览器搜到链接，再用 fetch_item 逐条抓。")
+
+    def list_collections(self) -> list[dict]:
+        # 上游「不支持收藏夹」。返回空列表会被读成「你没有任何收藏」，那是谎话。
+        raise NotImplementedError(
+            "zhihu-scraper 不支持收藏夹（见其 SKILL.md「不支持」一节）。"
+            "需要归档收藏夹时，请手动导出链接列表，再逐条 fetch_item。")
 
     def fetch_collection(self, collection_id, page=1):
-        raise NotImplementedError
+        raise NotImplementedError("同上：上游无收藏夹读取能力。")
+
+    def list_followings(self, uid: str = "", limit: int = 50) -> list[dict]:
+        raise NotImplementedError("zhihu-scraper 不支持作者主页，因此无法枚举关注。")
+
+    def list_uploads(self, author_uid: str, page: int = 1) -> list[dict]:
+        raise NotImplementedError("zhihu-scraper 不支持作者主页，因此无法枚举投稿。")
 
 
 ADAPTERS = {

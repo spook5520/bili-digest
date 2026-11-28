@@ -660,15 +660,63 @@ def cmd_index(a) -> None:
 def cmd_adapter(a) -> None:
     from bili_digest.adapters import adapters
     print("  已注册平台：")
-    for name in adapters.ADAPTERS:
-        try:
-            adapters.get_adapter(name)
-            state = "可用"
-        except NotImplementedError:
+    for name, cls in adapters.ADAPTERS.items():
+        # ★ 先看类标记，再实例化（2026-11-28）：
+        #   占位适配器的方法体是 NotImplementedError，但 get_adapter() 只负责
+        #   构造对象，不会触发它们。旧写法靠「构造时抛 NotImplementedError」
+        #   来识别占位，实际基类没有 __init__，传 cred 先抛 TypeError，
+        #   于是被 except Exception 报成「需要凭证」——用户会以为配个 key 就能用。
+        if not getattr(cls, "implemented", False):
             state = "占位（接口已定）"
-        except Exception:
-            state = "需要凭证"
+        else:
+            try:
+                adapters.get_adapter(name)
+                state = "可用"
+            except NotImplementedError:
+                state = "占位（接口已定）"
+            except Exception:
+                state = "需要凭证"
         print(f"    {name:<10} {state}")
+
+
+def cmd_zhihu(a) -> None:
+    """抓一条知乎并入库 —— 文章 / 回答 / 问题 / 专栏 / 视频。
+
+    为什么要这个命令：ZhihuAdapter 2026-11-28 之前是占位，六个方法全抛
+    NotImplementedError；补上 fetch_item / fetch_blocks 之后仍然没有调用方，
+    因为 kb adapter 只报平台状态、kb fetch 是 bilibili 专用。适配器有实现
+    而无人调用，等于没实现。
+
+    用法：kb zhihu https://zhuanlan.zhihu.com/p/123456
+    """
+    from bili_digest.adapters.adapters import get_adapter
+    from bili_digest.schema.core_schema import add_block, upsert_item
+
+    url = getattr(a, "url", None)
+    if not url:
+        print("  用法：kb zhihu <知乎链接>")
+        print("  支持：zhuanlan.zhihu.com/p/ · zhihu.com/answer/ · zhihu.com/question/")
+        print("        zhihu.com/column/ · zhihu.com/zvideo/")
+        return
+    ad = get_adapter("zhihu")
+    print(f"  抓取 {url}")
+    item = ad.fetch_item(url)
+    blocks = ad.fetch_blocks(url)
+    con = db_of(a)
+    uid = upsert_item(con, platform="zhihu", item_id=item["item_id"],
+                      title=item.get("title"), url=item.get("url"),
+                      language=item.get("language"), extras=item.get("extras"))
+    written = 0
+    for b in blocks:
+        got = add_block(con, uid, b["kind"], b["text"],
+                        offset_sec=b.get("offset_sec"), seq=b.get("seq"),
+                        author=b.get("author"), weight=b.get("weight"))
+        if got is not None:
+            written += 1
+    con.commit()
+    print(f"  入库 {uid}")
+    print(f"  块 {len(blocks)} 条，新写 {written} 条（重复的跳过）")
+    print(f"  标题：{item.get('title')}")
 
 
 def cmd_blocksuggest(a) -> None:
