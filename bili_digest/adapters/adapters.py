@@ -50,7 +50,7 @@ if sys.platform == "win32":
 HERE = Path(__file__).parent
 
 from bili_digest.distill.classify import norm_tags
-from bili_digest.schema.core_schema import (KIND_COMMENT, KIND_DANMAKU, KIND_META, KIND_SUBTITLE,
+from bili_digest.schema.core_schema import (KIND_BODY, KIND_COMMENT, KIND_DANMAKU, KIND_META, KIND_SUBTITLE,
                          add_block, add_tag, connect, is_blocked, load_blocklist,
                          log_job, make_uid, upsert_item)
 from bili_digest.quality.lifecycle import decide
@@ -435,6 +435,23 @@ class ZhihuAdapter(Adapter):
     SCRAPER = Path(__file__).resolve().parents[2] / "_archive" / "zhihu-scraper"
     TIMEOUT = 300
 
+    # ★ 用 venv 内的解释器直接跑模块，不走 `uv run`（2026-11-28 实测）。
+    #
+    #   skill 文档写的是 `uv run zhihu fetch ...`，而这台机器上 uv 根本不存在
+    #   （which uv 为空，~/.local/bin、Programs 下都没有）。`subprocess.run(["uv", ...])`
+    #   直接抛 FileNotFoundError: [WinError 2] —— 而且是在抓取之前就失败，
+    #   看起来像「知乎不通」，实际是入口命令不存在。
+    #
+    #   venv 是备好的，里面有 zhihu.exe 与 zhihu_scraper 包。用解释器跑模块
+    #   比调 .exe 更稳：不依赖脚本是否被 pip 装进 Scripts/。
+    @property
+    def _launcher(self) -> list[str]:
+        venv = self.SCRAPER / ".venv"
+        exe = venv / ("Scripts/python.exe" if _os.name == "nt" else "bin/python")
+        if exe.exists():
+            return [str(exe), "-m", "zhihu_scraper.cli"]
+        return ["zhihu"]
+
     def __init__(self, cred: dict | None = None):
         super().__init__(cred)
         self._cache: dict[str, tuple[dict, list[dict]]] = {}
@@ -450,7 +467,7 @@ class ZhihuAdapter(Adapter):
         with tempfile.TemporaryDirectory(prefix="zhihu-") as tmp:
             out = Path(tmp)
             proc = subprocess.run(
-                ["uv", "run", "zhihu", "fetch", "--no-media", "--browser", "always",
+                [*self._launcher, "fetch", "--no-media", "--browser", "always",
                  "-o", str(out), url],
                 cwd=str(self.SCRAPER), capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=self.TIMEOUT)
@@ -465,10 +482,15 @@ class ZhihuAdapter(Adapter):
             title = md.parent.name or md.stem
             text = md.read_text(encoding="utf-8", errors="replace")
         body = self._strip_front(text)
+        # item_id 用 slug（p/551340932），不是完整 URL。
+        # upsert_item 会调 make_uid(platform, item_id) 拼出 uid —— 直接把 URL 传进去
+        # 会得到 'zhihu:https://zhuanlan.zhihu.com/p/551340932'，里面带 :// 与 /，
+        # 实测已写成过一条这样的脏记录。url 字段另存完整链接。
+        slug = self._slug(url)
         item = {
-            "uid": "zhihu:" + self._slug(url),
+            "uid": "zhihu:" + slug,
             "platform": "zhihu",
-            "item_id": url,
+            "item_id": slug,
             "title": title,
             "url": url,
             "author_uid": "",
