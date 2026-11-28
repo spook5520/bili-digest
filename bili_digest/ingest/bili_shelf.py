@@ -53,10 +53,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from bili_digest.paths import SHELF_DB as DB_PATH
-# folder_id 的语义（收藏夹 / 稍后再看 / 专栏 / 私信 / 合集）只在 source_policy
-# 定义一处；这里 import 名字，是为了让它继续能按旧名访问（多处写入点在用）。
+
+# folder_id 的语义在 source_policy 里定义（收藏夹 / 稍后再看 / 专栏 / 私信 /
+# 订阅合集），这里只按名字用到，不再各写一份字面量。
 from bili_digest.ingest.source_policy import (  # noqa: E402
-    ARTICLES_FOLDER_ID, SEASON_ID_BASE, SHARE_FOLDER_ID, TOVIEW_FOLDER_ID)
+    ARTICLES_FOLDER_ID, SHARE_FOLDER_ID, TOVIEW_FOLDER_ID)
 
 # 在 import 时改全局输出流是副作用，而且不所有流都有 reconfigure ——
 # 被 redirect_stdout 换成 StringIO（测试）或接进管道时，这里会直接抛。
@@ -404,28 +405,29 @@ def request_json(url: str, cred: dict, method: str = "GET", data: dict | None = 
 
 
 # ─────────────────────── 本地库 ───────────────────────
-def connect() -> sqlite3.Connection:
-    # ★ timeout + WAL（2026-11-25 修）。
-    #
-    #   实测：superagent 的 shelf-watch 跑 --sync 时抛
-    #     sqlite3.OperationalError: database is locked
-    #   而同一个命令手动跑却是成功的。区别是当时还有别的 python 进程
-    #   （MCP server、一个残留的 unittest）在同一个 shelf.db 上活动。
-    #
-    #   根因：sqlite3.connect 默认 timeout=5.0 秒，同时默认 journal 模式是
-    #   delete —— 写会阻塞所有读，读也会阻塞写。5 秒不够就直接抛。
-    #
-    #   WAL 正是这个场景的解：一写多读不互相阻塞，写入者只在【写入瞬间】
-    #   加排他锁。shelf.db 的访问模式就是「一个同步任务写、读几乎随时发生」，
-    #   用 delete 模式等于每次写都把所有人挡在门外。
-    #
-    #   timeout 提到 30 秒是第二道保险：WAL 下写冲突已经少很多，
-    #   但两个同步任务撞在一起仍要排队。
-    con = sqlite3.connect(DB_PATH, timeout=30)
-    try:
-        con.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.OperationalError:
-        pass          # 别的连接正在写时切不了模式，但下次会成功，不阻塞本次
+# folder 表的全部列。订阅合集那几列（upper_mid…sub_account）是 2026-11-28 加的：
+# 合集要在 folder 表里留一行记「作者 / 粗略类型 / 条数 / 最后更新时间」，
+# 但不写 video/membership —— 「有这一行」不等于「它的内容进库」。
+_FOLDER_COLUMNS = (
+    ("id", "INTEGER PRIMARY KEY"),
+    ("title", "TEXT"),
+    ("media_count", "INTEGER"),
+    ("attr", "INTEGER"),
+    ("fav_time", "INTEGER"),
+    ("synced_at", "INTEGER"),
+    ("upper_mid", "INTEGER"),
+    ("upper_name", "TEXT"),
+    ("kind", "TEXT"),
+    ("mtime", "INTEGER"),
+    ("last_total", "INTEGER"),
+    ("update_seen_at", "INTEGER"),
+    ("subscribed", "INTEGER DEFAULT 0"),
+    ("sub_account", "TEXT"),
+)
+
+
+def ensure_schema(con: sqlite3.Connection) -> None:
+    """建表 + 补列。幂等，旧库跑一次就补齐（不重建、不动已有行）。"""
     con.executescript("""
         CREATE TABLE IF NOT EXISTS folder (
             id          INTEGER PRIMARY KEY,
@@ -461,6 +463,38 @@ def connect() -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_mem_bvid ON membership(bvid);
         CREATE INDEX IF NOT EXISTS idx_video_upper ON video(upper_mid);
     """)
+    have = {row[1] for row in con.execute("PRAGMA table_info(folder)")}
+    for name, decl in _FOLDER_COLUMNS:
+        if name in have:
+            continue
+        # ALTER TABLE 不接受 "INTEGER PRIMARY KEY" 这类列约束（id 列本来就在，
+        # 走不到这里）；其余列都是可空标量。
+        con.execute("ALTER TABLE folder ADD COLUMN %s %s" % (name, decl))
+
+
+def connect() -> sqlite3.Connection:
+    # ★ timeout + WAL（2026-11-25 修）。
+    #
+    #   实测：superagent 的 shelf-watch 跑 --sync 时抛
+    #     sqlite3.OperationalError: database is locked
+    #   而同一个命令手动跑却是成功的。区别是当时还有别的 python 进程
+    #   （MCP server、一个残留的 unittest）在同一个 shelf.db 上活动。
+    #
+    #   根因：sqlite3.connect 默认 timeout=5.0 秒，同时默认 journal 模式是
+    #   delete —— 写会阻塞所有读，读也会阻塞写。5 秒不够就直接抛。
+    #
+    #   WAL 正是这个场景的解：一写多读不互相阻塞，写入者只在【写入瞬间】
+    #   加排他锁。shelf.db 的访问模式就是「一个同步任务写、读几乎随时发生」，
+    #   用 delete 模式等于每次写都把所有人挡在门外。
+    #
+    #   timeout 提到 30 秒是第二道保险：WAL 下写冲突已经少很多，
+    #   但两个同步任务撞在一起仍要排队。
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+        pass          # 别的连接正在写时切不了模式，但下次会成功，不阻塞本次
+    ensure_schema(con)
     return con
 
 
@@ -813,10 +847,6 @@ def fetch_article_text(cred: dict, cvid: str,
 # 取值定义在 source_policy（合集不是收藏，见那里的准入规则）。
 
 
-def seasons_folder_id(season_id) -> int:
-    return SEASON_ID_BASE - int(season_id)
-
-
 def list_up_seasons(cred: dict, mid: str,
                     throttle: "Throttle | None" = None) -> list[dict]:
     """某个 UP 的合集与系列（/x/polymer/web-space/seasons_series_list）
@@ -836,142 +866,6 @@ def list_up_seasons(cred: dict, mid: str,
         return []
     il = ((d.get("data") or {}).get("items_lists")) or {}
     return list(il.get("seasons_list") or []) + list(il.get("series_list") or [])
-
-
-def list_season_archives(cred: dict, mid: str, season_id,
-                         page: int = 1, ps: int = 20,
-                         throttle: "Throttle | None" = None) -> list[dict]:
-    """合集内的视频（/x/polymer/web-space/seasons_archives_list）"""
-    url = wbi_sign(
-        f"https://api.bilibili.com/x/polymer/web-space/seasons_archives_list"
-        f"?mid={mid}&season_id={season_id}&page_num={page}&page_size={ps}",
-        cred, throttle)
-    # ★ 出错时必须【抛异常】，不能返回空数组。
-    #
-    #   原写法 `if code != 0: return []` 让上游的 `if not arch: break`
-    #   把「风控了」当成「这一页没有数据了」，于是合集永远停在第 1 页 ——
-    #   实测 Technicu 合集 89 条只抓到 20 条（正好是 page_size 第一页）。
-    #   同一个模式也让默认收藏夹 1076 条只进了 983 条（缺 93）。
-    #
-    #   「返回空」和「没抓到」是两件事：前者是事实，后者是失败。
-    #   把失败伪装成事实，下游就无法区分「真的只有 20 条」和「第 2 页撞了风控」。
-    #
-    #   风控码退避重试（-412 请求被拦截 / -352 风控校验失败 / -509 超频），
-    #   其余非 0 码直接抛 —— 那些是真错误，重试没用。
-    import time as _t
-    last_code = None
-    for _attempt in range(3):
-        d = request_json(url, cred, throttle=throttle,
-                         referer=f"https://space.bilibili.com/{mid}")
-        code = (d or {}).get("code")
-        if code == 0:
-            return ((d.get("data") or {}).get("archives")) or []
-        last_code = code
-        if code in (-412, -352, -509) and _attempt < 2:
-            _t.sleep(1.5 * (_attempt + 1))   # 退避：1.5s / 3s
-            continue
-        break
-    raise RuntimeError(
-        f"合集 {season_id} 第 {page} 页抓取失败（code={last_code}）—— "
-        f"不是「没有更多数据」，是请求被拒。上游应保留已有结果并记录缺口。")
-
-
-def sync_seasons(cred: dict, con: sqlite3.Connection, mids: list[str],
-                 max_per_season: int = 0,
-                 throttle: "Throttle | None" = None) -> dict:
-    """把若干 UP 的合集同步进 shelf.db
-
-    一个合集动辄一两百个视频（实测有 190/218 的），所以这是【批量来源】——
-    比逐个抓省得多。max_per_season>0 时每个合集只取前 N 条（试跑用）。
-
-    ★ 只走显式入口（2026-11-28）：shelf_cli 的自动同步已不再调用本函数
-      （合集是 UP 的整季包，不是用户的订阅/收藏；用户："不能这样"）。
-      需要某个 UP 的合集时手动跑 `bili_shelf.py seasons --up <MID>`。
-      同步进 shelf 不等于进库：搬运 UP 的合集会被 import_collections 与
-      shelf_cli.missing 按 source_policy 跳过，其他 UP 的合集照常导入。
-    """
-    stat = {"seasons": 0, "videos": 0, "gaps": []}
-    for mid in mids:
-        for s in list_up_seasons(cred, mid, throttle):
-            meta = s.get("meta") or {}
-            sid = meta.get("season_id") or meta.get("series_id")
-            if not sid:
-                continue
-            fid = seasons_folder_id(sid)
-            total = meta.get("total") or 0
-            # 标题不要再加前缀 —— B站返回的 name 本身就带「合集·」，
-            # 再加一次会变成「合集·合集·XXX」（实测踩到）。
-            con.execute(
-                "INSERT OR REPLACE INTO folder(id,title,media_count,attr,"
-                "fav_time,synced_at) VALUES(?,?,?,?,?,?)",
-                (fid, meta.get("name") or str(sid), total, 0, 0, 0))
-            stat["seasons"] += 1
-            page, got = 1, 0
-            gaps = []
-            while True:
-                # ★ 单个合集失败不许把整个同步带崩（2026-11-25 修）。
-                #
-                #   list_season_archives 在「请求被拒」（如 code=-404）时抛
-                #   RuntimeError，而它的报错原文自己写着契约：
-                #     「不是「没有更多数据」，是请求被拒。
-                #       上游应保留已有结果并记录缺口。」
-                #   —— 但它抛了，而这里没接，于是【一个合集的 404 让整次
-                #   --sync 崩掉】，连后面的 sync_up_articles 都跑不到。
-                #   实测：合集 5190162 第一页 -404，7 个合集已抓到的
-                #   108 条因此都没有落盘。
-                #
-                #   正确做法就是它自己说的：保留已抓的、记下缺口、继续下一个。
-                try:
-                    arch = list_season_archives(cred, mid, sid, page,
-                                                throttle=throttle)
-                except Exception as e:
-                    gaps.append((sid, page, str(e)[:120]))
-                    break
-                if not arch:
-                    break
-                for a in arch:
-                    bv = a.get("bvid")
-                    if not bv:
-                        continue
-                    con.execute(
-                        "INSERT OR REPLACE INTO video(bvid,title,intro,"
-                        "upper_mid,upper,fav_time,pubtime,duration,play,type) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (bv, a.get("title"), "",
-                         str(a.get("mid") or mid), a.get("author") or "",
-                         a.get("pubdate") or 0, a.get("pubdate") or 0,
-                         a.get("duration") or 0,
-                         (a.get("stat") or {}).get("view") or 0, 2))
-                    con.execute(
-                        "INSERT OR REPLACE INTO membership(folder_id,bvid,fav_time) "
-                        "VALUES(?,?,?)", (fid, bv, a.get("pubdate") or 0))
-                    got += 1
-                    stat["videos"] += 1
-                con.commit()
-                if max_per_season and got >= max_per_season:
-                    break
-                page += 1
-            if gaps:
-                stat["gaps"].extend(gaps)
-            # ★ 对账（2026-11-06 TAOCP 审计）：`total` 是接口自己报的条数，
-            #   而 `got` 是我们真拿到的。**两者不等就是丢了** —— 而在此之前
-            #   没有任何地方比过它们。
-            #
-            #   实测踩过两次：Technicu 合集 total=89 只拿到 20（正好一页），
-            #   默认收藏夹 1076 条只进 983（缺 93）。两次都被 `if not arch: break`
-            #   当成「没更多了」。
-            #
-            #   现在 `list_season_archives` 出错会抛（不会返回空），所以剩下的
-            #   可能只有「接口 total 与 archives 不一致」这一种 —— 而那种要让人看见。
-            if total and not max_per_season and got < total:
-                print(f"  [!] 合集 {meta.get('name') or sid}: total={total} 实际 {got} "
-                      f"—— 缺 {total - got} 条（可能撞风控或接口页数上限）",
-                      file=__import__("sys").stderr)
-                if len(arch) < 30:
-                    break
-                page += 1
-            print("    《%s》%d 条" % (str(meta.get("name"))[:26], got), flush=True)
-    return stat
 
 
 def do_sync(cred: dict, folder_ids: list[int] | None, resume: bool = True,
@@ -1248,11 +1142,8 @@ def main() -> int:
 
     sub.add_parser("folders", help="列出收藏夹")
     sub.add_parser("toview", help="把「稍后再看」同步进本地库（folder_id=-1）")
-    p_sea = sub.add_parser("seasons", help="同步指定 UP 的视频合集")
-    p_sea.add_argument("--up", action="append", required=True,
-                       help="UP 的 mid（可多次）")
-    p_sea.add_argument("--max-per-season", type=int, default=0,
-                       help="每个合集最多取几条（0=全部，试跑用）")
+    # 合集不在本模块同步：只同步「我订阅的合集」，见
+    #   python -m bili_digest.ingest.subscriptions --sync
     p_art = sub.add_parser("articles", help="同步指定 UP 的专栏（type=21）")
     p_art.add_argument("--up", action="append", required=True,
                        help="UP 的 mid（可多次）")
@@ -1296,17 +1187,6 @@ def main() -> int:
     cred = load_credential()
     dbg(f"SESSDATA 长度 {len(cred['sessdata'])}, UID {cred.get('dedeuserid')}")
 
-    if args.cmd == "seasons":
-        cred = load_credential(args.sessdata)
-        con = connect()
-        th = Throttle()
-        mids = list(dict.fromkeys(m for m in (args.up or []) if m))
-        print(f"  取 {len(mids)} 个 UP 的合集…")
-        st = sync_seasons(cred, con, mids,
-                          max_per_season=args.max_per_season, throttle=th)
-        con.close()
-        print(f"  合集 {st['seasons']} 个 · 视频 {st['videos']} 条")
-        return
     if args.cmd == "articles":
         cred = load_credential(args.sessdata)
         con = connect()

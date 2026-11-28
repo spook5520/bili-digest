@@ -545,12 +545,13 @@ vault 里还有一个 `_全部标签.md`：MOC 只收「成员 >= 3」的主题�
 ## 它是怎么工作的
 
 <details>
-<summary>数据流：B站来源 → shelf.db → knowledge.db（合集不再自动同步）</summary>
+<summary>数据流：B站来源 → shelf.db → knowledge.db（订阅合集只做更新提醒）</summary>
 
 ```
-收藏夹 / 稍后再看 / 专栏 / 私信（合集不再自动同步）
-        │  bili_shelf sync          （只拿标题与元数据）
-        ▼
+收藏夹 / 稍后再看 / 专栏 / 私信     订阅合集
+        │  bili_shelf sync            │ subscriptions --sync
+        │  （只拿标题与元数据）        │ （只写作者/类型/更新时间，不抓视频）
+        ▼                              ▼
     shelf.db ──import_collections──▶ knowledge.db
                                        ▲
 B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + 打分分档
@@ -563,18 +564,17 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 两个库分工：`shelf.db` 存「我收藏了什么」（来自 B站，可重新同步），
 `knowledge.db` 存「内容讲了什么」（抓取 + 提炼的产物，不可重建）。
 
-**合集不再自动同步**：合集是 UP 自己建的整季投稿包，不是用户的订阅或收藏。
-`sync_seasons` 早期被自动同步流程调用，按「库里出现最多的 30 个 UP」拉了他们
-全部合集 —— 实测一次拉进 244 个合集 / 7703 条关系，其中用户真收藏的只有 3 条。
-所以自动同步只覆盖收藏夹 / 稍后再看 / 专栏 / 私信；需要某个 UP 的合集时显式跑
-`bili_shelf.py seasons --up <MID>`。
+**合集只保留「我订阅的合集」**：合集是 UP 自己建的整季投稿包，不等于用户的收藏。
+早期自动同步按「库里出现最多的 30 个 UP」拉他们全部合集（实测一次 244 个合集 /
+7703 条关系，用户真收藏的只有 3 条），这个入口已删除。现在只同步订阅列表
+（`x/v3/fav/folder/collected/list` 里 `type=21` 且 `fid=0` 的那批），而且
+`shelf.db` 里只写一行：所属作者、标题关键词得到的粗略类型、条数、最后更新时间。
+合集不抓整季视频、不建 item、不建成员关系，所以合集内容不参与提炼与检索；
+`shelf_cli` 每轮只报告「哪个订阅合集有更新」（按接口的 `mtime` 判，首次同步不报）。
 
-显式同步进来的合集也不等于进库：「搬运 UP 的合集」会被挡在库外。判据在
-`bili_digest/ingest/source_policy.py`（唯一真源）：一个 UP 的 shelf 内容里，
-标题以「| 原频道名」结尾（搬运号译名 + 竖线接原频道的固定格式）的占比
->= 50% 且样本 >= 8 条，判为搬运 UP。实测分离度很干净（该 UP 1020 条命中 850 条，
-83.3%；其余 40 个 UP 最高 1.8%）。`import_collections` 与 `shelf_cli` 都按这个
-判据执行；用户亲手收藏的条目无论作者是谁都照常进库（那 3 条正是如此）。
+`folder_id` 的语义（收藏夹 / 稍后再看 / 专栏 / 私信 / 订阅合集）只在
+`bili_digest/ingest/source_policy.py` 定义一处：前四种可以进库，合集不行。
+订阅合集的同步与提醒在 `bili_digest/ingest/subscriptions.py`。
 
 代码收在单一包 `bili_digest/` 下，按职责分层：
 
@@ -686,17 +686,23 @@ agent 可以先 `kb_search` 找、`kb_expand` 展开前后文、`kb_item` 取整
 <a id="sources"></a>
 ## 数据来源
 
-B站来源统一写进 `shelf.db`；其中收藏夹 / 稍后再看 / 专栏 / 私信由
-`import_collections` 带进知识库，搬运 UP 的合集不进（其他 UP 的合集照常），
-判据见 `source_policy.py`。
+B站来源统一写进 `shelf.db`；收藏夹 / 稍后再看 / 专栏 / 私信由
+`import_collections` 带进知识库。订阅合集只留一行「作者 + 粗略类型」，
+不整季进库 —— 它只用来提醒更新。判据见 `source_policy.py`。
 
 ```bash
 python -m bili_digest.ingest.bili_shelf sync                  # 收藏夹
 python -m bili_digest.ingest.bili_shelf toview                # 稍后再看
-python -m bili_digest.ingest.bili_shelf seasons --up <MID>    # 某 UP 的视频合集（仅显式）
+python -m bili_digest.ingest.subscriptions --sync             # 我订阅的合集（只记更新）
 python -m bili_digest.ingest.bili_shelf articles --up <MID>   # 某 UP 的专栏
-python -m bili_digest.ingest.import_collections               # 以上四种 → knowledge.db（幂等）
+python -m bili_digest.ingest.import_collections               # 以上来源 → knowledge.db（幂等）
+python -m bili_digest.ingest.shelf_cli new --sync             # 对齐检查 + 合集更新提醒
 ```
+
+订阅合集按账号取并集：`KB_BILI_SUB_ENV` 可给一个或多个 env 文件（`;` 分隔），
+让订阅同步用「用户自己的账号」而不是跑 API 的机器人账号 —— 订阅列表是账号私有数据，
+换账号同步不会删掉别的账号的订阅行。不设则用默认登录态的那一个账号。
+合集只会留下「作者 + 粗略类型（标题关键词）+ 条数 + 最后更新时间」，不写成员关系。
 
 **知乎**是第五种，走单条抓取而不是批量同步 —— 它没有可同步的收藏夹（上游 zhihu-scraper 明确不支持）：
 

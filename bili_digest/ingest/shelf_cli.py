@@ -3,9 +3,10 @@
 """收藏夹对齐检查 —— 回答「收藏夹里有什么是本地库还没有的」
 
 分工：
-  · 联网同步收藏夹到 shelf.db 由 bili_shelf.do_folders 负责（带自适应节流）
-  · 本模块只做**比对**：shelf.db 里允许进库的来源（见 source_policy）、
-  knowledge.db 没有的，就是落后于收藏夹的部分；搬运 UP 的合集不算。
+  · 联网同步收藏夹到 shelf.db 由 bili_shelf.do_folders / do_sync 负责
+  · 订阅合集由 subscriptions 负责（只记更新状态，不抓整季视频）
+  · 本模块做**比对与提醒**：shelf.db 里允许进库的来源（见 source_policy）
+    中、knowledge.db 没有的条目；以及订阅合集有没有更新。
 
 用法：
   python -m bili_digest.ingest.shelf_cli new            # 只比对，不联网
@@ -37,14 +38,11 @@ def shelf_ids(con: sqlite3.Connection) -> set:
 
 
 def missing(con: sqlite3.Connection, known: set, limit: int = 0, rules: dict | None = None) -> list:
-    """搬运 UP 的合集之外、本地库没有的条目，按收藏时间倒序（新的先看）。
+    """允许进库的来源（收藏夹 / 稍后再看 / 专栏 / 私信）里、本地库没有的条目。
 
-    ★ 搬运 UP 的合集不进这个队列（2026-11-28）：第一版把全部合集都挡了，
-      用户追问「你一刀切了吗」—— 实测只有搬运 UP 的合集该挡，音乐 / 游戏 /
-      原创向的合集照常报。判据见 source_policy.mirror_ups（标题带
-      「| 原频道名」的占比；live 实测搬运 UP 83.3%，其他 UP 最高 1.8%）。
-      用户亲手收藏的条目无论作者是谁都照常报 —— 包括那 3 条。
-      判据在 source_policy（唯一真源），不在本函数里另写一套。
+    ★ 合集不参与（2026-11-28）：合集只保留「我订阅的」那几行，
+      不写成员关系、不整季提炼。所以这里只认 source_policy.is_ingest_source
+      为真的来源；没有 membership 的孤儿、只在合集里的条目都不报。
 
     ★ 必须过滤 blocklist（2026-11-25 实测）：
       `purge --up` 只删本地，不取消 B站收藏。删完之后收藏夹里还在，
@@ -57,14 +55,11 @@ def missing(con: sqlite3.Connection, known: set, limit: int = 0, rules: dict | N
     """
     from bili_digest.ingest import source_policy as sp
 
-    # bvid → 它的全部来源 folder；用「有没有非合集来源」区分「用户收藏过」
-    # 与「只在合集里」。没有 membership 的孤儿不算任何来源。
-    mems = {}
+    mems: dict[str, list] = {}
     for bvid, fid in con.execute("select bvid, folder_id from membership"):
         mems.setdefault(bvid, []).append(fid)
     ingest_bvids = {b for b, fs in mems.items()
                     if any(sp.is_ingest_source(f) for f in fs)}
-    mirror = sp.mirror_ups(con)
     rows = con.execute(
         "select bvid, title, upper, pubtime, duration, fav_time, upper_mid from video"
         " order by fav_time desc"
@@ -73,10 +68,8 @@ def missing(con: sqlite3.Connection, known: set, limit: int = 0, rules: dict | N
     for b, t, u, p, d, f, mid in rows:
         if b in known:
             continue
-        if b not in mems:
+        if b not in ingest_bvids:
             continue
-        if b not in ingest_bvids and str(mid) in mirror:
-            continue          # 只在搬运 UP 的合集里
         if rules:
             from bili_digest.schema.core_schema import is_blocked
             hit, _why = is_blocked(rules, item_id=b, author_uid=str(mid or ""))
@@ -168,78 +161,77 @@ def _triage(kb_path) -> dict:
         con.close()
 
 
-def cmd_new(args) -> int:
-    from bili_digest.ingest import bili_shelf as bs
-    from bili_digest import paths
+def _sync_all(cred, sync_stat: dict) -> str:
+    """收藏夹 / 稍后再看 / 专栏 / 订阅合集。返回风控暂停说明（空串表示没暂停）。
 
-    if args.sync:
-        # do_folders 会打印进度（"共 N 个收藏夹…"）。stdout 是 JSON 通道，任何打印都会
-        # 让调用方解析失败（实测：shelf_cli stdout is not JSON）。进度改走 stderr。
-        import contextlib
-        import sys as _sys
-        cred = bs.load_credential()
-        # ★ --sync 必须真的同步内容，不能只刷文件夹元数据（2026-11-25 修）。
-        #
-        #   原先这里只调 do_folders()，而它只做 list_folders + 写 folder 表 ——
-        #   一个视频都不拉。于是这个开关名叫 sync，实际只是刷新"每个收藏夹有几个"。
-        #   实证：shelf.db 的 membership 里没有任何 folder_id=-1 的行，
-        #   而 -1 就是「稍后再看」的固定 id —— 说明稍后再看从未被同步过。
-        #
-        #   自动同步覆盖三个来源：
-        #     收藏夹    「我存了，可能看」   → do_sync（folder_id 为正）
-        #     稍后再看  「我打算看，还没看」 → sync_toview（folder_id=-1）
-        #     专栏      「我读过的长文」     → sync_up_articles（folder_id=-2）
-        #     私信视频  「别人发我的」       → inbox_cli.record_share（folder_id=-3）
-        #
-        #   ★ 合集不再自动同步（2026-11-28，用户："不能这样"）：
-        #     合集是 UP 自己建的整季包，不是用户的订阅或收藏。自动按「库里出现
-        #     最多的 30 个 UP」拉他们全部合集，等于替用户收了他没选过的内容
-        #     —— 实测一次同步拉进 244 个合集 / 7703 条关系，其中用户真收藏的
-        #     只有 3 条。所以这条只保留显式入口：
-        #         python -m bili_digest.ingest.bili_shelf seasons --up <MID>
-        #     显式同步进来的合集，搬运 UP 的那部分仍由 source_policy 挡在库外。
-        #
-        #   UP 名单从库里已有的 upper_mid 取，而不是另外维护一份：
-        #     库里的视频是用户自己收的，出现次数即「关注度」。专栏仍按这个名单
-        #     取前 TOP_UPS 个 —— 全集可能上千个 UP，全跑一遍会把一次同步变成
-        #     几十分钟的节流请求。
-        TOP_UPS = 30
-        with contextlib.redirect_stdout(_sys.stderr):
-            bs.do_folders(cred)
-            bs.do_sync(cred, None)
-            _con = bs.connect()
-            paused = ""
-            # 合集已不再自动同步（见上），这里保留空列表以维持出口 JSON 契约。
-            gaps = []
+    stdout 是 JSON 通道，所有进度打印都改走 stderr —— do_folders 等函数会
+    直接 print，不重定向会让调用方解析失败。
+    """
+    import contextlib
+    from bili_digest.ingest import bili_shelf as bs
+    from bili_digest.ingest import subscriptions as subs
+
+    # 自动同步覆盖的来源：
+    #   收藏夹    「我存了，可能看」   → do_sync（folder_id 为正）
+    #   稍后再看  「我打算看，还没看」 → sync_toview（folder_id=-1）
+    #   专栏      「我读过的长文」     → sync_up_articles（folder_id=-2）
+    #   私信视频  「别人发我的」       → inbox_cli.record_share（folder_id=-3）
+    #   订阅合集  「我订阅的整季包」   → sync_subscribed_seasons（只记更新）
+    #
+    # 合集不再是「按库里出现最多的 30 个 UP 拉他们全部合集」：
+    # 那是 UP 的整季包，不是用户的选择（实测一次同步拉进 244 个合集 /
+    # 7703 条关系，其中用户真收藏的只有 3 条）。现在只取用户订阅的那批，
+    # 且只写 folder 一行（作者 / 类型 / 条数 / 最后更新时间）。
+    #
+    # 专栏仍按库里前 TOP_UPS 个 UP 取：全集可能上千个 UP，全跑一遍会把一次
+    # 同步变成几十分钟的节流请求。
+    TOP_UPS = 30
+    paused = ""
+    with contextlib.redirect_stdout(sys.stderr):
+        bs.do_folders(cred)
+        bs.do_sync(cred, None)
+        con = bs.connect()
+        try:
+            th = bs.Throttle()
             try:
-                _thr = bs.Throttle()
-                bs.sync_toview(cred, _con, _thr)
-                mids = [str(r[0]) for r in _con.execute(
+                bs.sync_toview(cred, con, th)
+                mids = [str(r[0]) for r in con.execute(
                     "SELECT upper_mid, COUNT(*) n FROM video "
                     "WHERE upper_mid IS NOT NULL AND upper_mid > 0 "
                     "GROUP BY upper_mid ORDER BY -n LIMIT ?", (TOP_UPS,))]
                 if mids:
-                    bs.sync_up_articles(cred, _con, mids, _thr)
-                    # 合集不在这里拉：它是 UP 的整季包，不是用户的选择。
-                    # 需要时显式跑 bili_shelf seasons --up <MID>（见上）。
+                    bs.sync_up_articles(cred, con, mids, th)
+                # 订阅合集属于用户自己的账号：机器人账号的收藏/订阅不算。
+                # KB_BILI_SUB_ENV 可指向用户账号的 env 文件（多个用 ; 分隔）。
+                sync_stat.update(subs.sync_subscribed_accounts(con, th))
             except bs.SyncPaused as e:
-                # ★ 风控暂停不是失败（2026-11-25）。已抓到的都已 commit，
-                #   本轮到此为止，下一轮（intervalDays=1）继续。
-                #   如果不区分，superagent 会把它当 error 报红，
-                #   而实际只是「B站让我们歇会儿」。
+                # 风控暂停不是失败：已抓到的都已 commit，本轮到此为止，
+                # 下一轮继续。若不区分，superagent 会当 error 报红。
                 paused = str(e)
-                print("  [paused] " + paused, file=_sys.stderr)
-            finally:
-                _con.close()
+                print("  [paused] " + paused, file=sys.stderr)
+        finally:
+            con.close()
+    return paused
+
+
+def cmd_new(args) -> int:
+    from bili_digest.ingest import bili_shelf as bs
+    from bili_digest.ingest import subscriptions as subs
+    from bili_digest import paths
+
+    sync_stat: dict = {}
+    paused = ""
+    if args.sync:
+        paused = _sync_all(bs.load_credential(), sync_stat)
 
     con = bs.connect()
     try:
-        known = _kb_ids(paths.HERE / "knowledge.db")
+        known = _kb_ids(paths.DB)
         # 屏蔽规则从 knowledge.db 读（shelf.db 里没有这张表）
         rules = None
         try:
             from bili_digest.schema.core_schema import load_blocklist
-            _kb = sqlite3.connect(str(paths.HERE / "knowledge.db"))
+            _kb = sqlite3.connect(str(paths.DB))
             try:
                 rules = load_blocklist(_kb)
             finally:
@@ -248,23 +240,39 @@ def cmd_new(args) -> int:
             rules = None
         found = missing(con, known, args.limit, rules)
         total = con.execute("select count(*) from video").fetchone()[0]
+        info = subs.summary(con)
+        updates = subs.pending_updates(con)
+        out = {
+            "shelf": total,
+            "known": len(known),
+            "missing": len(found),
+            "items": found,
+            "synced": bool(args.sync),
+            # 订阅合集只做更新提醒：不改「哪些条目该提炼」的判定。
+            "subscribed": info["subscribed"],
+            "collection_kinds": info["kinds"],
+            "collection_accounts": info["accounts"],
+            "collection_updates": updates,
+        }
+        if args.sync:
+            out["paused"] = paused
+            # 合集已不再整季同步，gaps 现只为旧消费者保留空列表。
+            out["gaps"] = []
+            if sync_stat:
+                out["subscription_sync"] = {
+                    k: sync_stat.get(k) for k in
+                    ("accounts", "subscribed", "new", "removed", "dead",
+                     "members_cleared")}
+        # --triage 才带分级（要另开 knowledge.db 查 lifecycle，默认不做无谓开销）
+        if getattr(args, "triage", False):
+            out["triage"] = _triage(paths.DB)
+        print(json.dumps(out, ensure_ascii=False))
+        # 打印成功之后才清标记：报告没送出去时，下一轮还会带着这批更新。
+        if updates:
+            n = subs.clear_updates(con, [u["season_id"] for u in updates])
+            print(f"  [collection] 已报告 {n} 条订阅合集更新", file=sys.stderr)
     finally:
         con.close()
-    out = {
-        "shelf": total,
-        "known": len(known),
-        "missing": len(found),
-        "items": found,
-        "synced": bool(args.sync),
-    }
-    if args.sync:
-        out["paused"] = paused
-        # 前 5 个缺口足够说明问题，全量会让一次 JSON 输出变成几百行。
-        out["gaps"] = [{"season": g[0], "page": g[1], "error": g[2]} for g in gaps[:5]]
-    # --triage 才带分级（要另开 knowledge.db 查 lifecycle，默认不做无谓开销）
-    if getattr(args, "triage", False):
-        out["triage"] = _triage(paths.HERE / "knowledge.db")
-    print(json.dumps(out, ensure_ascii=False))
     return 0
 
 

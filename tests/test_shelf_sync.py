@@ -1,69 +1,58 @@
-"""shelf_cli --sync 的行为契约：合集不再自动同步。
+"""自动同步的接线测试 —— 不联网、不碰生产库。
 
-用户 2026-11-28 的原话：「合集同步是什么，解释一下」→「不能这样」。
-自动同步按「库里出现最多的 30 个 UP」拉了他们全部合集，那是 UP 的整季包，
-不是用户的订阅/收藏。本文件守住这条：--sync 只同步收藏夹/稍后再看/专栏，
-不再调用 sync_seasons；合集只留显式入口（bili_shelf.py seasons --up）。
+用户规则（2026-11-28）：合集只同步「我订阅的合集」，只做更新提醒。
+所以 shelf_cli 的 --sync 必须：
+  · 不再调用按 UP 全量拉合集的 sync_seasons（该函数已删除）；
+  · 调用 subscriptions.sync_subscribed_seasons，并且只写 shelf.db。
 """
-import contextlib
-import io
+import os
 import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
-from bili_digest import paths as paths_mod                 # noqa: E402
-from bili_digest.ingest import bili_shelf as bs            # noqa: E402
-from bili_digest.ingest import shelf_cli                   # noqa: E402
-
-
-def _fake_connect():
-    """shelf_cli 会开两次连接；每次给一个结构够用的内存库。
-
-    塞一条 upper_mid，让「按 UP 取前 N 个」的分支真的走到 ——
-    否则 sync_up_articles 不会被调用，测试就守不住「只拿掉合集」这件事。
-    """
-    con = sqlite3.connect(":memory:")
-    con.execute("CREATE TABLE video (bvid TEXT, title TEXT, upper TEXT, pubtime INT,"
-                " duration INT, fav_time INT, upper_mid INT)")
-    con.execute("CREATE TABLE membership (folder_id INT, bvid TEXT)")
-    con.execute("CREATE TABLE folder (id INT, title TEXT)")
-    con.execute("INSERT INTO video(bvid,title,upper_mid,fav_time) VALUES('BVx','t',111,0)")
-    return con
+from bili_digest.ingest import bili_shelf as bs                   # noqa: E402
+from bili_digest.ingest import shelf_cli                          # noqa: E402
+from bili_digest.ingest import subscriptions as subs              # noqa: E402
 
 
-class TestSyncDoesNotPullSeasons(unittest.TestCase):
-    def test_sync_does_not_call_sync_seasons(self):
-        calls = []
-        art = mock.patch.object(bs, "sync_up_articles")
-        tov = mock.patch.object(bs, "sync_toview")
-        with tempfile.TemporaryDirectory() as td, \
-                mock.patch.object(bs, "load_credential", return_value={}), \
-                mock.patch.object(bs, "do_folders"), \
-                mock.patch.object(bs, "do_sync"), \
-                mock.patch.object(bs, "connect", side_effect=_fake_connect), \
-                mock.patch.object(bs, "Throttle"), \
-                tov as tov_m, art as art_m, \
-                mock.patch.object(bs, "sync_seasons",
-                                  side_effect=lambda *a, **k: calls.append(a)), \
-                mock.patch.object(shelf_cli, "_kb_ids", return_value=set()), \
-                mock.patch.object(paths_mod, "HERE", Path(td)):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                rc = shelf_cli.cmd_new(SimpleNamespace(sync=True, limit=0, triage=False))
+class TestAutoSyncWiring(unittest.TestCase):
+    def test_sync_includes_subscriptions_and_no_up_seasons(self):
+        with tempfile.TemporaryDirectory() as d:
+            con = sqlite3.connect(str(Path(d) / "shelf.db"))
+            bs.ensure_schema(con)
+            calls = []
 
-        self.assertEqual(rc, 0)
-        self.assertEqual(calls, [], "自动同步不应再调用 sync_seasons（合集只走显式入口）")
-        # 其余来源仍在同步：这次改动只拿掉合集，不误伤别的源
-        art_m.assert_called_once()
-        tov_m.assert_called_once()
+            def fake_subs_sync(conn, throttle=None):
+                calls.append(conn)
+                return {"accounts": [{"account": "42", "subscribed": 3}],
+                        "subscribed": 3, "new": 1, "removed": 0, "dead": 0,
+                        "members_cleared": 0, "updated": []}
+
+            stat: dict = {}
+            with mock.patch.object(bs, "do_folders"), \
+                    mock.patch.object(bs, "do_sync"), \
+                    mock.patch.object(bs, "connect", return_value=con), \
+                    mock.patch.object(bs, "sync_toview"), \
+                    mock.patch.object(bs, "sync_up_articles"), \
+                    mock.patch.object(subs, "sync_subscribed_accounts",
+                                      side_effect=fake_subs_sync):
+                paused = shelf_cli._sync_all({"dedeuserid": "99"}, stat)
+
+            self.assertEqual(paused, "")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(stat["subscribed"], 3)
+            self.assertEqual(stat["new"], 1)
+            self.assertEqual(stat["accounts"][0]["account"], "42")
+            # 按 UP 全量拉合集的入口已不存在：它正是「替用户收他没选过的内容」
+            self.assertFalse(hasattr(bs, "sync_seasons"))
+            con.close()
 
 
 if __name__ == "__main__":
