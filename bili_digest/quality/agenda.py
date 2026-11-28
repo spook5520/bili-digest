@@ -203,15 +203,28 @@ def suggest_from_log(con, min_times: int = 3, limit: int = 10) -> list:
     #   人在 CLI 里敲的。
     #
     #   为什么不是提高 min_times：agent 每次检索都用同一个词，22 次远超任何阈值。
-    try:
-        rows = con.execute(
-            "SELECT MIN(question) AS q, COUNT(*) c FROM query_log "
-            "WHERE question IS NOT NULL AND LENGTH(TRIM(question)) >= 2 "
-            "AND (actor IS NULL OR actor NOT IN ('agent', 'probe')) "
-            "GROUP BY " + _KEY + " HAVING c >= ? ORDER BY c DESC LIMIT ?",
-            (min_times, limit)).fetchall()
-    except Exception:
-        return []
+    # ★ 排序改成「天数优先，次数次之」（2026-11-28）。
+    #
+    #   原来只按 COUNT(*) 排，把「一次连续查询」排成了「持续关注」：
+    #     强化学习  16 次，全在 11-25 04:19–04:45 的 26 分钟内
+    #     Frida hook 32 次，散在 42 天的 7 个不同日期里
+    #   按次数排，26 分钟内的重试压过 42 天的持续关注。次数衡量的是强度，
+    #   天数才衡量「这件事还在不在」。Dots 说的 continue making progress
+    #   toward goals，前提是目标跨时间存在 —— 一次会话里的 16 次说明的
+    #   恰恰相反：那次没找到，人在反复试。
+    #
+    #   HAVING 仍按次数（min_times），因为单日高强度也可能真是一次强需求，
+    #   只是它不该排在跨月关注前面。
+    #
+    #   去掉原来的 try/except 静默：schema 对不上是缺陷，不该表现成
+    #   「没有反复出现的问题」。ts 与 actor 都是 query_log 建表就有的列。
+    rows = con.execute(
+        "SELECT MIN(question) AS q, COUNT(*) c, "
+        "COUNT(DISTINCT date(ts, 'unixepoch', 'localtime')) d FROM query_log "
+        "WHERE question IS NOT NULL AND LENGTH(TRIM(question)) >= 2 "
+        "AND (actor IS NULL OR actor NOT IN ('agent', 'probe')) "
+        "GROUP BY " + _KEY + " HAVING c >= ? ORDER BY d DESC, c DESC LIMIT ?",
+        (min_times, limit)).fetchall()
     existing = set()
     try:
         existing = {r[0] for r in con.execute(
@@ -232,10 +245,10 @@ def suggest_from_log(con, min_times: int = 3, limit: int = 10) -> list:
     #   现在只挡 _STOP（「的」「怎么」「什么」这类）。像「检索」这种测试噪音会
     #   露出来（18 次），但那是人可以一眼看穿的，比机器猜「哪个是噪音」可靠。
     out = []
-    for q, c in rows:
+    for q, c, d in rows:
         if not {w for w in _tokens(q) if w not in set(_STOP)}:
             continue
-        out.append({"q": q, "n": c, "in_pool": q in existing})
+        out.append({"q": q, "n": c, "d": d, "in_pool": q in existing})
     return out
 
 
@@ -245,7 +258,9 @@ def render_suggest(items: list) -> list:
     L = ["", "  ── 你反复在问的（来自 query_log）─────────", ""]
     for x in items:
         mark = "（已在问题池）" if x["in_pool"] else ""
-        L.append("  %2d 次  %s%s" % (x["n"], x["q"][:50], mark))
+        d = x.get("d", 1)
+        # 天数在前：「跨 7 天问了 32 次」和「一天内问了 32 次」不是同一件事
+        L.append("  %2d 次 / %2d 天  %s%s" % (x["n"], d, x["q"][:50], mark))
     L.append("")
     L.append("  把这些登记成长期问题，抓取就会按它们排优先级：")
     L.append("    kb question --add \"…\"")

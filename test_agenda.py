@@ -21,20 +21,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bili_digest.quality import agenda
 
 
-def _db(rows, actor="human"):
-    """schema 必须带 actor —— 真实表有这一列，而 suggest_from_log 会用它过滤。
+BASE_TS = 1795000000
 
-    早先这里是 `CREATE TABLE query_log (question TEXT)` 的简化 mock，
-    于是加过滤后 SQL 报 no such column，被函数里那句 `except: return []`
-    吞成空结果，四个测试挂了三个 —— 而当时的 pre-commit 用
-    `if ! cmd | tail -3` 判断，管道退出码取自 tail，照样放行。
+
+def _db(rows, actor="human", every_days=0):
+    """schema 必须与真实 query_log 对得上 —— question / actor / ts 三列都用得到。
+
+    早先这里是 `CREATE TABLE query_log (question TEXT)` 的简化 mock。结果
+    加 actor 过滤后 SQL 报 no such column，被函数里那句 `except: return []`
+    吞成空结果，四个用例挂了三个；而当时的 pre-commit 写
+    `if ! cmd | tail -3`，管道退出码取自 tail，照样放行。
+    这个 mock 越简化，越测不出真库上的毛病。
+
+    every_days=0 时所有行落在同一天（模拟一次连续查询），
+    every_days=n 时逐行拉开 n 天（模拟跨越多个日期的持续关注）。
     """
     con = sqlite3.connect(":memory:")
     con.row_factory = sqlite3.Row
-    con.execute("CREATE TABLE query_log (question TEXT, actor TEXT)")
+    con.execute("CREATE TABLE query_log (question TEXT, actor TEXT, ts INTEGER)")
     con.execute("CREATE TABLE open_question (question TEXT)")
-    con.executemany("INSERT INTO query_log(question, actor) VALUES(?,?)",
-                    [(q, actor) for q in rows])
+    step = max(1, int(every_days)) * 86400 if every_days else 1
+    con.executemany(
+        "INSERT INTO query_log(question, actor, ts) VALUES(?,?,?)",
+        [(q, actor, BASE_TS + i * step) for i, q in enumerate(rows)])
     return con
 
 
@@ -80,8 +89,8 @@ class SuggestFromLog(unittest.TestCase):
         discover 把「Frida hook(42次)」报成用户需求，其中 22 次是系统的回声。
         """
         con = _db(["安卓逆向 hook"] * 3, actor="human")
-        con.executemany("INSERT INTO query_log(question, actor) VALUES(?,?)",
-                        [("安卓逆向 hook", "agent")] * 22)
+        con.executemany("INSERT INTO query_log(question, actor, ts) VALUES(?,?,?)",
+                        [("安卓逆向 hook", "agent", BASE_TS + i) for i in range(22)])
         out = agenda.suggest_from_log(con, min_times=3)
         con.close()
         self.assertEqual(len(out), 1)
@@ -90,11 +99,31 @@ class SuggestFromLog(unittest.TestCase):
     def test_probe_queries_are_not_counted(self):
         """probe 是自检，次数再多也不说明有人在关心。"""
         con = _db(["检索"] * 2, actor="human")
-        con.executemany("INSERT INTO query_log(question, actor) VALUES(?,?)",
-                        [("检索", "probe")] * 9)
+        con.executemany("INSERT INTO query_log(question, actor, ts) VALUES(?,?,?)",
+                        [("检索", "probe", BASE_TS + i) for i in range(9)])
         out = agenda.suggest_from_log(con, min_times=3)
         con.close()
         self.assertEqual(out, [], "2 次人 + 9 次 probe 不该达到阈值")
+
+    def test_spread_over_days_outranks_one_burst(self):
+        """持续关注要排在单次连续查询前面 —— 次数衡量强度，天数衡量持续。
+
+        实测：Frida hook 32 次散在 42 天的 7 个日期里；强化学习 16 次全挤在
+        11-25 04:19–04:45 的 26 分钟内。按次数排会把后者排到前面，读起来像
+        「最关心强化学习」，其实那是一次没查到的连续重试。
+        """
+        con = _db(["强化学习"] * 16)                       # 16 次同一时刻
+        con.executemany(
+            "INSERT INTO query_log(question, actor, ts) VALUES(?,?,?)",
+            [("Frida hook", "human", BASE_TS + i * 86400 * 6) for i in range(8)])
+        out = agenda.suggest_from_log(con, min_times=3)
+        con.close()
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]["q"], "Frida hook",
+                         "跨 8 个日期的 8 次应排在 1 个日期的 16 次之前")
+        self.assertEqual(out[0]["n"], 8)
+        self.assertEqual(out[0]["d"], 8)
+        self.assertEqual(out[1]["d"], 1)
 
 
 if __name__ == "__main__":
