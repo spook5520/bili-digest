@@ -7,7 +7,8 @@
       · 检索评估是【查询上的配对】（两个系统看到同一批查询）
         → 未配对检验会丢大量统计功效
       · 该报三个数：Wilcoxon p / 配对 t 的 p（一致性核对）/ bootstrap 95% CI
-      · 样本量经验式：n ≥ 8(σ_q / d)²（80% power, α=0.05）
+      · 样本量经验式：n ≥ 8(s_d / d)²（80% power, α=0.05）
+        ★ 配对设计里 σ_q 是【逐查询差值】的 s_d，不是单组得分标准差（见 paired_sigma）。
         实测本项目的 σ_q ≈ 0.20，反推：
             n=20  → 只能检测 d ≳ 0.13
             n=128 → 能检测 d ≈ 0.05
@@ -115,21 +116,81 @@ def paired_ttest(deltas) -> dict:
     return {"n": n, "t": t, "p": min(1.0, p)}
 
 
-def min_queries_needed(sigma_q: float, delta: float, power_factor: float = 8.0) -> int:
-    """达到 80% power、α=0.05 所需的查询数（经验式 n ≥ 8(σ/d)²）
+# ★ 功效常数的唯一出处（2026-11-27）。
+#   α=0.05 双侧、power=0.80 时 z_{0.025}=1.95996、z_{0.20}=0.84162。
+#   线性系数 2.8015852181129683；平方后 7.848879734349088。
+#   项目里两种写法并存了好几年：`stats_test` 用 8.0（平方口径，+0.96% 保守）、
+#   `block_criterion` 用 2.8（线性口径，−0.06% 乐观）。差异小到不影响结论，
+#   但**对不上数时会让人怀疑又算错了** —— 所以凡是跨模块对账的调用点
+#   （param_audit / weights / compare_rerank / eval_retrieval --compare）
+#   都显式传这两个常量；本模块内部的默认调用走同一出处，无需重复传参。
+Z_ALPHA_05 = 1.959963984540054
+Z_BETA_80 = 0.8416212335729143
+POWER_COEF = Z_ALPHA_05 + Z_BETA_80          # 2.8015852181129683
+POWER_FACTOR = POWER_COEF ** 2               # 7.848879734349088
 
-    power_factor=8 对应 80% power / α=0.05 的经验常数。
+
+def min_queries_needed(sigma_q: float, delta: float,
+                       power_factor: float = POWER_FACTOR) -> int:
+    """达到 80% power、α=0.05 所需的查询数（n ≥ POWER_FACTOR·(σ/d)²）
+
+    默认值从 8.0 改为精确值（2026-11-27）：8.0 比 (1.96+0.84)² 大 1.9%，
+    开根后 MDE 偏大 0.96%（保守方向）。差异小，但两处口径必须一致。
     """
     if delta <= 0:
         return 10 ** 9
     return int(math.ceil(power_factor * (sigma_q / delta) ** 2))
 
 
-def detectable_delta(n: int, sigma_q: float, power_factor: float = 8.0) -> float:
-    """反推：在给定查询数下，能检测到的最小 delta"""
+def detectable_delta(n: int, sigma_q: float,
+                     power_factor: float = POWER_FACTOR) -> float:
+    """反推：在给定查询数下，能检测到的最小 delta
+
+    ★ 公式的统一写法是 `MDE = 2.8016 × SE`，而本函数把 SE 写成 `σ/√n`。
+      所以 `sigma_q` 必须是【除以 √n 之后正好等于 SE】的那个标准差：
+      · 一样本（对该配置均值 vs 固定基线）：σ = 单组得分标准差 s_a；
+      · 配对（本项目全部 A/B）：σ = 逐查询差值标准差 s_d = `paired_sigma(a,b)`；
+      · 两独立样本、各 n 条：SE = √(s_a²/n + s_b²/n)，
+        等方差时等于 σ√(2/n)。想套本函数必须传 `σ√2`，或把 n 换成 n/2 ——
+        **直接传单组 σ 会少 √2。**
+      传单组 σ 给配对设计会**放大** MDE；传 s_d/√2 会**缩小** √2 倍。
+      这个参数不接受「随便填个 σ」。
+
+    为什么常数是 2.8016 而不是别的：z_{α/2}(0.025)=1.95996 + z_β(0.20)=0.84162
+    = 2.80158，它不绑定设计；设计只通过 SE 进入公式。
+    """
     if n <= 0:
         return float("inf")
     return sigma_q * math.sqrt(power_factor / n)
+
+
+def paired_sigma(a: list, b: list) -> float:
+    """同一批查询上两配置得分差值的标准差 s_d —— 配对 MDE 该用的 σ
+
+    推导：配对 t 的统计量 t = d̄ / (s_d/√n)，所以
+        MDE = (z_{α/2} + z_β) · s_d / √n = 2.8016 · s_d / √n
+    **用的是 s_d 本身，不是 s_d/√2。**
+
+    ⚠ 2026-11-27 自纠（第二轮）：我第一版返回 `stdev(a-b)/sqrt(2)`，
+    那是把 `eval_retrieval.py:574` 那条本就少 √2 的旧注释照抄了一遍。
+    旧注释写 `σ·√(1-ρ)`；等方差时 s_d = σ√(2(1-ρ))，
+    所以 `s_d/√2 = σ√(1-ρ)` —— **两个都是 s_d 的 1/√2，MDE 偏小 41.4%**，
+    方向是「更容易宣布差异显著」，正是要防的乐观偏差。
+
+    为什么不写 `sd*sqrt(1-rho)`：那个式子除了少 √2，还假设两组方差相等；
+    b=2a 时 ρ=1 会算出 0。直接对差值取标准差两个问题一起解决。
+
+    性质：
+      · 两配置逐查询完全相同 → 差值全 0 → s_d=0 → MDE=0（真的零方差）
+      · b 只比 a 整体平移常数 → 差值恒定 → s_d=0（均值差大但配对方差为零）
+      · b = 2a → 差值就是 a → s_d = stdev(a)，不因 ρ=1 而归零
+    """
+    if len(a) != len(b) or len(a) < 2:
+        return 0.0
+    d = [float(y) - float(x) for x, y in zip(a, b)]
+    m = sum(d) / len(d)
+    var = sum((x - m) ** 2 for x in d) / (len(d) - 1)
+    return math.sqrt(var)
 
 
 def benjamini_hochberg(pvals: list, alpha: float = 0.05) -> dict:
@@ -248,20 +309,38 @@ if __name__ == "__main__":
 #
 # 本项目一直是 n=40，而反复在比较 2.5pt 的差异 —— 那在 CI 面前不值一提。
 # 有了这个函数，每个结论都该带上区间，而不是只报点估计。
+#
+# ★ 复核注（2026-11-27）：原文说「bootstrap 在 n 很小时也能给区间」是错的。
+#   n=1、k=1 时 bootstrap 重抽样永远得到 1，区间退化为 [1,1] —— 零宽、且远离
+#   0.5，于是「0.5 不在区间内」会被当成显著，凭一次采纳就能宣布「排序可信」。
+#   默认改用 Wilson 区间（小 n 不像正态近似那样越界，也不退化）；bootstrap
+#   保留为 method="boot" 的交叉核对，但不得用于小样本判定。
 
-def proportion_ci(k: int, n: int, B: int = 4000, seed: int = 0) -> dict:
-    """命中 k / n 的比例，返回 {p, lo, hi, width, se}
+def proportion_ci(k: int, n: int, B: int = 4000, seed: int = 0,
+                  method: str = "wilson") -> dict:
+    """命中 k / n 的 95% CI，返回 {p, lo, hi, width, se, n, k, method}
 
-    用 bootstrap（与那篇一致），n 很小时也能给区间。
+    method="wilson"（默认）：解析式，k=1/n=1 给 [0.206, 1.000]，不会假显著。
+    method="boot"：原 bootstrap 实现，只作大样本交叉核对；n<10 不要用。
     """
-    import numpy as _np
     if n <= 0:
-        return {"p": None, "lo": None, "hi": None, "width": None, "se": None}
+        return {"p": None, "lo": None, "hi": None, "width": None, "se": None,
+                "n": n, "k": k, "method": method}
     p = k / n
     se = (p * (1 - p) / n) ** 0.5
-    rng = _np.random.default_rng(seed)
-    sims = rng.binomial(n, p, size=B) / n
-    lo, hi = _np.percentile(sims, [2.5, 97.5])
-    return {"p": round(p, 4), "lo": round(float(lo), 4),
-            "hi": round(float(hi), 4), "width": round(float(hi - lo), 4),
-            "se": round(se, 4), "n": n, "k": k}
+    if method == "wilson":
+        z = Z_ALPHA_05
+        den = 1.0 + z * z / n
+        ctr = (p + z * z / (2.0 * n)) / den
+        half = z * math.sqrt(p * (1 - p) / n + z * z / (4.0 * n * n)) / den
+        lo, hi = max(0.0, ctr - half), min(1.0, ctr + half)
+    elif method == "boot":
+        import numpy as _np
+        rng = _np.random.default_rng(seed)
+        sims = rng.binomial(n, p, size=B) / n
+        lo, hi = (float(x) for x in _np.percentile(sims, [2.5, 97.5]))
+    else:
+        raise ValueError("method 只能是 wilson 或 boot")
+    return {"p": round(p, 4), "lo": round(lo, 4), "hi": round(hi, 4),
+            "width": round(hi - lo, 4), "se": round(se, 4), "n": n, "k": k,
+            "method": method}

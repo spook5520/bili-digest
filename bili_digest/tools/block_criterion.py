@@ -36,7 +36,7 @@
 统计口径
     · 精确一致率、二次加权 kappa（有序档）、二值 kappa（算不算相关）
     · 传导：只换判定、不换排序，看 CP@k 的差值
-    · 可检测下限：2.8·σ/√n（与 stats_test 同式）
+    · 可检测下限：2.8016·σ/√n（与 stats_test 同式；旧取整 2.8 已统一）
 
 实测（fragment 档 · top-10 · 2026-11-01 · 三次独立运行）
     一致性（30 查询 × 6 块）
@@ -262,11 +262,18 @@ def context_precision(gains, k=10, rel=1):
     return acc / total_rel
 
 
-def detectable_delta(n, sigma, power_factor=2.8):
+# 与 stats_test 共用同一个出处（2026-11-27）：
+#   这里用线性系数 2.8015852181129683（= z_{0.025}+z_{0.20}），
+#   stats_test 用它的平方 7.848879734349088 —— 同一个数的两种写法。
+# 旧默认值 2.8 偏小 0.06%（乐观），8.0 偏大 0.96%（保守），都撤掉。
+from bili_digest.tools.stats_test import POWER_COEF as _POWER_COEF  # noqa: E402
+
+
+def detectable_delta(n, sigma, power_factor=_POWER_COEF):
     return power_factor * sigma / (n ** 0.5) if n > 0 else float("inf")
 
 
-def n_needed(sigma, delta, power_factor=2.8):
+def n_needed(sigma, delta, power_factor=_POWER_COEF):
     return int(round((power_factor * sigma / delta) ** 2))
 
 

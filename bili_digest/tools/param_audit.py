@@ -163,7 +163,10 @@ def sweep(con, vindex, queries, cfgs=None, top_k=10, rel=2):
         d = [cps[i] - base[i] for i in range(n)]
         rows.append({"label": label, "n": n, "cp": statistics.mean(cps),
                      "delta": statistics.mean(d), "sigma": statistics.pstdev(d),
-                     "floor": bc.detectable_delta(n, statistics.pstdev(d)),
+                     # 显式传线性功效系数：bc 的默认值 2.8 与 st 的 8.0
+                     # 是同一常数（2.8016 / 7.8489）的两种取整，差 1.0%。
+                     "floor": bc.detectable_delta(n, statistics.pstdev(d),
+                                                  power_factor=st.POWER_COEF),
                      "p": st.wilcoxon_signed_rank(d)["p"]})
     bh = st.benjamini_hochberg([r["p"] for r in rows])
     for r, pa, rej in zip(rows, bh["p_adj"], bh["reject"]):

@@ -258,6 +258,7 @@ def _build_flywheel(pool_size: int = 10, seed: int = 20261112) -> dict:
     import sqlite3
     from bili_digest.schema.core_schema import connect
     from bili_digest.paths import DB
+    from bili_digest.tools import stats_test as st
 
     con = connect(DB)
     con.row_factory = sqlite3.Row
@@ -325,9 +326,11 @@ def _build_flywheel(pool_size: int = 10, seed: int = 20261112) -> dict:
                     "baseline": "original = 确定性乱序（无信息输入）",
                     "order": "flywheel 判定日志按 (q,block_id) 去重后确定性打乱",
                     "gold": "flywheel.score（同一 LLM 判定，冲突取 ts 最大）",
+                    # 与 report() 用同一功效常数；旧写死的 8.0 偏保守 0.96%。
                     "power": "n≈%d，detectable_delta≈%.4f（σ=0.088 估计）"
                              % (stats["kept"],
-                                0.088 * math.sqrt(8.0 / max(stats["kept"], 1)))},
+                                0.088 * math.sqrt(st.POWER_FACTOR /
+                                                  max(stats["kept"], 1)))},
            "stats": stats, "queries": out}
     _write_json(pool_path("flywheel"), doc)
     print("\n  [flywheel] 建池完成：%d/%d 可用 · %d 块 · 重复 %d · 分数冲突 %d"
@@ -546,9 +549,10 @@ def report(k: int, source: str = "flywheel") -> None:
     print("  池源 = %s · 基线 = %s"
           % (source, pool.get("meta", {}).get("baseline", "?")))
     # 独立功效估算：用项目已测的 σ(D)=0.0878，而不是用本次 Δ 的 σ 自证
-    fixed = st.detectable_delta(len(keys), 0.0878)
+    fixed = st.detectable_delta(len(keys), 0.0878, power_factor=st.POWER_FACTOR)
     print("  独立功效：σ=0.0878（AGENTS-PLAN 已测）→ 本 n 可检测下限 %.4f；"
-          "1.1pt 需 n≥%d" % (fixed, st.min_queries_needed(0.0878, 0.011)))
+          "1.1pt 需 n≥%d" % (fixed, st.min_queries_needed(
+              0.0878, 0.011, power_factor=st.POWER_FACTOR)))
     print("  ⚠ 若效应量级小于 %.4f，本样本【没有分辨力】，不得据此下结论。\n"
           % fixed)
 

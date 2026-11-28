@@ -123,6 +123,7 @@ def impact(con, vi, queries, changes, verbose=True):
     from bili_digest.retrieve import rag_core as rc
     from bili_digest.tools import block_criterion as bc
     from bili_digest.tools import eval_retrieval as ev
+    from bili_digest.tools import stats_test as st
     jc = ev._cache_load()
 
     def collect():
@@ -150,7 +151,9 @@ def impact(con, vi, queries, changes, verbose=True):
     n = min(len(cps_a), len(cps_b))
     d = [cps_a[i] - cps_b[i] for i in range(n)]
     sigma = statistics.pstdev(d) if n > 1 else 0.0
-    floor = bc.detectable_delta(n, sigma)
+    # bc 收的是【线性】系数，所以传 POWER_COEF 而不是 POWER_FACTOR（后者给 st）。
+    # 旧默认值 2.8 与精确值差 0.06%，虽不影响判定，但对账时必须同源。
+    floor = bc.detectable_delta(n, sigma, power_factor=st.POWER_COEF)
     verdict = "测不动" if abs(statistics.mean(d) if d else 0.0) <= floor else "超下限"
     res = {"n_queries": len(queries), "n_changed": len(changed),
            "changed_idx": changed[:50], "cp_before": statistics.mean(cps_b) if cps_b else 0.0,

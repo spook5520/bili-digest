@@ -571,13 +571,18 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
         _n_items.append(_n)
     # ── per-query 得分落盘（供配对检验算 rho）──
     #
-    # 为什么需要（2026-11-04）：MDE 的公式要分清「独立两组」还是「配对」。
-    #   独立两组  MDE = 2.8016 * sd / sqrt(n)
-    #   配对      MDE = 2.8016 * sd * sqrt(1 - rho) / sqrt(n)
-    # 而本项目所有 A/B 都是【同一批 query 跑两个配置】= 配对设计。
-    # 所以之前按独立公式算出的 MDE（natural 档 0.248）高估了 2~3 倍 ——
-    # 真实值取决于 rho（同一 query 在两个配置下得分的相关性），
-    # 而 rho 只能从 per-query 得分算出来，不能猜。
+    # 为什么需要（2026-11-04 建立，2026-11-27 两轮修正）：
+    #   MDE = 2.8016 × SE，其中 2.8016 = z_{α/2}+z_β = 1.96+0.84。
+    #   这里【没有第二个配置】，只有一批 query 的单次得分 —— 所以下面打印的
+    #   是【单组口径的分辨率】（SE = σ/√n），语义是「把这个均值与一个
+    #   固定基线比，能测出多大差异」，**不是两配置 A/B 的 MDE**。
+    #   两配置 A/B 走 --compare：SE = s_d/√n，s_d = paired_sigma(a,b)。
+    #   ★ 原注释写「配对 = 2.8016*sd*sqrt(1-rho)/sqrt(n)」是错的：
+    #     等方差时 s_d = σ√(2(1-ρ))，那个式子等于 s_d/√2 —— 少一个 √2，
+    #     MDE 偏小 41.4%（偏乐观）。两次修法都踩过：先传单组 σ（偏大），
+    #     再传 s_d/√2（偏小），正确是 s_d 本身。
+    #   ★ 那行还写「独立两组 = 2.8016*sd/√n」也少 √2：
+    #     独立两组 SE = √(s_a²/n+s_b²/n) = σ√(2/n)，要传 σ√2 才对。
     _dump = dump
     if _dump:
         import json as _j
@@ -589,17 +594,23 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
     # ★ nDCG 的标准差也要报（2026-11-04 加）。
     #
     #   此前只报 CP 的 sd，于是**nDCG 的变化无法判 MDE** ——
-    #   而 MDE = 2.8016 * sd / sqrt(n) 需要 sd 才能算。
+    #   而 MDE = 2.8016·sd/√n 需要 sd 才能算。
     #   结果是「nDCG 涨了 0.068」这样的说法无法判断是真变化还是噪声。
+    # ★ [2026-11-27] 变量名与文案都改准：这两个数是【单组口径分辨率】
+    #   （SE=σ/√n，对固定基线），不是两配置 A/B 的 MDE。原文案
+    #   「差值小于 MDE 就说测不出」会把读者误导到配对场景 —— 那要用 s_d。
+    from bili_digest.tools import stats_test as st
     _nd_sd = statistics.stdev(nd_all) if len(nd_all) > 1 else 0.0
-    _mde_nd = 2.8016 * _nd_sd / (len(nd_all) ** 0.5) if _nd_sd else 0.0
-    _mde_cp = (2.8016 * statistics.stdev(cp_all) / (len(cp_all) ** 0.5)
+    _res_nd = st.POWER_COEF * _nd_sd / (len(nd_all) ** 0.5) if _nd_sd else 0.0
+    _res_cp = (st.POWER_COEF * statistics.stdev(cp_all) / (len(cp_all) ** 0.5)
                if len(cp_all) > 1 else 0.0)
     print(f"  池内 nDCG@{k} 均值 {statistics.mean(nd_all):.4f}"
           f"  ·  CP@{k} 均值 {statistics.mean(cp_all):.4f}")
-    print(f"  波动 nDCG σ={_nd_sd:.4f} MDE={_mde_nd:.4f}"
+    print(f"  波动 nDCG σ={_nd_sd:.4f} · 单组分辨率={_res_nd:.4f}"
           f"  ·  CP σ={statistics.stdev(cp_all) if len(cp_all) > 1 else 0:.4f}"
-          f" MDE={_mde_cp:.4f}   <- 差值小于 MDE 就说「测不出」")
+          f" · 单组分辨率={_res_cp:.4f}")
+    print("  ↑ 这是【单组 vs 固定基线】的口径；两配置 A/B 请用 --compare"
+          "（配对 s_d），别拿这两个数当 A/B 的 MDE")
     print(f"  按条目 CP@{k} 均值 {statistics.mean(_cp_item):.4f}"
           f"  ·  平均覆盖 {statistics.mean(_n_items):.1f} 个条目（top-{k}）")
     print(f"  含「3 分（专门回答）」的查询: "
@@ -637,16 +648,22 @@ def run(limit: int = 30, k: int = 10, qkind: str = "title",
         print()
 
         deltas = [y - x for x, y in zip(a, b)]
-        # 每查询 nDCG 的标准差 —— 样本量估算要用它
-        sd = statistics.pstdev(a) if len(a) > 1 else 0.0
+        # ★ [2026-11-27] 这里原来传的是 `statistics.pstdev(a)` —— 单组标准差。
+        #   配对 t 用 s_d（逐查询差值的标准差）作 SE 的分子，所以 MDE 也要用 s_d：
+        #     s_d = σ√(2(1-ρ))。同方差 ρ=0.93 时 s_d≈0.37σ —— 比单组 σ 小，
+        #     但**不是** s_d/√2（那是旧注释少写 √2 留下的坑，会让 MDE 偏小 41.4%）。
+        #   paired_sigma 返回的就是 s_d 本身，不要再除任何东西。
+        sd_raw = statistics.pstdev(a) if len(a) > 1 else 0.0
+        sd = st.paired_sigma(a, b)
         print("═══ 配对显著性检验（Sakai 的三件套）═══\n")
         st.report(deltas, sigma_q=sd, label_a="现状", label_b="kw=0.5")
         print()
         print("═══ 这份评估能测出多大的差异 ═══\n")
-        print(f"  每查询 nDCG 标准差 σ_q = {sd:.4f} · 查询数 n = {len(a)}")
-        print(f"  → 本 n 下可检测的最小 delta ≈ {st.detectable_delta(len(a), sd):.4f}")
+        print(f"  单组 nDCG 标准差 = {sd_raw:.4f} · 配对 σ_q = {sd:.4f} · 查询数 n = {len(a)}")
+        print(f"  → 本 n 下可检测的最小 delta ≈ "
+              f"{st.detectable_delta(len(a), sd, power_factor=st.POWER_FACTOR):.4f}")
         for target in (0.02, 0.05, 0.10):
-            need = st.min_queries_needed(sd, target)
+            need = st.min_queries_needed(sd, target, power_factor=st.POWER_FACTOR)
             print(f"     要测出 delta={target:.2f} 需要 {need:>5} 条查询")
         print()
         print("  ★ 这是评估的【分辨率下限】，也是「该不该继续调参」的判据：")
@@ -672,10 +689,9 @@ if __name__ == "__main__":
                           "而这一夜多数改动的 Δ 在 0.003~0.03 —— 全部在窗口外。"
                           "per-item=4 可把 n 提到 300+，MDE 降到 0.023。"))
     ap.add_argument("--dump", default="",
-                    help=("把 per-query 得分写成 JSON（供配对检验算 rho）。"
-                          "MDE 的公式要分清独立两组 vs 配对："
-                          "配对是 2.8016*sd*sqrt(1-rho)/sqrt(n)，"
-                          "而 rho 只能从 per-query 得分算，不能猜。"))
+                    help=("把 per-query 得分写成 JSON（供配对检验算 rho 与 s_d）。"
+                          "MDE = 2.8016 * σ_被检验量 / sqrt(n)：配对用差值标准差 s_d，"
+                          "独立两组用 sqrt(s_a²/n+s_b²/n)。不要用 s_d/sqrt(2) —— 那是旧注释的错。"))
     ap.add_argument("--compare", action="store_true",
                     help="额外跑一组参数对比（检验评估的分辨力）")
     a = ap.parse_args()

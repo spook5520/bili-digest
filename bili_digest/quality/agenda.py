@@ -193,10 +193,21 @@ def suggest_from_log(con, min_times: int = 3, limit: int = 10) -> list:
     #   只归一化大小写与空白，不做词集包含合并 —— 后者会把「Frida」吞进
     #   「Frida hook 怎么用」，而这两者可能真是不同的追问。
     _KEY = "LOWER(TRIM(REPLACE(REPLACE(question, '　', ' '), '  ', ' ')))"
+    # ★ 排除 agent 与 probe（2026-11-28）。此前这条 SQL 完全不看 actor，
+    #   于是「我自己反复查的词」和「人反复问的词」被累加成同一个数：
+    #   实测 安卓逆向 hook 35 次里 22 次是 agent、逆向 11 次里 9 次、Frida 24 次里 9 次。
+    #   discover 把「Frida hook(42次)」报成用户需求，其中 22 次是系统自己的回声。
+    #
+    #   保留 unknown：那一列 2026-11-05 才开始写，之前 156 条无法区分执
+    #   行者（见 obs.log_query 的说明）。丢掉它们的代价比留着大 —— 那可能是
+    #   人在 CLI 里敲的。
+    #
+    #   为什么不是提高 min_times：agent 每次检索都用同一个词，22 次远超任何阈值。
     try:
         rows = con.execute(
             "SELECT MIN(question) AS q, COUNT(*) c FROM query_log "
             "WHERE question IS NOT NULL AND LENGTH(TRIM(question)) >= 2 "
+            "AND (actor IS NULL OR actor NOT IN ('agent', 'probe')) "
             "GROUP BY " + _KEY + " HAVING c >= ? ORDER BY c DESC LIMIT ?",
             (min_times, limit)).fetchall()
     except Exception:

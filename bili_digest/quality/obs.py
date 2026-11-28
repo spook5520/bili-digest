@@ -229,6 +229,15 @@ def last_query(con) -> dict | None:
     return dict(r) if r else None
 
 
+# ── 采纳报告的判定阈值：出处（2026-11-27 常数审计）──
+# 旧代码里 top1>=0.5 与 |Δscore|>0.05 是两个裸写的数，直接打印
+# 「排序可信 / 正相关」。0.5 是「多数采纳落在首位」的零假设（不是实测标定）；
+# 0.05 = 0~1 评分量表的 5%，是项目自定的实质差异门槛（不是文献常数）。
+# 两者都必须配合样本区间：n=1 时 top1=100% 不该宣布「排序可信」。
+TOP1_BASELINE = 0.5
+PRACTICAL_SCORE_DELTA = 0.05
+
+
 def pick_report(con, verbose: bool = True) -> dict:
     """采纳记录能回答什么 —— 这是本项目唯一的「真标签」来源
 
@@ -249,6 +258,10 @@ def pick_report(con, verbose: bool = True) -> dict:
        被反复采纳的条目是「核心资产」；一次都没被采纳的值得回头看
        （是我存错了，还是它只是没遇到对的问题）。
     """
+    import math
+    import statistics
+    from bili_digest.tools import stats_test as st
+
     ensure_pick_table(con)
     picks = con.execute("SELECT * FROM pick_log").fetchall()
     out = {"n": len(picks), "rank_dist": {}, "top1_ratio": None,
@@ -263,7 +276,9 @@ def pick_report(con, verbose: bool = True) -> dict:
             out["rank_dist"][r["rank"]] = out["rank_dist"].get(r["rank"], 0) + 1
     tot_ranked = sum(out["rank_dist"].values())
     if tot_ranked:
-        out["top1_ratio"] = out["rank_dist"].get(1, 0) / tot_ranked
+        k1 = out["rank_dist"].get(1, 0)
+        out["top1_ratio"] = k1 / tot_ranked
+        out["top1_ci"] = st.proportion_ci(k1, tot_ranked)   # Wilson，小 n 不退化
 
     # ② 评分对照：被采纳条目的分数 vs 全库
     for r in picks:
@@ -276,6 +291,16 @@ def pick_report(con, verbose: bool = True) -> dict:
     out["score_all_mean"] = (sum(all_scores) / len(all_scores)) if all_scores else None
     out["score_picked_mean"] = (sum(out["score_of_picked"]) / len(out["score_of_picked"])
                                 if out["score_of_picked"] else None)
+    if out["score_picked_mean"] is not None and out["score_all_mean"] is not None:
+        n_p, n_a = len(out["score_of_picked"]), len(all_scores)
+        sd_a = statistics.pstdev(all_scores) if n_a > 1 else 0.0
+        # 被采纳条目是全库的子集，两组正相关；按独立两组算 SE 偏大（保守）。
+        se = sd_a * math.sqrt(1.0 / max(n_p, 1) + 1.0 / max(n_a, 1))
+        d = out["score_picked_mean"] - out["score_all_mean"]
+        out["score_delta"] = {
+            "d": d, "se": se, "lo": d - st.Z_ALPHA_05 * se,
+            "hi": d + st.Z_ALPHA_05 * se, "n_picked": n_p, "n_all": n_a,
+        }
 
     # ③ 被反复采纳的
     for r in con.execute("""SELECT item_uid, COUNT(*) n FROM pick_log
@@ -290,19 +315,27 @@ def pick_report(con, verbose: bool = True) -> dict:
         if out["rank_dist"]:
             print(f"    排名分布: " +
                   " · ".join(f"{k}位×{v}" for k, v in sorted(out["rank_dist"].items())))
-            print(f"    top1 占比 {out['top1_ratio']*100:.0f}%  "
-                  f"→ {'排序可信' if out['top1_ratio'] >= 0.5 else '排序有改进空间（召回够、排序差）'}")
-        if out["score_picked_mean"] is not None and out["score_all_mean"] is not None:
-            d = out["score_picked_mean"] - out["score_all_mean"]
-            print(f"    评分对照: 被采纳均值 {out['score_picked_mean']:.3f} · "
-                  f"全库均值 {out['score_all_mean']:.3f} （{d:+.3f}）")
-            if d > 0.05:
-                print(f"      → 正相关：评分与「实际有用」方向一致")
-            elif d < -0.05:
-                print(f"      → 负相关：评分高的反而不常被用，该复核维度权重")
+            ci = out["top1_ci"]
+            if ci["lo"] > TOP1_BASELINE:
+                verdict = "排序可信（95%%CI 下界 %.2f > %.2f）" % (ci["lo"], TOP1_BASELINE)
+            elif ci["hi"] < TOP1_BASELINE:
+                verdict = "首位采纳率显著低于 0.5，排序有改进空间"
             else:
-                print(f"      → 无差别：评分与「有没有用」基本无关 —— "
-                      f"这正是「评分只该做提示、不该做门槛」的实证")
+                verdict = ("样本不足：95%%CI [%.2f, %.2f] 含 %.2f，不下排序结论"
+                           % (ci["lo"], ci["hi"], TOP1_BASELINE))
+            print(f"    top1 占比 {out['top1_ratio']*100:.0f}%  → {verdict}")
+        if "score_delta" in out:
+            sd = out["score_delta"]
+            print(f"    评分对照: 被采纳均值 {out['score_picked_mean']:.3f} · "
+                  f"全库均值 {out['score_all_mean']:.3f} （{sd['d']:+.3f}）"
+                  f"  95%CI [{sd['lo']:+.3f},{sd['hi']:+.3f}]")
+            if sd["lo"] > PRACTICAL_SCORE_DELTA:
+                print(f"      → 正相关：CI 下界超过实质门槛 {PRACTICAL_SCORE_DELTA}")
+            elif sd["hi"] < -PRACTICAL_SCORE_DELTA:
+                print(f"      → 负相关：CI 上界低于 −{PRACTICAL_SCORE_DELTA}，该复核维度权重")
+            else:
+                print(f"      → 无差别/测不出：CI 跨过 ±{PRACTICAL_SCORE_DELTA} —— "
+                      f"评分只该做提示、不该做门槛（本样本不足以证伪）")
         if out["top_picked"]:
             print(f"    被反复采纳的:")
             for bv, n, t in out["top_picked"][:5]:
