@@ -185,30 +185,31 @@ def cmd_new(args) -> int:
         #   实证：shelf.db 的 membership 里没有任何 folder_id=-1 的行，
         #   而 -1 就是「稍后再看」的固定 id —— 说明稍后再看从未被同步过。
         #
-        #   四个来源都要覆盖，它们是不同的意图强度：
+        #   自动同步覆盖三个来源：
         #     收藏夹    「我存了，可能看」   → do_sync（folder_id 为正）
         #     稍后再看  「我打算看，还没看」 → sync_toview（folder_id=-1）
-        #     视频合集  「同一个 UP 的系列」 → sync_seasons（folder_id 为负的合集 id）
         #     专栏      「我读过的长文」     → sync_up_articles（folder_id=-2）
         #     私信视频  「别人发我的」       → inbox_cli.record_share（folder_id=-3）
         #
-        #   后两个此前【没有任何调用方】：sync_seasons 在 bili_shelf.py:824、
-        #   sync_up_articles 在 :687，而 build_context_index.py:158 那句
-        #   「收藏夹 / 稍后再看 / 视频合集 / 专栏四种来源」里，后两种一直是空的。
+        #   ★ 合集不再自动同步（2026-11-28，用户："不能这样"）：
+        #     合集是 UP 自己建的整季包，不是用户的订阅或收藏。自动按「库里出现
+        #     最多的 30 个 UP」拉他们全部合集，等于替用户收了他没选过的内容
+        #     —— 实测一次同步拉进 244 个合集 / 7703 条关系，其中用户真收藏的
+        #     只有 3 条。所以这条只保留显式入口：
+        #         python -m bili_digest.ingest.bili_shelf seasons --up <MID>
+        #     显式同步进来的合集，搬运 UP 的那部分仍由 source_policy 挡在库外。
         #
-        #   ★ UP 名单从库里已有的 upper_mid 取，而不是另外维护一份：
-        #     库里的视频是用户自己收的，出现次数即「关注度」，这比让用户再填一次
-        #     名单更准。只取前 TOP_UPS 个 —— 全集可能上千个 UP，全跑一遍
-        #     会把一次同步变成几十分钟的节流请求。
+        #   UP 名单从库里已有的 upper_mid 取，而不是另外维护一份：
+        #     库里的视频是用户自己收的，出现次数即「关注度」。专栏仍按这个名单
+        #     取前 TOP_UPS 个 —— 全集可能上千个 UP，全跑一遍会把一次同步变成
+        #     几十分钟的节流请求。
         TOP_UPS = 30
         with contextlib.redirect_stdout(_sys.stderr):
             bs.do_folders(cred)
             bs.do_sync(cred, None)
             _con = bs.connect()
             paused = ""
-            # 合集对账缺口。sync_seasons 只有在 max_per_season=0 时才会比对
-            # 「接口声明的 total」与「实际拿到的 got」，并把差异记进 stat["gaps"]；
-            # 那些条目此前只 print 到 stderr，而 superagent 成功时丢弃 stderr。
+            # 合集已不再自动同步（见上），这里保留空列表以维持出口 JSON 契约。
             gaps = []
             try:
                 _thr = bs.Throttle()
@@ -219,22 +220,8 @@ def cmd_new(args) -> int:
                     "GROUP BY upper_mid ORDER BY -n LIMIT ?", (TOP_UPS,))]
                 if mids:
                     bs.sync_up_articles(cred, _con, mids, _thr)
-                    # ★ max_per_season 必须是 0（2026-11-28）。
-                    #
-                    #   它原本传 50，而 sync_seasons 里 if max_per_season and got >=
-                    #   max_per_season: break —— 第一页（约 60 条）就触发截断。更糟的是
-                    #   对账那行是 if total and not max_per_season and got < total，条件
-                    #   互斥，所以「声明 885 实有 60」从来不会被报出来。
-                    #
-                    #   下一轮也不会补：sync_seasons 里 page, got = 1, 0 无断点续传，
-                    #   每轮从第一页重来，INSERT OR REPLACE 写回同一批。实测 207 个合集
-                    #   全部精确停在 60，私人收藏 885 条只进来 60（6.8%），古风蓮蓮 217
-                    #   条一条没有。
-                    #
-                    #   慢的部分由 SyncPaused 兜底：已抓的都已 commit，风控暂停时本轮
-                    #   到此为止，下一轮接着拉。
-                    _seasons = bs.sync_seasons(cred, _con, mids, max_per_season=0, throttle=_thr)
-                    gaps.extend((_seasons or {}).get("gaps") or [])
+                    # 合集不在这里拉：它是 UP 的整季包，不是用户的选择。
+                    # 需要时显式跑 bili_shelf seasons --up <MID>（见上）。
             except bs.SyncPaused as e:
                 # ★ 风控暂停不是失败（2026-11-25）。已抓到的都已 commit，
                 #   本轮到此为止，下一轮（intervalDays=1）继续。

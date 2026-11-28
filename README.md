@@ -545,10 +545,10 @@ vault 里还有一个 `_全部标签.md`：MOC 只收「成员 >= 3」的主题�
 ## 它是怎么工作的
 
 <details>
-<summary>数据流：B站来源 → shelf.db → knowledge.db（合集不进库）</summary>
+<summary>数据流：B站来源 → shelf.db → knowledge.db（合集不再自动同步）</summary>
 
 ```
-收藏夹 / 稍后再看 / 专栏 / 私信（搬运 UP 的合集只同步进 shelf.db，不进库）
+收藏夹 / 稍后再看 / 专栏 / 私信（合集不再自动同步）
         │  bili_shelf sync          （只拿标题与元数据）
         ▼
     shelf.db ──import_collections──▶ knowledge.db
@@ -563,13 +563,15 @@ B站 API ──fetcher──▶ raw.sqlite ──refine┘   抓取 + 入库 + �
 两个库分工：`shelf.db` 存「我收藏了什么」（来自 B站，可重新同步），
 `knowledge.db` 存「内容讲了什么」（抓取 + 提炼的产物，不可重建）。
 
-**搬运 UP 的合集不进库**：UP 的视频合集是整季投稿包，`sync_seasons` 会把它
-同步进 `shelf.db`（这是 B站 的事实）。合集本身不是收藏动作，所以不进库的判据
-不是「是合集就挡」，而是「搬运 UP 的合集才挡」——把全部合集都挡会误伤音乐 /
-游戏 / 原创向的合集（live 库实测 228 个有内容的合集里，只有 28 个属于搬运 UP）。
+**合集不再自动同步**：合集是 UP 自己建的整季投稿包，不是用户的订阅或收藏。
+`sync_seasons` 早期被自动同步流程调用，按「库里出现最多的 30 个 UP」拉了他们
+全部合集 —— 实测一次拉进 244 个合集 / 7703 条关系，其中用户真收藏的只有 3 条。
+所以自动同步只覆盖收藏夹 / 稍后再看 / 专栏 / 私信；需要某个 UP 的合集时显式跑
+`bili_shelf.py seasons --up <MID>`。
 
-搬运判据在 `bili_digest/ingest/source_policy.py`（唯一真源）：一个 UP 的 shelf
-内容里，标题以「| 原频道名」结尾（搬运号译名 + 竖线接原频道的固定格式）的占比
+显式同步进来的合集也不等于进库：「搬运 UP 的合集」会被挡在库外。判据在
+`bili_digest/ingest/source_policy.py`（唯一真源）：一个 UP 的 shelf 内容里，
+标题以「| 原频道名」结尾（搬运号译名 + 竖线接原频道的固定格式）的占比
 >= 50% 且样本 >= 8 条，判为搬运 UP。实测分离度很干净（该 UP 1020 条命中 850 条，
 83.3%；其余 40 个 UP 最高 1.8%）。`import_collections` 与 `shelf_cli` 都按这个
 判据执行；用户亲手收藏的条目无论作者是谁都照常进库（那 3 条正是如此）。
@@ -691,7 +693,7 @@ B站来源统一写进 `shelf.db`；其中收藏夹 / 稍后再看 / 专栏 / �
 ```bash
 python -m bili_digest.ingest.bili_shelf sync                  # 收藏夹
 python -m bili_digest.ingest.bili_shelf toview                # 稍后再看
-python -m bili_digest.ingest.bili_shelf seasons --up <MID>    # 某 UP 的视频合集
+python -m bili_digest.ingest.bili_shelf seasons --up <MID>    # 某 UP 的视频合集（仅显式）
 python -m bili_digest.ingest.bili_shelf articles --up <MID>   # 某 UP 的专栏
 python -m bili_digest.ingest.import_collections               # 以上四种 → knowledge.db（幂等）
 ```

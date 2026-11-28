@@ -884,10 +884,11 @@ def sync_seasons(cred: dict, con: sqlite3.Connection, mids: list[str],
     一个合集动辄一两百个视频（实测有 190/218 的），所以这是【批量来源】——
     比逐个抓省得多。max_per_season>0 时每个合集只取前 N 条（试跑用）。
 
-    ★ 同步进 shelf 不等于进库（2026-11-28）：合集是 UP 的整季投稿包，
-      不是用户的收藏。搬运 UP 的合集会被 import_collections 与
-      shelf_cli.missing 按 source_policy 跳过（其他 UP 的合集照常导入）；
-      只在搬运合集里的视频不会写进 knowledge.db，也不会被报成「收藏新增」。
+    ★ 只走显式入口（2026-11-28）：shelf_cli 的自动同步已不再调用本函数
+      （合集是 UP 的整季包，不是用户的订阅/收藏；用户："不能这样"）。
+      需要某个 UP 的合集时手动跑 `bili_shelf.py seasons --up <MID>`。
+      同步进 shelf 不等于进库：搬运 UP 的合集会被 import_collections 与
+      shelf_cli.missing 按 source_policy 跳过，其他 UP 的合集照常导入。
     """
     stat = {"seasons": 0, "videos": 0, "gaps": []}
     for mid in mids:
