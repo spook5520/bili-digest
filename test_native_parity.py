@@ -11,10 +11,22 @@ import re
 import hashlib
 import unittest
 
-from bili_digest import kb_native as N
+try:
+    from bili_digest import kb_native as N
+    _HAS_NATIVE = True
+except ImportError:
+    # Rust 内核是【可选】的（README：缺失则纯 Python 回落）。没有它就没有
+    # 可对拍的对象，跳过而不是报错 —— 否则 .githooks/pre-commit 在没编译
+    # 扩展的机器上恒红，人只能拿 --no-verify 绕过，等于把这道门废掉。
+    # 实测（2026-11-28）：干净检出未编译 kb_native 时，本文件导入即 ImportError。
+    N = None
+    _HAS_NATIVE = False
 from bili_digest.schema import core_schema as CS
 from bili_digest.ingest import fetcher as F
 from bili_digest.retrieve import rag_core as RC
+
+
+@unittest.skipUnless(_HAS_NATIVE, "未编译 Rust kb_native 扩展，跳过对拍（可选功能）")
 
 
 class TestNativeParity(unittest.TestCase):
