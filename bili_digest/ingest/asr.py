@@ -95,6 +95,34 @@ def audio_file(item_id: str) -> Path:
     return paths.ASR_AUDIO_DIR / f"{item_id}.m4a"
 
 
+def _downloaded_path(ydl, info) -> Path:
+    """yt-dlp 这次到底把文件写到了哪。
+
+    两个坑，都实测过：
+
+    · 多分P 视频返回的是 playlist，而不是单个 info。对它调 prepare_filename 会得到
+      `...NA.m4a`（模板里的 %(id)s 没有值），随后「文件不存在」被报成下载失败 ——
+      而 yt-dlp 其实已经把第一P 下好了。这里取第一个有内容的分P，与「一条条目
+      只转一次」的语义一致（分P 是同一支视频的续集，不是另一条）。
+
+    · prepare_filename 是按模板算出来的名字，未必等于真正落盘的名字（--format 选择、
+      扩展名替换都会让它偏移）。requested_downloads[i].filepath 是 yt-dlp 自己记下的
+      实际路径，优先用它，推算只作兜底。
+    """
+    entries = info.get("entries") if isinstance(info, dict) else None
+    if entries:
+        first = next((e for e in entries if e), None)
+        if not first:
+            raise RuntimeError("yt-dlp 返回的播放列表里没有可用分P")
+        info = first
+    rd = (info or {}).get("requested_downloads")
+    if isinstance(rd, list) and rd:
+        fp = rd[0].get("filepath")
+        if fp:
+            return Path(fp)
+    return Path(ydl.prepare_filename(info))
+
+
 def download_audio(item_id: str, url: str | None = None,
                    force: bool = False) -> dict:
     """下音频；已存在就直接复用（--force 才重下）
@@ -124,7 +152,7 @@ def download_audio(item_id: str, url: str | None = None,
     t0 = time.time()
     with yt_dlp.YoutubeDL(opt) as ydl:
         info = ydl.extract_info(url, download=True)
-        p = Path(ydl.prepare_filename(info))
+        p = _downloaded_path(ydl, info)
     if not p.exists():
         raise RuntimeError(f"yt-dlp 报告成功但文件不存在：{p}")
     # ★ 只看「文件存在」不够：下游 ffmpeg 可能以 0 退出码产出空文件，
