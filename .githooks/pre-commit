@@ -38,22 +38,35 @@ if ! PYTHONIOENCODING=utf-8 "$PY" -m bili_digest.quality.invariants --quiet; the
     exit 1
 fi
 
+# 退出码必须取自 unittest，不能取自管道末端的 tail（2026-11-28 修）。
+#
+#   原来两处都写 `if ! cmd | tail -3`。管道的退出码是最后一个命令的，
+#   也就是 tail 的 0，于是 `! 0` 恒为假，错误分支永远不会进 —— 这两项检查
+#   从写下的那天起就是装饰性的。实测：false | tail -3 退出码 0；
+#   test_agenda 真实 FAILED(failures=3) 时本钩子照样打印「OK 检查通过」。
+#   改用命令替换，退出码来自 unittest 本身。
 echo "  [2/3] tests/ 目录…"
-if ! PYTHONIOENCODING=utf-8 "$PY" -m unittest discover -s tests -q 2>&1 | tail -3; then
+out=$(PYTHONIOENCODING=utf-8 "$PY" -m unittest discover -s tests -q 2>&1) || {
+    echo "$out" | tail -5
     echo ""
     echo "  X 行为测试失败，提交已中止。"
     echo "    看详情：python -m unittest discover -s tests -v"
+    echo "    确需跳过：git commit --no-verify（先确认不是真问题）"
     exit 1
-fi
+}
+echo "$out" | tail -3
 
-# 根目录这两个此前被 .gitignore 排除，从未被任何检查覆盖（2026-11-25 入库）。
-# discover -s tests 扫不到根目录，所以显式列出 —— 它们加起来 30 个用例、耗时 74ms。
-echo "  [3/3] 根目录两个遗留测试…"
-if ! PYTHONIOENCODING=utf-8 "$PY" -m unittest test_strip_locators test_inbox_commands -q 2>&1 | tail -3; then
+# 根目录这些用 discover -s tests 扫不到，必须显式列出。
+# test_agenda 于 2026-11-28 补入：它直接测 suggest_from_log，却不在清单里，
+# 所以 actor 过滤那次改动弄挂它三个用例时，钩子毫无察觉。
+echo "  [3/3] 根目录遗留测试…"
+out=$(PYTHONIOENCODING=utf-8 "$PY" -m unittest test_strip_locators test_inbox_commands test_agenda test_native_parity test_render_card test_selfheal -q 2>&1) || {
+    echo "$out" | tail -5
     echo ""
     echo "  X 根目录测试失败，提交已中止。"
     exit 1
-fi
+}
+echo "$out" | tail -3
 
 echo "  OK 提交前检查通过"
 exit 0

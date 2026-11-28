@@ -21,12 +21,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bili_digest.quality import agenda
 
 
-def _db(rows):
+def _db(rows, actor="human"):
+    """schema 必须带 actor —— 真实表有这一列，而 suggest_from_log 会用它过滤。
+
+    早先这里是 `CREATE TABLE query_log (question TEXT)` 的简化 mock，
+    于是加过滤后 SQL 报 no such column，被函数里那句 `except: return []`
+    吞成空结果，四个测试挂了三个 —— 而当时的 pre-commit 用
+    `if ! cmd | tail -3` 判断，管道退出码取自 tail，照样放行。
+    """
     con = sqlite3.connect(":memory:")
     con.row_factory = sqlite3.Row
-    con.execute("CREATE TABLE query_log (question TEXT)")
+    con.execute("CREATE TABLE query_log (question TEXT, actor TEXT)")
     con.execute("CREATE TABLE open_question (question TEXT)")
-    con.executemany("INSERT INTO query_log(question) VALUES(?)", [(q,) for q in rows])
+    con.executemany("INSERT INTO query_log(question, actor) VALUES(?,?)",
+                    [(q, actor) for q in rows])
     return con
 
 
@@ -64,6 +72,29 @@ class SuggestFromLog(unittest.TestCase):
         out = agenda.suggest_from_log(con, min_times=3)
         con.close()
         self.assertEqual(len(out), 2)
+
+    def test_agent_queries_are_not_counted(self):
+        """agent 自己反复查的词不能算「人反复在问」。
+
+        实测：安卓逆向 hook 35 次里 22 次是 agent，Frida 24 次里 9 次。
+        discover 把「Frida hook(42次)」报成用户需求，其中 22 次是系统的回声。
+        """
+        con = _db(["安卓逆向 hook"] * 3, actor="human")
+        con.executemany("INSERT INTO query_log(question, actor) VALUES(?,?)",
+                        [("安卓逆向 hook", "agent")] * 22)
+        out = agenda.suggest_from_log(con, min_times=3)
+        con.close()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["n"], 3, "只应统计人问的 3 次，不是 25 次")
+
+    def test_probe_queries_are_not_counted(self):
+        """probe 是自检，次数再多也不说明有人在关心。"""
+        con = _db(["检索"] * 2, actor="human")
+        con.executemany("INSERT INTO query_log(question, actor) VALUES(?,?)",
+                        [("检索", "probe")] * 9)
+        out = agenda.suggest_from_log(con, min_times=3)
+        con.close()
+        self.assertEqual(out, [], "2 次人 + 9 次 probe 不该达到阈值")
 
 
 if __name__ == "__main__":
